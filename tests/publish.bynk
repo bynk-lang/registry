@@ -1,6 +1,6 @@
 suite registry.store {
 	consumes registry.admission { Line, Refusal, Admit }
-	consumes bynk { Secrets }
+	consumes bynk { Secret, Secrets }
 	consumes bynk.crypto { Crypto }
 
 	// The publish API's decisions, with the bucket, the secrets, the crypto and
@@ -144,7 +144,7 @@ suite registry.store {
 	}
 
 	case "a yank and an un-yank purge the index file from the edge; a missing version purges nothing" {
-		stub Secrets.get("REGISTRY_TOKENS") returns Some("[{\"sha256\":\"64\",\"organisations\":[\"acme\"],\"can\":[\"yank\"]}]")
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[\"acme\"],\"can\":[\"yank\"]}]"))
 		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
 		let _ <- PackageIndex("acme/money").append(Line {
 			name: "acme/money",
@@ -186,7 +186,7 @@ suite registry.store {
 	}
 
 	case "a refused purge doesn't undo a yank: the 60-second bound still holds" {
-		stub Secrets.get("REGISTRY_TOKENS") returns Some("[{\"sha256\":\"64\",\"organisations\":[\"acme\"],\"can\":[\"yank\"]}]")
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[\"acme\"],\"can\":[\"yank\"]}]"))
 		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
 		stub Edge.purge(_) returns false
 		let _ <- PackageIndex("acme/money").append(Line {
@@ -231,7 +231,7 @@ suite registry.store {
 	}
 
 	case "a token table that can't be read is the operator's 500, not a 401" {
-		stub Secrets.get("REGISTRY_TOKENS") returns Some("not json")
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("not json"))
 		let r <- api.PUT(
 			"/api/:org/:package/:version",
 			"acme",
@@ -258,7 +258,7 @@ suite registry.store {
 	}
 
 	case "an unknown token is 401 unauthorised" {
-		stub Secrets.get("REGISTRY_TOKENS") returns Some("[{\"sha256\":\"64\",\"organisations\":[\"globex\"],\"can\":[\"publish\"]}]")
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[\"globex\"],\"can\":[\"publish\"]}]"))
 		stub Crypto.digest(_, _) returns Bytes.fromUtf8("e")
 		let unknown <- api.PUT(
 			"/api/:org/:package/:version",
@@ -272,7 +272,7 @@ suite registry.store {
 	}
 
 	case "a token for another organisation is 403 forbidden" {
-		stub Secrets.get("REGISTRY_TOKENS") returns Some("[{\"sha256\":\"64\",\"organisations\":[\"globex\"],\"can\":[\"publish\"]}]")
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[\"globex\"],\"can\":[\"publish\"]}]"))
 		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
 		let r <- api.PUT(
 			"/api/:org/:package/:version",
@@ -287,7 +287,7 @@ suite registry.store {
 	}
 
 	case "an upload the rules refuse is 400 with the module's code" {
-		stub Secrets.get("REGISTRY_TOKENS") returns Some("[{\"sha256\":\"64\",\"organisations\":[\"acme\"],\"can\":[\"publish\"]}]")
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[\"acme\"],\"can\":[\"publish\"]}]"))
 		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
 		stub Admit.admit(_, _, _) returns Err(Refusal { code: "invalid_package", message: "not an archive" })
 		let r <- api.PUT(

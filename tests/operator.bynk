@@ -1,6 +1,6 @@
 suite registry.store {
 	consumes registry.admission { Admitted, Line, Requirement, Admit }
-	consumes bynk { Secrets }
+	consumes bynk { Secret, Secrets }
 	consumes bynk.crypto { Crypto }
 
 	// The operator routes (R5a.2): the takedown, its log, and restoring an
@@ -9,7 +9,7 @@ suite registry.store {
 	// runs them under `bynk dev` with the real client.
 
 	case "a takedown withdraws the line, deletes the archive from both buckets, refunds and logs" {
-		stub Secrets.get("REGISTRY_TOKENS") returns Some("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"withdraw\"]}]")
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"withdraw\"]}]"))
 		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
 		let key = "dl/sha256/0000000000000000000000000000000000000000000000000000000000000000"
 		let _ <- PackageIndex("acme/money").append(Line {
@@ -68,7 +68,7 @@ suite registry.store {
 	}
 
 	case "a takedown is final: a repeat is 409, unless it finishes an interrupted one" {
-		stub Secrets.get("REGISTRY_TOKENS") returns Some("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"withdraw\"]}]")
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"withdraw\"]}]"))
 		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
 		let key = "dl/sha256/0000000000000000000000000000000000000000000000000000000000000000"
 		let _ <- PackageIndex("acme/money").append(Line {
@@ -115,7 +115,7 @@ suite registry.store {
 	}
 
 	case "a takedown interrupted after its index write is finished, refunded and logged by a repeat" {
-		stub Secrets.get("REGISTRY_TOKENS") returns Some("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"withdraw\"]}]")
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"withdraw\"]}]"))
 		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
 		let key = "dl/sha256/0000000000000000000000000000000000000000000000000000000000000000"
 		let _ <- PackageIndex("acme/money").append(Line {
@@ -154,7 +154,7 @@ suite registry.store {
 	}
 
 	case "a takedown interrupted before its log entry is logged by a repeat, once" {
-		stub Secrets.get("REGISTRY_TOKENS") returns Some("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"withdraw\"]}]")
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"withdraw\"]}]"))
 		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
 		let _ <- PackageIndex("acme/money").append(Line {
 			name: "acme/money",
@@ -193,7 +193,7 @@ suite registry.store {
 	}
 
 	case "a refused purge leaves the takedown unfinished, and each repeat purges again" {
-		stub Secrets.get("REGISTRY_TOKENS") returns Some("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"withdraw\"]}]")
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"withdraw\"]}]"))
 		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
 		stub Edge.purge(_) returns false
 		let key = "dl/sha256/0000000000000000000000000000000000000000000000000000000000000000"
@@ -235,7 +235,7 @@ suite registry.store {
 	}
 
 	case "a repeat of a takedown whose purge was refused purges, then is 409" {
-		stub Secrets.get("REGISTRY_TOKENS") returns Some("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"withdraw\"]}]")
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"withdraw\"]}]"))
 		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
 		let _ <- PackageIndex("acme/money").append(Line {
 			name: "acme/money",
@@ -286,7 +286,7 @@ suite registry.store {
 	}
 
 	case "a version taken down while its tree was shared is done once a later takedown purges the tree" {
-		stub Secrets.get("REGISTRY_TOKENS") returns Some("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"withdraw\"]}]")
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"withdraw\"]}]"))
 		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
 		let key = "dl/sha256/0000000000000000000000000000000000000000000000000000000000000000"
 		let sample = (version: String) => Line {
@@ -334,7 +334,7 @@ suite registry.store {
 	}
 
 	case "an archive another live version names is kept" {
-		stub Secrets.get("REGISTRY_TOKENS") returns Some("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"withdraw\"]}]")
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"withdraw\"]}]"))
 		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
 		let key = "dl/sha256/0000000000000000000000000000000000000000000000000000000000000000"
 		let sample = (version: String) => Line {
@@ -366,7 +366,7 @@ suite registry.store {
 	}
 
 	case "a missing package or version is 404" {
-		stub Secrets.get("REGISTRY_TOKENS") returns Some("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"withdraw\"]}]")
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"withdraw\"]}]"))
 		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
 		let missing <- operator.POST(
 			"/_operator/withdraw/:org/:package/:version",
@@ -407,7 +407,7 @@ suite registry.store {
 	}
 
 	case "a bad reason is 400 invalid_reason, before the index is touched" {
-		stub Secrets.get("REGISTRY_TOKENS") returns Some("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"withdraw\"]}]")
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"withdraw\"]}]"))
 		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
 		let r <- operator.POST(
 			"/_operator/withdraw/:org/:package/:version",
@@ -423,7 +423,7 @@ suite registry.store {
 	}
 
 	case "only an operator token that can withdraw takes a version down or reads the log" {
-		stub Secrets.get("REGISTRY_TOKENS") returns Some("[{\"sha256\":\"64\",\"organisations\":[\"acme\"],\"can\":[\"operate\",\"publish\",\"yank\"]}]")
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[\"acme\"],\"can\":[\"operate\",\"publish\",\"yank\"]}]"))
 		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
 		let narrow <- operator.POST(
 			"/_operator/withdraw/:org/:package/:version",
@@ -445,7 +445,7 @@ suite registry.store {
 	}
 
 	case "an account or publish token is no operator token" {
-		stub Secrets.get("REGISTRY_TOKENS") returns Some("[{\"sha256\":\"ff\",\"organisations\":[],\"can\":[\"withdraw\"]}]")
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"ff\",\"organisations\":[],\"can\":[\"withdraw\"]}]"))
 		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
 		let r <- operator.POST(
 			"/_operator/withdraw/:org/:package/:version",
@@ -508,7 +508,7 @@ suite registry.store {
 	}
 
 	case "an operator restores an unclaimed organisation from its export" {
-		stub Secrets.get("REGISTRY_TOKENS") returns Some("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"operate\"]}]")
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"operate\"]}]"))
 		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
 		let ann = GitHubUser {
 			id: 1,
@@ -595,7 +595,7 @@ suite registry.store {
 	}
 
 	case "restoring needs operate, not withdraw" {
-		stub Secrets.get("REGISTRY_TOKENS") returns Some("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"withdraw\"]}]")
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"withdraw\"]}]"))
 		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
 		let r <- operator.PUT(
 			"/_operator/orgs/:org",
