@@ -129,10 +129,15 @@ secret_file() { # secret_file <file> <question> <optional 0|1>: a secret, asked 
 
 say "Settings for $env_name ($settings)"
 if [[ $env_name == staging ]]; then default_host=registry-staging.bynk-lang.dev; default_id="bynk-lang-staging"
-else default_host=registry.bynk-lang.dev; default_id="bynk-lang"; fi
+else default_host=registry.bynk-lang.dev; default_id="bynk"; fi
 account_id="$(ask CLOUDFLARE_ACCOUNT_ID "Cloudflare account id")"
 host="$(ask HOST "The registry's hostname (its custom domain)" "$default_host")"
 registry_id="$(ask REGISTRY_ID "The registry's id (bound into every signed line)" "$default_id")"
+# Production is the first-party registry, whose id is `bynk` and nothing else; staging may be
+# anything but `bynk` (R6.2, bynk-lang/bynk#2413). A REGISTRY_ID kept in $settings from an
+# earlier run is checked too.
+"$here/scripts/registry-id.sh" decide "$env_name" "$registry_id" "the REGISTRY_ID setting ($settings)" ||
+  die "the registry's id isn't allowed for $env_name (see above); fix REGISTRY_ID in $settings"
 client_id="$(ask GITHUB_CLIENT_ID "The client id of $env_name's GitHub OAuth app (device flow)")"
 owner="$(ask OWNER "Your GitHub login (the owner of the organisations claimed below)" "$(gh api user -q .login 2>/dev/null || true)")"
 repository="$(ask REPOSITORY "The repository whose deploy workflow publishes conformance packages" "$repo_slug")"
@@ -206,6 +211,15 @@ fi
 reg="$state/registry"
 root_key="$state/root.key"
 delegate_key="$state/delegate.key"
+# An existing registry directory keeps the id it was made with, whatever the REGISTRY_ID setting
+# says, and the id can't be edited in place. So a directory whose id the environment may not have
+# is refused loudly here, on every run, before the keys, tokens, deploy or seed phases do anything.
+if [[ -f "$reg/config.json" ]]; then
+  reg_id="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["id"])' "$reg/config.json")" ||
+    die "$reg/config.json has no readable \`id\`"
+  "$here/scripts/registry-id.sh" decide "$env_name" "$reg_id" "the existing registry directory $reg's id" ||
+    die "$reg was made with an id $env_name may not have (see above): nothing was changed"
+fi
 pub_of() { printf 'ed25519:%s' "$(tail -c 32 "$1" | base64 | tr -d '\n')"; } # the public half of a PKCS#8 v2 Ed25519 key
 
 if wants keys; then

@@ -75,6 +75,7 @@ service is seen there before it is released.
 | `scripts/check-withdraw.sh` | A takedown and an organisation restore end to end, as CI runs it |
 | `scripts/deploy-guard.sh`, `scripts/test-deploy-guard.sh` | The deploy workflow's ref guard, and its tests |
 | `scripts/install-release.sh` | Installs a release's `bynk` and admission module for a deploy, checked against its `SHA256SUMS` |
+| `scripts/registry-id.sh`, `scripts/test-registry-id.sh` | The registry id each environment may have (production `bynk`, staging anything else), and its tests |
 | `scripts/go-live.sh` | The first, local deploy of an environment, end to end: keys, tokens, deploy, seed, claims, conformance and the GitHub environment (see "Deploying") |
 
 **One context owns the bucket.** Under the standard library's resource model a
@@ -596,10 +597,18 @@ releases or dispatches; it ends by saying what to do next.
 
 The bucket starts as a registry built offline with the `bynk registry` tooling:
 at least its `config.json`, with `"api": "api"` so clients find the publish API.
-The root key stays offline; a delegate signs:
+Production's id is `bynk`, exactly: the client pins the first-party registry and
+expects `"id": "bynk"` in its `config.json`, and refuses id `bynk` from any
+other registry. So staging's id is anything else (`go-live.sh` defaults it to
+`bynk-lang-staging`). The id is bound into every signed line and fixed at
+`init`: a wrong one means a new root key and every line re-signed, so
+`go-live.sh` (through `scripts/registry-id.sh`) refuses production with any
+other id, and staging with `bynk`, including for a registry directory that
+already exists under `~/.bynk-registry/<env>`. The root key stays offline; a
+delegate signs:
 
 ```bash
-bynk registry init ./reg --id bynk-lang --key-out ~/secrets/root.key
+bynk registry init ./reg --id bynk --key-out ~/secrets/root.key
 bynk registry delegate ./reg --key ~/secrets/root.key --delegate-out ~/secrets/online.key
 bynk registry add ./reg ./packages/hello --key ~/secrets/online.key
 seed/seed.sh ./reg --bucket <bucket-name>
