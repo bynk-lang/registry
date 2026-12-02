@@ -215,9 +215,7 @@ delegate_key="$state/delegate.key"
 # says, and the id can't be edited in place. So a directory whose id the environment may not have
 # is refused loudly here, on every run, before the keys, tokens, deploy or seed phases do anything.
 if [[ -f "$reg/config.json" ]]; then
-  reg_id="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["id"])' "$reg/config.json")" ||
-    die "$reg/config.json has no readable \`id\`"
-  "$here/scripts/registry-id.sh" decide "$env_name" "$reg_id" "the existing registry directory $reg's id" ||
+  "$here/scripts/registry-id.sh" check-dir "$env_name" "$reg" ||
     die "$reg was made with an id $env_name may not have (see above): nothing was changed"
 fi
 pub_of() { printf 'ed25519:%s' "$(tail -c 32 "$1" | base64 | tr -d '\n')"; } # the public half of a PKCS#8 v2 Ed25519 key
