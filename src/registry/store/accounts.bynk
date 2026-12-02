@@ -770,10 +770,13 @@ provides GitHub = DeviceFlow given Secrets, Fetch {
 								let who <- Fetch.send(Request {
 									method: Get,
 									url: api
-										.map((a) => a.reveal())
+										.map((b) => b.reveal())
 										.getOrElse("https://api.github.com")
 										.concat("/user"),
 									contentType: None,
+									// The device-flow access token is plain text from GitHub's
+									// answer, not a `Secret`, so it has no `Authorization` form
+									// (ADR 1046): it goes in the headers instead.
 									authorization: None,
 									headers: githubHeaders("application/vnd.github+json").insert(
 										"authorization",
