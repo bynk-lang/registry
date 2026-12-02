@@ -125,7 +125,7 @@ provides Operators = SecretOperators given Secrets, Crypto {
 			Some(t) => {
 				let table <- Secrets.get("REGISTRY_TOKENS")
 				let parsed: Result[List[OperatorToken], String] = match table {
-					Some(text) => match Json.decode[List[OperatorToken]](text) {
+					Some(text) => match Json.decode[List[OperatorToken]](text.reveal()) {
 						Ok(es) => Ok(es),
 						Err(_) => Err("REGISTRY_TOKENS isn't a JSON list of tokens"),
 					},

@@ -1,5 +1,5 @@
 suite registry.store {
-	consumes bynk { Response, Secrets, Fetch }
+	consumes bynk { Response, Secret, Secrets, Fetch }
 	consumes registry.admission { Refusal, Admit }
 
 	// Accounts (R3): the agents' decisions, the device flow with GitHub stubbed,
@@ -138,7 +138,7 @@ suite registry.store {
 	}
 
 	case "signing in starts GitHub's device flow" {
-		stub Secrets.get("GITHUB_CLIENT_ID") returns Some("cid")
+		stub Secrets.get("GITHUB_CLIENT_ID") returns Some(Secret.of("cid"))
 		stub Secrets.get(_) returns None
 		stub Fetch.send(_) returns Ok(Response { status: 200, headers: Map.empty(), body: "{\"device_code\":\"dc1\",\"user_code\":\"ABCD-1234\",\"verification_uri\":\"https://github.com/login/device\",\"interval\":5,\"expires_in\":900}" })
 		let r <- account.POST("/account/login", RequestHeaders.of([])) by Visitor
@@ -146,7 +146,7 @@ suite registry.store {
 	}
 
 	case "a poll before approval is 400 authorization_pending; a faster one is 429" {
-		stub Secrets.get("GITHUB_CLIENT_ID") returns Some("cid")
+		stub Secrets.get("GITHUB_CLIENT_ID") returns Some(Secret.of("cid"))
 		stub Secrets.get(_) returns None
 		stub Fetch.send(_) returns each [Ok(Response { status: 400, headers: Map.empty(), body: "{\"error\":\"authorization_pending\"}" }), Ok(Response { status: 400, headers: Map.empty(), body: "{\"error\":\"slow_down\",\"interval\":10}" }), Ok(Response { status: 400, headers: Map.empty(), body: "{\"error\":\"expired_token\"}" })]
 		let pending <- account.POST(
@@ -174,7 +174,7 @@ suite registry.store {
 	}
 
 	case "an approved poll signs the GitHub user in, and the session claims a name" {
-		stub Secrets.get("GITHUB_CLIENT_ID") returns Some("cid")
+		stub Secrets.get("GITHUB_CLIENT_ID") returns Some(Secret.of("cid"))
 		stub Secrets.get(_) returns None
 		stub Fetch.send(_) returns each [Ok(Response { status: 200, headers: Map.empty(), body: "{\"access_token\":\"gho_x\",\"token_type\":\"bearer\"}" }), Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":42,\"login\":\"ann\",\"name\":\"Ann\"}" })]
 		let r <- account.POST(

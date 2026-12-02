@@ -181,7 +181,7 @@ provides Quota = AgentQuota given Secrets {
 		let raw <- Secrets.get("REGISTRY_QUOTAS")
 		let quota: Result[Int, String] = match raw {
 			None => Ok(defaultQuota()),
-			Some(text) => match Json.decode[List[QuotaEntry]](text) {
+			Some(text) => match Json.decode[List[QuotaEntry]](text.reveal()) {
 				Ok(es) => Ok(es
 					.filter((e) => e.org == org)
 					.first()

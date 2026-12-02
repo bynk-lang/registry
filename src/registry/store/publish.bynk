@@ -317,7 +317,7 @@ provides Tokens = SecretTokens given Secrets, Crypto, PublishTokens {
 				// No table is no operator tokens; a table that can't be read is the
 				// operator's misconfiguration, not the publisher's mistake.
 				let parsed: Result[List[TokenEntry], String] = match table {
-					Some(text) => match Json.decode[List[TokenEntry]](text) {
+					Some(text) => match Json.decode[List[TokenEntry]](text.reveal()) {
 						Ok(es) => Ok(es),
 						Err(_) => Err("REGISTRY_TOKENS isn't a JSON list of tokens"),
 					},
@@ -482,10 +482,10 @@ provides Signing = DelegateSigner given Secrets, Admit, Store, Delegate {
 				Some(key) => match config {
 					None => Effect.pure(Err("the bucket has no readable config.json")),
 					Some(text) => {
-						let info <- Admit.signer(text, key)
+						let info <- Admit.signer(text, key.reveal())
 						match info {
 							Err(r) => Effect.pure(Err("config.json couldn't be read: \(r.message)")),
-							Ok(s) => Delegate.signChecked(pkcs8, key, s, line),
+							Ok(s) => Delegate.signChecked(pkcs8.reveal(), key.reveal(), s, line),
 						}
 					},
 				},

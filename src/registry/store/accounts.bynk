@@ -521,7 +521,7 @@ provides Accounts = AgentAccounts given Secrets, Random, Clock, Crypto {
 				} else {
 					let table <- Secrets.get("REGISTRY_TOKENS")
 					let entries: List[OperatorToken] = match table {
-						Some(text) => match Json.decode[List[OperatorToken]](text) {
+						Some(text) => match Json.decode[List[OperatorToken]](text.reveal()) {
 							Ok(es) => es,
 							Err(_) => [],
 						},
@@ -705,11 +705,14 @@ provides GitHub = DeviceFlow given Secrets, Fetch {
 			Some(id) => {
 				let sent <- Fetch.send(Request {
 					method: Post,
-					url: base.getOrElse("https://github.com").concat("/login/device/code"),
+					url: base
+						.map((b) => b.reveal())
+						.getOrElse("https://github.com")
+						.concat("/login/device/code"),
 					contentType: Some("application/x-www-form-urlencoded"),
 					authorization: None,
 					headers: githubHeaders("application/json"),
-					body: Some("client_id=".concat(id)),
+					body: Some("client_id=".concat(id.reveal())),
 				})
 				match sent {
 					Err(_) => Effect.pure(Err("GitHub couldn't be reached")),
@@ -743,12 +746,15 @@ provides GitHub = DeviceFlow given Secrets, Fetch {
 			} else {
 				let sent <- Fetch.send(Request {
 					method: Post,
-					url: base.getOrElse("https://github.com").concat("/login/oauth/access_token"),
+					url: base
+						.map((b) => b.reveal())
+						.getOrElse("https://github.com")
+						.concat("/login/oauth/access_token"),
 					contentType: Some("application/x-www-form-urlencoded"),
 					authorization: None,
 					headers: githubHeaders("application/json"),
 					body: Some("client_id="
-						.concat(id)
+						.concat(id.reveal())
 						.concat("&device_code=")
 						.concat(deviceCode)
 						.concat(
@@ -763,10 +769,16 @@ provides GitHub = DeviceFlow given Secrets, Fetch {
 							Some(token) => {
 								let who <- Fetch.send(Request {
 									method: Get,
-									url: api.getOrElse("https://api.github.com").concat("/user"),
+									url: api
+										.map((a) => a.reveal())
+										.getOrElse("https://api.github.com")
+										.concat("/user"),
 									contentType: None,
-									authorization: Some("Bearer ".concat(token)),
-									headers: githubHeaders("application/vnd.github+json"),
+									authorization: None,
+									headers: githubHeaders("application/vnd.github+json").insert(
+										"authorization",
+										"Bearer ".concat(token)
+									),
 									body: None,
 								})
 								Effect.pure(match who {
@@ -810,9 +822,13 @@ provides GitHub = DeviceFlow given Secrets, Fetch {
 		} else {
 			let sent <- Fetch.send(Request {
 				method: Get,
-				url: api.getOrElse("https://api.github.com").concat("/users/").concat(login),
+				url: api
+					.map((a) => a.reveal())
+					.getOrElse("https://api.github.com")
+					.concat("/users/")
+					.concat(login),
 				contentType: None,
-				authorization: token.map((t) => "Bearer ".concat(t)),
+				authorization: token.map((t) => t.bearer()),
 				headers: githubHeaders("application/vnd.github+json"),
 				body: None,
 			})
@@ -839,9 +855,13 @@ provides GitHub = DeviceFlow given Secrets, Fetch {
 		} else {
 			let sent <- Fetch.send(Request {
 				method: Get,
-				url: api.getOrElse("https://api.github.com").concat("/repos/").concat(fullName),
+				url: api
+					.map((a) => a.reveal())
+					.getOrElse("https://api.github.com")
+					.concat("/repos/")
+					.concat(fullName),
 				contentType: None,
-				authorization: token.map((t) => "Bearer ".concat(t)),
+				authorization: token.map((t) => t.bearer()),
 				headers: githubHeaders("application/vnd.github+json"),
 				body: None,
 			})

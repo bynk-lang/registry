@@ -381,8 +381,8 @@ The export, a step an hour: a pass starts a day after the last began, and
 each tick copies one page of the bucket or one batch of organisations.
 ---
 service nightly from cron {
-	on schedule("17 * * * *") (at: Int) -> Effect[Result[(), String]] given Exporter {
-		let _ <- Exporter.tick(at)
+	on schedule("17 * * * *") (at: Instant) -> Effect[Result[(), String]] given Exporter {
+		let _ <- Exporter.tick(at.toEpochMillis())
 		Ok(())
 	}
 }

@@ -1,6 +1,6 @@
 suite registry.store {
 	consumes registry.admission { Admitted, Line, Admit }
-	consumes bynk { Secrets }
+	consumes bynk { Secret, Secrets }
 
 	// Abuse limits (R5.1): each limiter's refusal through its routes, with the
 	// limiter stubbed, and the quota's arithmetic. Cloudflare's counting is the
@@ -168,7 +168,7 @@ suite registry.store {
 	}
 
 	case "the quota counts fresh uploads, honours a raised quota, and lets a retry through" {
-		stub Secrets.get("REGISTRY_QUOTAS") returns Some("[{\"org\":\"acme\",\"bytes\":10}]")
+		stub Secrets.get("REGISTRY_QUOTAS") returns Some(Secret.of("[{\"org\":\"acme\",\"bytes\":10}]"))
 		stub Secrets.get(_) returns None
 		let empty <- Quota.admits("acme", "acme/money", "1.0.0", "sha256-AAAA", 10)
 		expect empty is Within
@@ -197,7 +197,7 @@ suite registry.store {
 	}
 
 	case "a quota table that can't be read is the operator's 500" {
-		stub Secrets.get("REGISTRY_QUOTAS") returns Some("not json")
+		stub Secrets.get("REGISTRY_QUOTAS") returns Some(Secret.of("not json"))
 		stub Secrets.get(_) returns None
 		let r <- Quota.admits("acme", "acme/money", "1.0.0", "sha256-AAAA", 1)
 		expect r is QuotaUnreadable(_)
