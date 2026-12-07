@@ -416,7 +416,7 @@ provides Signing = DelegateSigner given Secrets, Admit, Store, Delegate {
 	fn sign(line: Line) -> Effect[Result[Line, String]] {
 		let secret <- Secrets.get("REGISTRY_SIGNING_KEY")
 		let public <- Secrets.get("REGISTRY_SIGNING_PUBLIC")
-		let configBytes <- Store.get(configKey())
+		let configBytes <- Store.get(ConfigKey)
 		let config = configBytes.andThen((b) => b.decodeUtf8())
 		let Some(pkcs8) = secret else {
 			Effect.pure(Err("the signing key (REGISTRY_SIGNING_KEY) isn't set"))

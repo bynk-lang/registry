@@ -70,9 +70,7 @@ agent Takedowns {
 ---
 The one `Takedowns` log.
 ---
-fn takedownLog() -> String {
-	"takedowns"
-}
+const TakedownsKey: String = "takedowns"
 
 ---
 A withdrawal's request: the reason clients print.
@@ -178,7 +176,7 @@ provides Takedown = BucketTakedown given Store, Backup, Clock, IndexFiles, Edge 
 		let name = "\(org)/\(package)"
 		let done <- PackageIndex(name).withdraw(version, reason)
 		let now <- Clock.now()
-		let logged = (line: Line, archive: String, edge: String) => Takedowns(takedownLog()).log(
+		let logged = (line: Line, archive: String, edge: String) => Takedowns(TakedownsKey).log(
 			TakedownRecord {
 				at: now.toEpochMillis(),
 				tokenId: tokenId,
@@ -242,8 +240,8 @@ provides Takedown = BucketTakedown given Store, Backup, Clock, IndexFiles, Edge 
 					// is purged unless a purge of this tree is logged.
 					let held <- Store.head(key)
 					let backed <- Backup.head(key)
-					let known <- Takedowns(takedownLog()).holds(name, version)
-					let purgedBefore <- Takedowns(takedownLog()).purged(line.checksum)
+					let known <- Takedowns(TakedownsKey).holds(name, version)
+					let purgedBefore <- Takedowns(TakedownsKey).purged(line.checksum)
 					let _ <- Store.delete(key)
 					let _ <- Backup.delete(key)
 					let _ <- match held {
@@ -329,80 +327,72 @@ service operator from http {
 	version is down, but the edge may still serve its archive until a repeat
 	purges it.
 	---
+	@rateLimit(AccountLimit, key: clientIp)
 	on POST("/_operator/withdraw/:org/:package/:version") (
 		org: String,
 		package: String,
 		version: String,
 		body: WithdrawRequest,
 		headers: RequestHeaders
-	) -> Effect[HttpResult[WithdrawAnswer]] by v: Visitor given Limits, Operators, Takedown {
-		let allowed <- Limits.account(headers.clientIp())
-		if !allowed {
-			rateLimited[WithdrawAnswer]()
-		} else {
-			let who <- Operators.check(headers.bearer(), "withdraw")
-			let Ok(tokenId) = who else match {
-				Err(d) => operatorDenial[WithdrawAnswer](d),
-			}
-			let reason = body.reason.trim()
-			let Some(why) = reasonProblem(reason) else {
-				if indexKey(org, package) == None {
-					RawError(
-						NotFound,
-						problem("not_found", "no package `\(org)/\(package)`"),
+	) -> Effect[HttpResult[WithdrawAnswer]] by v: Visitor given Operators, Takedown {
+		let who <- Operators.check(headers.bearer(), "withdraw")
+		let Ok(tokenId) = who else match {
+			Err(d) => operatorDenial[WithdrawAnswer](d),
+		}
+		let reason = body.reason.trim()
+		let Some(why) = reasonProblem(reason) else {
+			if indexKey(org, package) == None {
+				RawError(
+					NotFound,
+					problem("not_found", "no package `\(org)/\(package)`"),
+					"application/json"
+				)
+			} else {
+				let done <- Takedown.withdraw(tokenId, org, package, version, reason)
+				match done {
+					TookDown(line, archive, edge) => Ok(WithdrawAnswer {
+						package: line.name,
+						version: line.version,
+						reason: line.withdrawn.getOrElse(reason),
+						archive: archive,
+						edge: edge,
+					}),
+					AlreadyDown(_) => RawError(
+						Conflict,
+						problem(
+							"withdrawn",
+							"`\(org)/\(package)` \(version) is already withdrawn, and its archive is gone"
+						),
 						"application/json"
-					)
-				} else {
-					let done <- Takedown.withdraw(tokenId, org, package, version, reason)
-					match done {
-						TookDown(line, archive, edge) => Ok(WithdrawAnswer {
-							package: line.name,
-							version: line.version,
-							reason: line.withdrawn.getOrElse(reason),
-							archive: archive,
-							edge: edge,
-						}),
-						AlreadyDown(_) => RawError(
-							Conflict,
-							problem(
-								"withdrawn",
-								"`\(org)/\(package)` \(version) is already withdrawn, and its archive is gone"
-							),
-							"application/json"
-						),
-						NoSuchVersionHere => RawError(
-							NotFound,
-							problem("not_found", "`\(org)/\(package)` has no version \(version)"),
-							"application/json"
-						),
-						TakedownFailed(why) => problemAt500[WithdrawAnswer](why),
-					}
+					),
+					NoSuchVersionHere => RawError(
+						NotFound,
+						problem("not_found", "`\(org)/\(package)` has no version \(version)"),
+						"application/json"
+					),
+					TakedownFailed(why) => problemAt500[WithdrawAnswer](why),
 				}
 			}
-			RawError(BadRequest, problem("invalid_reason", why), "application/json")
 		}
+		RawError(BadRequest, problem("invalid_reason", why), "application/json")
 	}
 
 	---
 	The takedown log, newest first: needs `withdraw`.
 	---
+	@rateLimit(AccountLimit, key: clientIp)
 	on GET("/_operator/takedowns") (headers: RequestHeaders)
 		-> Effect[HttpResult[TakedownList]]
 		by v: Visitor
-		given Limits, Operators
+		given Operators
 	{
-		let allowed <- Limits.account(headers.clientIp())
-		if !allowed {
-			rateLimited[TakedownList]()
-		} else {
-			let who <- Operators.check(headers.bearer(), "withdraw")
-			match who {
-				Err(d) => operatorDenial[TakedownList](d),
-				Ok(_) => {
-					let records <- Takedowns(takedownLog()).list()
-					Ok(TakedownList { takedowns: records.sortBy((r) => 0 - r.at) })
-				},
-			}
+		let who <- Operators.check(headers.bearer(), "withdraw")
+		match who {
+			Err(d) => operatorDenial[TakedownList](d),
+			Ok(_) => {
+				let records <- Takedowns(TakedownsKey).list()
+				Ok(TakedownList { takedowns: records.sortBy((r) => 0 - r.at) })
+			},
 		}
 	}
 
@@ -411,71 +401,68 @@ service operator from http {
 	`operate`. Only an unclaimed name is restored; publish tokens weren't
 	exported, so members mint new ones.
 	---
+	@rateLimit(AccountLimit, key: clientIp)
 	on PUT("/_operator/orgs/:org") (org: String, body: OrgExport, headers: RequestHeaders)
 		-> Effect[HttpResult[Acknowledged]]
 		by v: Visitor
-		given Limits, Operators
+		given Operators
 	{
-		let allowed <- Limits.account(headers.clientIp())
-		if !allowed {
-			rateLimited[Acknowledged]()
-		} else {
-			let who <- Operators.check(headers.bearer(), "operate")
-			match who {
-				Err(d) => operatorDenial[Acknowledged](d),
-				Ok(_) => if !isOrg(org) || body.name != org {
+		let who <- Operators.check(headers.bearer(), "operate")
+		match who {
+			Err(d) => operatorDenial[Acknowledged](d),
+			Ok(_) => if !isOrg(org) || body.name != org {
+				RawError(
+					BadRequest,
+					problem("bad_request", "the export is of `\(body.name)`, not `\(org)`"),
+					"application/json"
+				)
+			} else {
+				if body.owner == None {
 					RawError(
 						BadRequest,
-						problem("bad_request", "the export is of `\(body.name)`, not `\(org)`"),
+						problem("bad_request", "the export of `\(org)` names no owner"),
 						"application/json"
 					)
 				} else {
-					if body.owner == None {
+					let restored <- Organisation(org).restore(body)
+					if restored == OtherwiseClaimed {
 						RawError(
-							BadRequest,
-							problem("bad_request", "the export of `\(org)` names no owner"),
+							Conflict,
+							problem(
+								"claimed",
+								"`\(org)` is already claimed; a restore never overwrites"
+							),
 							"application/json"
 						)
 					} else {
-						let restored <- Organisation(org).restore(body)
-						if restored == OtherwiseClaimed {
-							RawError(
-								Conflict,
-								problem(
-									"claimed",
-									"`\(org)` is already claimed; a restore never overwrites"
-								),
-								"application/json"
-							)
-						} else {
-							// Indexed after the claim, and idempotent: a restore
-							// interrupted here is finished by repeating it, which
-							// finds the very state and re-runs these.
-							let _ <- body.trusted.forEach(
-								(p) => TrustedRepository(p.repositoryId).add(TrustedEntry {
-									org: org,
-									publisherId: p.id,
-									workflow: p.workflow,
-									environment: p.environment,
-									can: p.can,
-								})
-							)
-							let _ <- Directory(organisations()).add(org)
-							if restored == RestoredNow {
-								Created(Acknowledged { ok: true })
-							} else {
-								Ok(Acknowledged { ok: true })
+						// Indexed after the claim, and idempotent: a restore
+						// interrupted here is finished by repeating it, which
+						// finds the very state and re-runs these.
+						let _ <- body.trusted.forEach((p) => TrustedRepository(p.repositoryId).add(
+							TrustedEntry {
+								org: org,
+								publisherId: p.id,
+								workflow: p.workflow,
+								environment: p.environment,
+								can: p.can,
 							}
+						))
+						let _ <- Directory(DirectoryKey).add(org)
+						if restored == RestoredNow {
+							Created(Acknowledged { ok: true })
+						} else {
+							Ok(Acknowledged { ok: true })
 						}
 					}
-				},
-			}
+				}
+			},
 		}
 	}
 
 	// The router's own refusals, in the protocol's shape.
 	on rejected(why: BoundaryRejection) -> Effect[HttpResult[()]] {
 		match why {
+			BoundaryRejection.RateLimited(_) => rateLimited[()](),
 			MethodNotAllowed => RawError(
 				MethodNotAllowed,
 				problem("method_not_allowed", "this endpoint doesn't take that method"),

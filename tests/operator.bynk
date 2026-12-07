@@ -108,7 +108,7 @@ suite registry.store {
 			)
 		let used <- OrgUsage("acme").used()
 		expect used == 0
-		let records <- Takedowns(takedownLog()).list()
+		let records <- Takedowns(TakedownsKey).list()
 		expect records.map((t) => t.archive) == ["deleted"]
 		// The first takedown purged the edge, so the repeat doesn't.
 		expect Edge.purge called once
@@ -149,7 +149,7 @@ suite registry.store {
 		expect backed == None
 		let used <- OrgUsage("acme").used()
 		expect used == 0
-		let records <- Takedowns(takedownLog()).list()
+		let records <- Takedowns(TakedownsKey).list()
 		expect records.map((t) => t.archive) == ["finished"]
 	}
 
@@ -188,7 +188,7 @@ suite registry.store {
 			RequestHeaders.of(["Authorization: Bearer op"])
 		) by Visitor
 		expect again is RawError(409, _, _)
-		let records <- Takedowns(takedownLog()).list()
+		let records <- Takedowns(TakedownsKey).list()
 		expect records.length() == 1
 	}
 
@@ -230,7 +230,7 @@ suite registry.store {
 		) by Visitor
 		expect again is Ok(a) && a.archive == "finished" && a.edge == "purge_failed"
 		expect Edge.purge called 2 times
-		let records <- Takedowns(takedownLog()).list()
+		let records <- Takedowns(TakedownsKey).list()
 		expect records.map((t) => t.edge) == ["purge_failed", "purge_failed"]
 	}
 
@@ -251,7 +251,7 @@ suite registry.store {
 		// A takedown that deleted and logged everything, but whose purge
 		// Cloudflare refused.
 		let _ <- PackageIndex("acme/money").withdraw("1.0.0", "a takedown")
-		let _ <- Takedowns(takedownLog()).log(TakedownRecord {
+		let _ <- Takedowns(TakedownsKey).log(TakedownRecord {
 			at: 1,
 			tokenId: "64",
 			package: "acme/money",
@@ -281,7 +281,7 @@ suite registry.store {
 		) by Visitor
 		expect done is RawError(409, _, _)
 		expect Edge.purge called once
-		let records <- Takedowns(takedownLog()).list()
+		let records <- Takedowns(TakedownsKey).list()
 		expect records.map((t) => t.edge) == ["purge_failed", "purged"]
 	}
 
@@ -485,7 +485,7 @@ suite registry.store {
 	case "an export pass ends by deleting taken-down archives from the backup, and keeps the log" {
 		let key = "dl/sha256/0000000000000000000000000000000000000000000000000000000000000000"
 		let _ <- Backup.put(key, Bytes.fromUtf8("tree"))
-		let _ <- Takedowns(takedownLog()).log(TakedownRecord {
+		let _ <- Takedowns(TakedownsKey).log(TakedownRecord {
 			at: 1,
 			tokenId: "64",
 			package: "acme/money",
@@ -546,7 +546,7 @@ suite registry.store {
 			&& v.trusted == [publisher]) == Some(true)
 		let entries <- TrustedRepository("4242").list()
 		expect entries.map((e) => e.org == "acme" && e.publisherId == "p1") == [true]
-		let names <- Directory(organisations()).list()
+		let names <- Directory(DirectoryKey).list()
 		expect names == ["acme"]
 		let again <- operator.PUT(
 			"/_operator/orgs/:org",

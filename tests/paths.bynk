@@ -33,7 +33,7 @@ case "an archive name is 64 lowercase hex digits" {
 }
 
 case "keys mirror the static registry layout" {
-	expect configKey() == "config.json"
+	expect ConfigKey == "config.json"
 	expect indexKey("acme", "money") == Some("acme/money")
 	expect indexKey("acme", "../x") == None
 	expect archiveKey(

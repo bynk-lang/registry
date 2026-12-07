@@ -39,7 +39,7 @@ takedown purges it. Each route serves every caller alike (`by Visitor`), as a
 service files from http {
 	@cache(maxAge: 60.seconds, scope: public)
 	on GET("/config.json") () -> Effect[HttpResult[()]] by Visitor given Store {
-		let found <- Store.get(configKey())
+		let found <- Store.get(ConfigKey)
 		match found {
 			Some(body) => Raw(body, "application/json"),
 			None => NotFound,

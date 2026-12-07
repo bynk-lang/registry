@@ -39,9 +39,7 @@ agent Directory {
 ---
 The one `Directory` of organisations.
 ---
-fn organisations() -> String {
-	"organisations"
-}
+const DirectoryKey: String = "organisations"
 
 ---
 One export pass: when it began and ended, and what it did.
@@ -113,7 +111,7 @@ agent ExportRun {
 	---
 	on call due(now: Int) -> Effect[Bool] {
 		let finished = last
-		finished.map((p) => now - p.startedAt >= dayOfExport()).getOrElse(true)
+		finished.map((p) => now - p.startedAt >= ExportEvery.toMillis()).getOrElse(true)
 	}
 
 	on call advance(next: ExportPhase, pass: ExportPass) -> Effect[()] {
@@ -133,37 +131,29 @@ agent ExportRun {
 ---
 The one `ExportRun`.
 ---
-fn daily() -> String {
-	"daily"
-}
+const ExportRunKey: String = "daily"
 
 ---
 A day, in milliseconds: how often a pass starts.
 ---
-fn dayOfExport() -> Int {
-	24 * 60 * 60 * 1000
-}
+const ExportEvery: Duration = 1.day
 
 ---
 How many organisations one tick exports.
 ---
-fn organisationBatch() -> Int {
-	200
-}
+const OrganisationBatch: Int = 200
 
 ---
 The backup copy's metadata key for its source's etag.
 ---
-fn sourceEtag() -> String {
-	"source-etag"
-}
+const SourceEtag: String = "source-etag"
 
 ---
 A copy's metadata: its source's etag.
 ---
 fn copiedFrom(etag: String) -> Map[String, String] {
 	let empty: Map[String, String] = Map.empty()
-	empty.insert(sourceEtag(), etag)
+	empty.insert(SourceEtag, etag)
 }
 
 ---
@@ -238,8 +228,8 @@ capability Exporter {
 
 provides Exporter = BucketExporter given Store, Backup, IndexFiles {
 	fn tick(now: Int) -> Effect[Ticked] {
-		let at <- ExportRun(daily()).position()
-		let running <- ExportRun(daily()).pass()
+		let at <- ExportRun(ExportRunKey).position()
+		let running <- ExportRun(ExportRunKey).pass()
 		let pass = running.getOrElse(ExportPass {
 			startedAt: now,
 			finishedAt: None,
@@ -251,9 +241,9 @@ provides Exporter = BucketExporter given Store, Backup, IndexFiles {
 		})
 		match at {
 			Idle => {
-				let due <- ExportRun(daily()).due(now)
+				let due <- ExportRun(ExportRunKey).due(now)
 				if due {
-					let _ <- ExportRun(daily()).advance(Bucket(None), pass)
+					let _ <- ExportRun(ExportRunKey).advance(Bucket(None), pass)
 					Effect.pure(Started)
 				} else {
 					Effect.pure(Waiting)
@@ -265,7 +255,7 @@ provides Exporter = BucketExporter given Store, Backup, IndexFiles {
 					let held <- Backup.head(o.key)
 					// A copy records its source's etag: unchanged since, it isn't copied again.
 					let same = held
-						.map((h) => h.metadata.get(sourceEtag()) == Some(o.etag))
+						.map((h) => h.metadata.get(SourceEtag) == Some(o.etag))
 						.getOrElse(false)
 					let body <- if same { Effect.pure(nothing()) } else { Store.get(o.key) }
 					let copied <- match body {
@@ -319,12 +309,12 @@ provides Exporter = BucketExporter given Store, Backup, IndexFiles {
 						failures: p.failures + 1,
 					},
 				})
-				let _ <- ExportRun(daily()).advance(afterPage(page.cursor), counted)
+				let _ <- ExportRun(ExportRunKey).advance(afterPage(page.cursor), counted)
 				Effect.pure(Copied(page.keys.length()))
 			},
 			Organisations(offset) => {
-				let names <- Directory(organisations()).list()
-				let batch = names.skip(offset).take(organisationBatch())
+				let names <- Directory(DirectoryKey).list()
+				let batch = names.skip(offset).take(OrganisationBatch)
 				let results <- batch.traverseAll((n) => {
 					let state <- Organisation(n).snapshot()
 					let _ <- Backup.put("agents/orgs/\(n).json", Bytes.fromUtf8(Json.encode(state)))
@@ -343,7 +333,7 @@ provides Exporter = BucketExporter given Store, Backup, IndexFiles {
 					None => {
 						// The takedown log, and its sweep (R5a.2): a tick that read an
 						// archive before its takedown can have copied it back since.
-						let downs <- Takedowns(takedownLog()).list()
+						let downs <- Takedowns(TakedownsKey).list()
 						let _ <- Backup.put(
 							"agents/takedowns.json",
 							Bytes.fromUtf8(Json.encode(downs))
@@ -363,11 +353,11 @@ provides Exporter = BucketExporter given Store, Backup, IndexFiles {
 							organisations: counted.organisations,
 							failures: counted.failures,
 						}
-						let _ <- ExportRun(daily()).finish(done)
+						let _ <- ExportRun(ExportRunKey).finish(done)
 						Effect.pure(Finished(done))
 					},
 					Some(next) => {
-						let _ <- ExportRun(daily()).advance(Organisations(next), counted)
+						let _ <- ExportRun(ExportRunKey).advance(Organisations(next), counted)
 						Effect.pure(Exported(batch.length()))
 					},
 				}
@@ -393,7 +383,7 @@ times only, no package or organisation data.
 ---
 service status from http {
 	on GET("/_status/export") () -> Effect[HttpResult[ExportStatus]] by v: Visitor {
-		let s <- ExportRun(daily()).status()
+		let s <- ExportRun(ExportRunKey).status()
 		Ok(s)
 	}
 }

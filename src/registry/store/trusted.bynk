@@ -65,9 +65,7 @@ type SpentToken = {
 How long an exchanged token's `jti` is remembered: a day, far longer than any
 GitHub Actions OIDC token lives, so a token is exchanged at most once.
 ---
-fn spentMillis() -> Int {
-	24 * 60 * 60 * 1000
-}
+const SpentFor: Duration = 1.day
 
 ---
 The trusted publishers of one repository, by GitHub's repository id: where an
@@ -100,11 +98,11 @@ agent TrustedRepository {
 
 	---
 	Spend the token `jti` at `now`: `true` the first time, `false` when it was
-	already exchanged. Tokens older than `spentMillis()` are forgotten as it goes.
+	already exchanged. Tokens older than `SpentFor` are forgotten as it goes.
 	---
 	on call spend(jti: String, now: Int) -> Effect[Bool] {
 		let seen = spent
-		let since = now - spentMillis()
+		let since = now - SpentFor.toMillis()
 		if seen.any((t) => t.jti == jti && t.at > since) {
 			false
 		} else {
@@ -161,9 +159,7 @@ type Exchanged =
 An exchanged token lasts 15 minutes: long enough for a release job's
 `bynk publish`, short enough that a leaked one is soon useless.
 ---
-fn exchangedMillis() -> Int {
-	15 * 60 * 1000
-}
+const ExchangedLasts: Duration = 15.minutes
 
 ---
 Registering, removing and exchanging through trusted publishers.
@@ -272,7 +268,7 @@ provides TrustedPublishing = AgentTrustedPublishing given GitHub, Accounts, Rand
 										Operator,
 										org,
 										entry.can,
-										exchangedMillis(),
+										ExchangedLasts.toMillis(),
 										"trusted: \(claims.repository)@\(claims.ref)"
 									)
 									Effect.pure(match minted {
@@ -348,62 +344,50 @@ service trusted from http {
 	Register a trusted publisher (R4): owner only. The repository is resolved
 	to GitHub's numeric id, which is what an exchange matches.
 	---
+	@rateLimit(AccountLimit, key: clientIp)
 	on POST("/account/orgs/:org/trusted") (
 		org: String,
 		body: TrustedRequest,
 		headers: RequestHeaders
-	)
-		-> Effect[HttpResult[TrustedPublisher]]
-		by v: Visitor
-		given Limits, Accounts, TrustedPublishing
-	{
-		let allowed <- Limits.account(headers.clientIp())
-		if !allowed {
-			rateLimited[TrustedPublisher]()
-		} else {
-			let who <- Accounts.principal(headers.bearer())
-			match who {
-				None => signInFirst[TrustedPublisher](),
-				Some(p) => {
-					let registered <- TrustedPublishing.register(p, org, body)
-					match registered {
-						Registered(publisher) => Created(publisher),
-						NotAllowed(c) => refusedChange[TrustedPublisher](c, org),
-						Invalid(why) => RawError(
-							BadRequest,
-							problem("bad_request", why),
-							"application/json"
-						),
-					}
-				},
-			}
+	) -> Effect[HttpResult[TrustedPublisher]] by v: Visitor given Accounts, TrustedPublishing {
+		let who <- Accounts.principal(headers.bearer())
+		match who {
+			None => signInFirst[TrustedPublisher](),
+			Some(p) => {
+				let registered <- TrustedPublishing.register(p, org, body)
+				match registered {
+					Registered(publisher) => Created(publisher),
+					NotAllowed(c) => refusedChange[TrustedPublisher](c, org),
+					Invalid(why) => RawError(
+						BadRequest,
+						problem("bad_request", why),
+						"application/json"
+					),
+				}
+			},
 		}
 	}
 
+	@rateLimit(AccountLimit, key: clientIp)
 	on DELETE("/account/orgs/:org/trusted/:id") (org: String, id: String, headers: RequestHeaders)
 		-> Effect[HttpResult[Acknowledged]]
 		by v: Visitor
-		given Limits, Accounts, TrustedPublishing
+		given Accounts, TrustedPublishing
 	{
-		let allowed <- Limits.account(headers.clientIp())
-		if !allowed {
-			rateLimited[Acknowledged]()
-		} else {
-			let who <- Accounts.principal(headers.bearer())
-			match who {
-				None => signInFirst[Acknowledged](),
-				Some(p) => {
-					let removed <- TrustedPublishing.remove(p, org, id)
-					match removed {
-						NoSuchToken => RawError(
-							NotFound,
-							problem("not_found", "`\(org)` has no such trusted publisher"),
-							"application/json"
-						),
-						other => changedAnswer(other, org),
-					}
-				},
-			}
+		let who <- Accounts.principal(headers.bearer())
+		match who {
+			None => signInFirst[Acknowledged](),
+			Some(p) => {
+				let removed <- TrustedPublishing.remove(p, org, id)
+				match removed {
+					NoSuchToken => RawError(
+						NotFound,
+						problem("not_found", "`\(org)` has no such trusted publisher"),
+						"application/json"
+					),
+					other => changedAnswer(other, org),
+				}
+			},
 		}
 	}
 
@@ -462,6 +446,7 @@ service trusted from http {
 	// The router's own refusals, in the protocol's shape.
 	on rejected(why: BoundaryRejection) -> Effect[HttpResult[()]] {
 		match why {
+			BoundaryRejection.RateLimited(_) => rateLimited[()](),
 			MethodNotAllowed => RawError(
 				MethodNotAllowed,
 				problem("method_not_allowed", "this endpoint doesn't take that method"),
