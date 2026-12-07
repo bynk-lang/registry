@@ -73,7 +73,7 @@ service is seen there before it is released.
 | `scripts/check-limits.sh` | The rate limits and the quota end to end, as CI runs it |
 | `scripts/check-export.sh` | The export and a restore drill end to end, as CI runs it |
 | `scripts/check-withdraw.sh` | A takedown and an organisation restore end to end, as CI runs it |
-| `scripts/check-deploy-lock.sh` | The deploy workflow's first check: `bynk.deploy.lock` records the environment's rate limiters, which CI can't allocate |
+| `scripts/check-deploy-lock.sh`, `scripts/test-check-deploy-lock.sh` | The deploy workflow's first check, and its tests: `bynk.deploy.lock` records the environment's rate limiters, which CI can't allocate |
 | `scripts/deploy-guard.sh`, `scripts/test-deploy-guard.sh` | The deploy workflow's ref guard, and its tests |
 | `scripts/install-release.sh` | Installs a release's `bynk` and admission module for a deploy, checked against its `SHA256SUMS` |
 | `scripts/registry-id.sh`, `scripts/test-registry-id.sh` | The registry id each environment may have (production `bynk`, staging anything else), and its tests |
@@ -364,10 +364,14 @@ Cloudflare location and approximately:
 |---|---|---|
 | 60 a minute | publish token (by its sha256) | `PUT`, yank and unyank |
 | 600 a minute | IP (`CF-Connecting-IP`) | the same: a flood guard only, since GitHub-hosted runners share addresses |
-| 60 a minute | IP | the account API: sign-in, polling, organisations, tokens |
+| 60 a minute | IP | the account API (sign-in, polling, organisations, tokens, registering trusted publishers) and the operator routes |
 | 10 a minute | repository (the token's `repository_id`) | the trusted-publishing exchange |
 
-Past one, a request is `429 rate_limited`. Reads aren't limited by the service.
+Past one, a request is `429 rate_limited`. The account and operator limit is
+the router's (`@rateLimit(AccountLimit, key: clientIp)`): it is asked before the
+body is read or the token checked, and its `429` also carries `Retry-After`, the
+limiter's period in seconds. Off Cloudflare's edge (under `bynk dev`), a request
+with no `CF-Connecting-IP` counts as the single client `unknown`. Reads aren't limited by the service.
 The edge serves most of them from its cache (see "Reading"), and read abuse is a
 matter for Cloudflare's WAF.
 The limits are in the source, so changing one is a release; `bynk deploy`

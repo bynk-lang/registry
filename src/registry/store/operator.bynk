@@ -345,41 +345,43 @@ service operator from http {
 			Err(d) => operatorDenial[WithdrawAnswer](d),
 		}
 		let reason = body.reason.trim()
-		let Some(why) = reasonProblem(reason) else {
-			if indexKey(org, package) == None {
-				RawError(
-					NotFound,
-					problem("not_found", "no package `\(org)/\(package)`"),
-					"application/json"
-				)
-			} else {
-				let done <- Takedown.withdraw(tokenId, org, package, version, reason)
-				match done {
-					TookDown(line, archive, edge) => Ok(WithdrawAnswer {
-						package: line.name,
-						version: line.version,
-						reason: line.withdrawn.getOrElse(reason),
-						archive: archive,
-						edge: edge,
-					}),
-					AlreadyDown(_) => RawError(
-						Conflict,
-						problem(
-							"withdrawn",
-							"`\(org)/\(package)` \(version) is already withdrawn, and its archive is gone"
-						),
-						"application/json"
-					),
-					NoSuchVersionHere => RawError(
+		match reasonProblem(reason) {
+			Some(why) => RawError(BadRequest, problem("invalid_reason", why), "application/json"),
+			None => {
+				if indexKey(org, package) == None {
+					RawError(
 						NotFound,
-						problem("not_found", "`\(org)/\(package)` has no version \(version)"),
+						problem("not_found", "no package `\(org)/\(package)`"),
 						"application/json"
-					),
-					TakedownFailed(why) => problemAt500[WithdrawAnswer](why),
+					)
+				} else {
+					let done <- Takedown.withdraw(tokenId, org, package, version, reason)
+					match done {
+						TookDown(line, archive, edge) => Ok(WithdrawAnswer {
+							package: line.name,
+							version: line.version,
+							reason: line.withdrawn.getOrElse(reason),
+							archive: archive,
+							edge: edge,
+						}),
+						AlreadyDown(_) => RawError(
+							Conflict,
+							problem(
+								"withdrawn",
+								"`\(org)/\(package)` \(version) is already withdrawn, and its archive is gone"
+							),
+							"application/json"
+						),
+						NoSuchVersionHere => RawError(
+							NotFound,
+							problem("not_found", "`\(org)/\(package)` has no version \(version)"),
+							"application/json"
+						),
+						TakedownFailed(why) => problemAt500[WithdrawAnswer](why),
+					}
 				}
-			}
+			},
 		}
-		RawError(BadRequest, problem("invalid_reason", why), "application/json")
 	}
 
 	---
