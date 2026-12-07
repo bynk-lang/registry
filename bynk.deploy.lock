@@ -1,0 +1,40 @@
+version = 1
+
+[environments.staging.kv]
+
+[environments.staging.r2_instances.registry-store.R2_BACKUP]
+name = "registry-store-backup-staging"
+
+[environments.staging.r2_instances.registry-store.R2_STORE]
+name = "registry-store-store-staging"
+
+[environments.staging.ratelimit_instances.registry-store.RATELIMIT_ACCOUNT_LIMIT]
+namespace_id = "854115966"
+
+[environments.staging.ratelimit_instances.registry-store.RATELIMIT_EXCHANGE_LIMIT]
+namespace_id = "754127664"
+
+[environments.staging.ratelimit_instances.registry-store.RATELIMIT_FLOOD_LIMIT]
+namespace_id = "788945758"
+
+[environments.staging.ratelimit_instances.registry-store.RATELIMIT_PUBLISH_LIMIT]
+namespace_id = "508216938"
+
+[environments.staging.workers.registry-store]
+deployed = true
+consumes = []
+
+[environments.staging.workers.registry-store.contracts]
+
+[environments.staging.workers.registry-store.expects]
+
+[environments.staging.agent_jurisdictions.registry-store]
+Directory = "none"
+ExportRun = "none"
+OrgUsage = "none"
+Organisation = "none"
+PackageIndex = "none"
+PublishToken = "none"
+Session = "none"
+Takedowns = "none"
+TrustedRepository = "none"
