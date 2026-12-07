@@ -69,15 +69,24 @@ agent TrustedRepository {
 
 	store entries: Map[String, TrustedEntry]
 	store spent: Cache[String, Bool] @ttl(1.day)
+	---
+	The `jti`s version 1 had spent, with when: a migrate step can't fill a
+	`Cache`, so they are kept here and honoured for `SpentFor` after `at`, and
+	no token is exchanged twice across the upgrade. Nothing new is written.
+	---
+	store spentBefore: Map[String, Instant]
 
 	---
 	Version 1 kept the entries as one list, and the spent `jti`s as a list it
-	pruned by hand. The entries are carried over by publisher id; the spent
-	list is dropped, which reopens only a token exchanged in the minutes
-	before the deploy that is still unexpired after it.
+	pruned by hand. The entries are carried over by publisher id, and the spent
+	`jti`s into `spentBefore`.
 	---
 	migrate from 1 (old: TrustedRepositoryV1) {
 		entries := Map.of(old.entries.map((e) => MapEntry { key: e.publisherId, value: e }))
+		spentBefore := Map.of(old.spent.map((t) => MapEntry {
+			key: t.jti,
+			value: Instant.fromEpochMillis(t.at),
+		}))
 		drop spent
 	}
 
@@ -97,11 +106,18 @@ agent TrustedRepository {
 
 	---
 	Spend the token `jti`: `true` the first time, `false` when it was already
-	exchanged within `SpentFor`, the `Cache`'s lifetime.
+	exchanged within `SpentFor`, the `Cache`'s lifetime, or before the upgrade
+	and less than `SpentFor` ago.
 	---
 	on call spend(jti: String) -> Effect[Bool] given Clock {
 		let seen <- spent.contains(jti)
-		if seen {
+		let before <- spentBefore.get(jti)
+		let now <- Clock.now()
+		let lately = match before {
+			Some(at) => at + SpentFor > now,
+			None => false,
+		}
+		if seen || lately {
 			false
 		} else {
 			let _ <- spent.put(jti, true)
@@ -115,6 +131,16 @@ A `TrustedRepository` as version 1 stored it, for its `migrate from 1` step.
 ---
 type TrustedRepositoryV1 = {
 	entries: List[TrustedEntry],
+	spent: List[SpentTokenV1],
+}
+
+---
+An OIDC token version 1 had exchanged: its `jti`, and when, in epoch
+milliseconds.
+---
+type SpentTokenV1 = {
+	jti: String,
+	at: Int,
 }
 
 ---

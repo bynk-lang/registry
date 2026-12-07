@@ -5,7 +5,8 @@
 # then serve this tree on the same state and check that its `migrate from`
 # steps read all of it: the session still signs in, the organisation lists the
 # same members, tokens and publisher, a token still publishes, a revoke still
-# revokes, and the publisher still exchanges.
+# revokes, a token exchanged before the upgrade isn't exchanged again after
+# it, and the publisher still exchanges.
 #
 #   BYNK=<path to bynk> scripts/check-upgrade.sh [<git ref of the older tree>]
 #
@@ -161,5 +162,6 @@ PY
 gone_id="$(python3 -c 'import json,sys; print([t["id"] for t in json.loads(sys.argv[1])["tokens"] if t["note"] == "gone"][0])' "$after")"
 expect 200 DELETE "/account/orgs/$org/tokens/$gone_id" "$ann" >/dev/null
 [[ "$(publishes "$gone")" == 401 ]] || fail "a token revoked after the upgrade still publishes"
+expect 403 POST /account/trusted/exchange "$(oidc upgrade-j1)" "{\"org\":\"$org\"}" >/dev/null
 expect 201 POST /account/trusted/exchange "$(oidc upgrade-j2)" "{\"org\":\"$org\"}" >/dev/null
-echo "check-upgrade: this tree reads it all: the session, the organisation, a live token, a revoke, the publisher"
+echo "check-upgrade: this tree reads it all: the session, the organisation, a live token, a revoke, the publisher, a spent token"

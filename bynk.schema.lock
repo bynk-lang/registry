@@ -869,3 +869,17 @@ type = "String"
 [[agents."registry.store.TrustedRepository".shapes.fields.paths]]
 path = "spent#1"
 type = "Bool"
+
+[[agents."registry.store.TrustedRepository".shapes.fields]]
+name = "spentBefore"
+kind = "Map"
+type = "String, Instant"
+refinement = "String, Instant"
+
+[[agents."registry.store.TrustedRepository".shapes.fields.paths]]
+path = "spentBefore#0"
+type = "String"
+
+[[agents."registry.store.TrustedRepository".shapes.fields.paths]]
+path = "spentBefore#1"
+type = "Instant"

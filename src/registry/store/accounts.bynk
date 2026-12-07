@@ -190,7 +190,9 @@ agent Organisation {
 	Restore the organisation from its export (R5a.2): its owner, members, block
 	and trusted publishers. Only an unclaimed name is restored, so a restore
 	never overwrites; a repeat of the very state is `AlreadyRestored`, so an
-	interrupted restore can be finished.
+	interrupted restore can be finished. The maps list by key, and an export
+	may hold its members and publishers in any order, so both sides are sorted
+	by id before they are compared.
 	---
 	on call restore(state: OrgExport) -> Effect[Restored] {
 		match owner {
@@ -198,9 +200,9 @@ agent Organisation {
 				let ms <- members.values.collect()
 				let ts <- trusted.values.collect()
 				if Some(o) == state.owner
-					&& ms == state.members
+					&& ms.sortBy((m) => m.id) == state.members.sortBy((m) => m.id)
 					&& blocked == state.blocked
-					&& ts == state.trusted {
+					&& ts.sortBy((p) => p.id) == state.trusted.sortBy((p) => p.id) {
 					AlreadyRestored
 				} else {
 					OtherwiseClaimed

@@ -507,6 +507,48 @@ suite registry.store {
 		)) == Some(true)
 	}
 
+	case "a restore of an export out of id order can be repeated" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"operate\"]}]"))
+		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
+		let cal = GitHubUser {
+			id: 9,
+			login: "cal",
+		}
+		let ann = GitHubUser {
+			id: 1,
+			login: "ann",
+		}
+		let publisher = (id: String, repositoryId: String) => TrustedPublisher {
+			id: id,
+			repository: "acme/r\(repositoryId)",
+			repositoryId: repositoryId,
+			workflow: ".github/workflows/release.yml",
+			environment: None,
+			can: ["publish"],
+		}
+		let state = OrgExport {
+			name: "acme",
+			owner: Some(cal),
+			members: [cal, ann],
+			blocked: false,
+			trusted: [publisher("zz", "1"), publisher("aa", "2")],
+		}
+		let r <- operator.PUT(
+			"/_operator/orgs/:org",
+			"acme",
+			state,
+			RequestHeaders.of(["Authorization: Bearer op"])
+		) by Visitor
+		expect r is Created(a) && a.ok
+		let again <- operator.PUT(
+			"/_operator/orgs/:org",
+			"acme",
+			state,
+			RequestHeaders.of(["Authorization: Bearer op"])
+		) by Visitor
+		expect again is Ok(a) && a.ok
+	}
+
 	case "an operator restores an unclaimed organisation from its export" {
 		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"operate\"]}]"))
 		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
