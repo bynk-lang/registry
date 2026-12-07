@@ -321,6 +321,11 @@ The operator routes. Every refusal is the protocol's JSON `{"error",
 "message"}`. They share the account API's per-IP limit.
 ---
 service operator from http {
+	// Stated, not defaulted: an organisation restore carries its whole export.
+	limits {
+		maxBody: 1_048_576,
+	}
+
 	---
 	Withdraw a version (the takedown): needs `withdraw`. Final. It answers
 	`200` with `"edge": "purge_failed"` when Cloudflare refused the purge: the

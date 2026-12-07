@@ -397,9 +397,7 @@ agent PublishToken {
 	---
 	on call revoke() -> Effect[()] {
 		let _ <- grant.update((current: Option[Grant]) => current.map((g: Grant) => Grant {
-			org: g.org,
-			can: g.can,
-			expiresAt: g.expiresAt,
+			...g,
 			revoked: true,
 		}))
 		Effect.pure(())
@@ -964,6 +962,11 @@ and publish tokens. Every answer is JSON; every refusal is the protocol's
 (`Authorization: Bearer bynka_…`), or an operator token with `operate`.
 ---
 service account from http {
+	// Stated, not defaulted: small JSON requests.
+	limits {
+		maxBody: 65_536,
+	}
+
 	---
 	Start signing in: open `verificationUri`, enter `userCode`, then poll.
 	---

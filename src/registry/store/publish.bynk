@@ -459,15 +459,8 @@ fn pkcs8v1(der: Bytes) -> Bytes {
 ---
 fn withYanked(l: Line, yanked: Bool) -> Line {
 	Line {
-		name: l.name,
-		version: l.version,
-		checksum: l.checksum,
-		deps: l.deps,
-		npm: l.npm,
-		toolchain: l.toolchain,
+		...l,
 		yanked: yanked,
-		withdrawn: l.withdrawn,
-		sig: l.sig,
 	}
 }
 
@@ -476,15 +469,9 @@ fn withYanked(l: Line, yanked: Bool) -> Line {
 ---
 fn withdrawnLine(l: Line, reason: String) -> Line {
 	Line {
-		name: l.name,
-		version: l.version,
-		checksum: l.checksum,
-		deps: l.deps,
-		npm: l.npm,
-		toolchain: l.toolchain,
+		...l,
 		yanked: true,
 		withdrawn: Some(reason),
-		sig: l.sig,
 	}
 }
 
@@ -493,14 +480,7 @@ fn withdrawnLine(l: Line, reason: String) -> Line {
 ---
 fn withSig(l: Line, sig: String) -> Line {
 	Line {
-		name: l.name,
-		version: l.version,
-		checksum: l.checksum,
-		deps: l.deps,
-		npm: l.npm,
-		toolchain: l.toolchain,
-		yanked: l.yanked,
-		withdrawn: l.withdrawn,
+		...l,
 		sig: sig,
 	}
 }

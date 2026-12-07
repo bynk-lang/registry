@@ -340,6 +340,11 @@ removing a trusted publisher (owner only, with an account token), and the
 exchange a GitHub Actions job makes with its OIDC token.
 ---
 service trusted from http {
+	// Stated, not defaulted: small JSON requests.
+	limits {
+		maxBody: 65_536,
+	}
+
 	---
 	Register a trusted publisher (R4): owner only. The repository is resolved
 	to GitHub's numeric id, which is what an exchange matches.
