@@ -39,13 +39,38 @@ type TokenInfo = {
 
 ---
 What a publish token may do, as the publish path checks it: one organisation,
-some of `publish`/`yank`, until `expiresAt` (epoch milliseconds), unless revoked.
+some of `publish`/`yank`, until `expiresAt`, unless revoked.
 ---
 type Grant = {
 	org: String,
 	can: List[String],
+	expiresAt: Instant,
+	revoked: Bool,
+}
+
+---
+A `Grant` as version 1 stored it, with `expiresAt` in epoch milliseconds.
+---
+type GrantV1 = {
+	org: String,
+	can: List[String],
 	expiresAt: Int,
 	revoked: Bool,
+}
+
+---
+A `PublishToken` as version 1 stored it, for its `migrate from 1` step.
+---
+type PublishTokenV1 = {
+	grant: Option[GrantV1],
+}
+
+---
+A `Session` as version 1 stored it, for its `migrate from 1` step.
+---
+type SessionV1 = {
+	user: Option[GitHubUser],
+	expiresAt: Int,
 }
 
 ---
@@ -113,10 +138,21 @@ agent Organisation {
 	key name: String
 
 	store owner: Cell[Option[GitHubUser]] = None
-	store members: Cell[List[GitHubUser]] = []
+	store members: Map[Int, GitHubUser]
 	store blocked: Cell[Bool] = false
-	store tokens: Cell[List[TokenInfo]] = []
-	store trusted: Cell[List[TrustedPublisher]] = []
+	store tokens: Map[String, TokenInfo] @indexed(by: mintedBy)
+	store trusted: Map[String, TrustedPublisher]
+
+	---
+	Version 2 kept each collection as one list in one record; each is now a
+	map keyed by its id, so a handler reads and writes only the entries it
+	touches.
+	---
+	migrate from 2 (old: OrganisationV2) {
+		members := Map.of(old.members.map((m) => MapEntry { key: m.id, value: m }))
+		tokens := Map.of(old.tokens.map((t) => MapEntry { key: t.id, value: t }))
+		trusted := Map.of(old.trusted.map((p) => MapEntry { key: p.id, value: p }))
+	}
 
 	---
 	Claim the name for `who`, who becomes its owner and first member; `block`
@@ -127,7 +163,7 @@ agent Organisation {
 			Some(o) => if o.id == who.id { AlreadyYours(blocked) } else { Taken },
 			None => {
 				owner := Some(who)
-				members := [who]
+				let _ <- members.put(who.id, who)
 				blocked := block
 				ClaimedNow
 			},
@@ -139,15 +175,13 @@ agent Organisation {
 	and trusted publishers. Token digests stay out: tokens are short-lived.
 	---
 	on call snapshot() -> Effect[OrgExport] {
-		let o = owner
-		let ms = members
-		let b = blocked
-		let ts = trusted
+		let ms <- members.values.collect()
+		let ts <- trusted.values.collect()
 		OrgExport {
 			name: self.name,
-			owner: o,
+			owner: owner,
 			members: ms,
-			blocked: b,
+			blocked: blocked,
 			trusted: ts,
 		}
 	}
@@ -156,71 +190,69 @@ agent Organisation {
 	Restore the organisation from its export (R5a.2): its owner, members, block
 	and trusted publishers. Only an unclaimed name is restored, so a restore
 	never overwrites; a repeat of the very state is `AlreadyRestored`, so an
-	interrupted restore can be finished.
+	interrupted restore can be finished. The maps list by key, and an export
+	may hold its members and publishers in any order, so both sides are sorted
+	by id before they are compared.
 	---
 	on call restore(state: OrgExport) -> Effect[Restored] {
-		let current = owner
-		match current {
-			Some(o) => if Some(o) == state.owner
-				&& members == state.members
-				&& blocked == state.blocked
-				&& trusted == state.trusted {
-				AlreadyRestored
-			} else {
-				OtherwiseClaimed
+		match owner {
+			Some(o) => {
+				let ms <- members.values.collect()
+				let ts <- trusted.values.collect()
+				if Some(o) == state.owner
+					&& ms.sortBy((m) => m.id) == state.members.sortBy((m) => m.id)
+					&& blocked == state.blocked
+					&& ts.sortBy((p) => p.id) == state.trusted.sortBy((p) => p.id) {
+					AlreadyRestored
+				} else {
+					OtherwiseClaimed
+				}
 			},
 			None => {
 				owner := state.owner
-				members := state.members
 				blocked := state.blocked
-				trusted := state.trusted
+				let _ <- state.members.traverse((m) => members.put(m.id, m))
+				let _ <- state.trusted.traverse((p) => trusted.put(p.id, p))
 				RestoredNow
 			},
 		}
 	}
 
 	on call setBlocked(who: Principal, block: Bool) -> Effect[Changed] {
-		match ownerCheck(owner, who) {
-			Done => {
-				blocked := block
-				Done
-			},
+		let Changed.Done = ownerCheck(owner, who) else match {
 			refused => refused,
 		}
+		blocked := block
+		Done
 	}
 
 	on call addMember(who: Principal, member: GitHubUser) -> Effect[Changed] {
-		match ownerCheck(owner, who) {
-			Done => {
-				let _ <- members.update((ms: List[GitHubUser]) => ms
-					.filter((m) => m.id != member.id)
-					.append(member))
-				Done
-			},
+		let Changed.Done = ownerCheck(owner, who) else match {
 			refused => refused,
 		}
+		let _ <- members.put(member.id, member)
+		Done
 	}
 
 	on call removeMember(who: Principal, id: Int) -> Effect[Changed] {
 		let current = owner
-		let present = members
-		match ownerCheck(current, who) {
-			Done => if current.map((o) => o.id == id).getOrElse(false) {
-				OwnerStays
-			} else {
-				if !present.any((m) => m.id == id) {
-					NoSuchMember
-				} else {
-					let _ <- members.update((ms: List[GitHubUser]) => ms.filter((m) => m.id != id))
-					// Their tokens go with them: a token works only while it is
-					// listed here, so unlisting them revokes them all at once.
-					let _ <- tokens.update((ts: List[TokenInfo]) => ts.filter(
-						(t) => t.mintedBy != id
-					))
-					Done
-				}
-			},
+		let Changed.Done = ownerCheck(current, who) else match {
 			refused => refused,
+		}
+		let present <- members.contains(id)
+		if current.map((o) => o.id == id).getOrElse(false) {
+			OwnerStays
+		} else {
+			if !present {
+				NoSuchMember
+			} else {
+				let _ <- members.remove(id)
+				// Their tokens go with them: a token works only while it is listed
+				// here, so unlisting them revokes them all at once.
+				let theirs <- tokens.filter((t) => t.mintedBy == id).collect()
+				let _ <- theirs.traverse((t) => tokens.remove(t.id))
+				Done
+			}
 		}
 	}
 
@@ -229,17 +261,19 @@ agent Organisation {
 	failure between the two leaves a listed token that authorises nothing.
 	---
 	on call issue(who: Principal, info: TokenInfo, now: Int) -> Effect[Changed] {
-		match memberCheck(owner, members, who) {
-			Done => {
-				// #2381 (R4): lapsed tokens are dropped as new ones are listed, so
-				// short-lived trusted-publishing tokens don't accumulate.
-				let _ <- tokens.update((ts: List[TokenInfo]) => ts
-					.filter((t) => t.expiresAt > now)
-					.append(info))
-				Done
-			},
+		let isMember <- match who {
+			Person(u) => members.contains(u.id),
+			Operator => Effect.pure(false),
+		}
+		let Changed.Done = memberCheck(owner, isMember, who) else match {
 			refused => refused,
 		}
+		// #2381 (R4): lapsed tokens are dropped as new ones are listed, so
+		// short-lived trusted-publishing tokens don't accumulate.
+		let lapsed <- tokens.values.filter((t) => t.expiresAt <= now).collect()
+		let _ <- lapsed.traverse((t) => tokens.remove(t.id))
+		let _ <- tokens.put(info.id, info)
+		Done
 	}
 
 	---
@@ -248,21 +282,23 @@ agent Organisation {
 	---
 	on call mayRevoke(who: Principal, id: String) -> Effect[Changed] {
 		let current = owner
-		let listed = tokens
-		match memberCheck(current, members, who) {
-			Done => match listed.filter((t) => t.id == id).first() {
-				None => NoSuchToken,
-				Some(t) => match who {
-					Operator => Done,
-					Person(u) => if t.mintedBy == u.id
-						|| current.map((o) => o.id == u.id).getOrElse(false) {
-						Done
-					} else {
-						NotOwner
-					},
-				},
-			},
+		let isMember <- match who {
+			Person(u) => members.contains(u.id),
+			Operator => Effect.pure(false),
+		}
+		let Changed.Done = memberCheck(current, isMember, who) else match {
 			refused => refused,
+		}
+		let listed <- tokens.get(id)
+		let Some(t) = listed else { NoSuchToken }
+		match who {
+			Operator => Done,
+			Person(u) => if t.mintedBy == u.id
+				|| current.map((o) => o.id == u.id).getOrElse(false) {
+				Done
+			} else {
+				NotOwner
+			},
 		}
 	}
 
@@ -270,7 +306,7 @@ agent Organisation {
 	Drop a revoked token from the list, after its grant was revoked.
 	---
 	on call forget(id: String) -> Effect[()] {
-		let _ <- tokens.update((ts: List[TokenInfo]) => ts.filter((t) => t.id != id))
+		let _ <- tokens.remove(id)
 		Effect.pure(())
 	}
 
@@ -279,13 +315,11 @@ agent Organisation {
 	is indexed by repository, so a half-done registration mints nothing.
 	---
 	on call addTrusted(who: Principal, publisher: TrustedPublisher) -> Effect[Changed] {
-		match ownerCheck(owner, who) {
-			Done => {
-				let _ <- trusted.update((ps: List[TrustedPublisher]) => ps.append(publisher))
-				Done
-			},
+		let Changed.Done = ownerCheck(owner, who) else match {
 			refused => refused,
 		}
+		let _ <- trusted.put(publisher.id, publisher)
+		Done
 	}
 
 	---
@@ -293,18 +327,18 @@ agent Organisation {
 	repository first, then dropped here with `forgetTrusted`.
 	---
 	on call findTrusted(who: Principal, id: String) -> Effect[Result[TrustedPublisher, Changed]] {
-		let listed = trusted
-		match ownerCheck(owner, who) {
-			Done => match listed.filter((p) => p.id == id).first() {
-				Some(p) => Ok(p),
-				None => Err(NoSuchToken),
-			},
+		let Changed.Done = ownerCheck(owner, who) else match {
 			refused => Err(refused),
+		}
+		let found <- trusted.get(id)
+		match found {
+			Some(p) => Ok(p),
+			None => Err(NoSuchToken),
 		}
 	}
 
 	on call forgetTrusted(id: String) -> Effect[()] {
-		let _ <- trusted.update((ps: List[TrustedPublisher]) => ps.filter((p) => p.id != id))
+		let _ <- trusted.remove(id)
 		Effect.pure(())
 	}
 
@@ -313,25 +347,27 @@ agent Organisation {
 	through a listed one.
 	---
 	on call listedTrusted() -> Effect[List[String]] {
-		let listed = trusted
-		listed.map((p) => p.id)
+		trusted.keys.collect()
 	}
 
 	on call view(who: Principal) -> Effect[Option[OrgView]] {
-		match memberCheck(owner, members, who) {
-			Done => match owner {
-				None => None,
-				Some(o) => Some(OrgView {
-					name: self.name,
-					owner: o,
-					members: members,
-					blocked: blocked,
-					tokens: tokens,
-					trusted: trusted,
-				}),
-			},
-			_ => None,
+		let isMember <- match who {
+			Person(u) => members.contains(u.id),
+			Operator => Effect.pure(false),
 		}
+		let Changed.Done = memberCheck(owner, isMember, who) else { None }
+		let Some(o) = owner else { None }
+		let ms <- members.values.collect()
+		let ts <- tokens.values.collect()
+		let ps <- trusted.values.collect()
+		Some(OrgView {
+			name: self.name,
+			owner: o,
+			members: ms,
+			blocked: blocked,
+			tokens: ts,
+			trusted: ps,
+		})
 	}
 
 	---
@@ -341,14 +377,28 @@ agent Organisation {
 	while listed, so removing its minter, or revoking it, ends it.
 	---
 	on call status(token: Option[String]) -> Effect[OrgStatus] {
+		let listed <- match token {
+			Some(id) => tokens.contains(id),
+			None => Effect.pure(true),
+		}
 		let current = owner
-		let listed = tokens
 		OrgStatus {
 			claimed: current.isSome(),
 			blocked: blocked,
-			listed: token.map((id) => listed.any((t) => t.id == id)).getOrElse(true),
+			listed: listed,
 		}
 	}
+}
+
+---
+An `Organisation` as version 2 stored it, for its `migrate from 2` step.
+---
+type OrganisationV2 = {
+	owner: Option[GitHubUser],
+	members: List[GitHubUser],
+	blocked: Bool,
+	tokens: List[TokenInfo],
+	trusted: List[TrustedPublisher],
 }
 
 ---
@@ -367,12 +417,12 @@ fn ownerCheck(owner: Option[GitHubUser], who: Principal) -> Changed {
 ---
 Whether `who` is a member (an operator acts as owner, so as a member too).
 ---
-fn memberCheck(owner: Option[GitHubUser], members: List[GitHubUser], who: Principal) -> Changed {
+fn memberCheck(owner: Option[GitHubUser], isMember: Bool, who: Principal) -> Changed {
 	match owner {
 		None => NoSuchOrg,
 		Some(_) => match who {
 			Operator => Done,
-			Person(u) => if members.any((m) => m.id == u.id) { Done } else { NotMember },
+			Person(_) => if isMember { Done } else { NotMember },
 		},
 	}
 }
@@ -385,6 +435,18 @@ agent PublishToken {
 	key digest: String
 
 	store grant: Cell[Option[Grant]] = None
+
+	---
+	Version 1 kept `expiresAt` as epoch milliseconds.
+	---
+	migrate from 1 (old: PublishTokenV1) {
+		grant := old.grant.map((g) => Grant {
+			org: g.org,
+			can: g.can,
+			expiresAt: Instant.fromEpochMillis(g.expiresAt),
+			revoked: g.revoked,
+		})
+	}
 
 	on call set(g: Grant) -> Effect[()] {
 		grant := Some(g)
@@ -403,7 +465,7 @@ agent PublishToken {
 		Effect.pure(())
 	}
 
-	on call check(org: String, can: String, now: Int) -> Effect[TokenCheck] {
+	on call check(org: String, can: String, now: Instant) -> Effect[TokenCheck] {
 		match grant {
 			None => NotIssued,
 			Some(g) => if g.revoked {
@@ -430,21 +492,33 @@ agent Session {
 	key digest: String
 
 	store user: Cell[Option[GitHubUser]] = None
-	store expiresAt: Cell[Int] = 0
+	store expiresAt: Cell[Option[Instant]] = None
 
-	on call start(u: GitHubUser, until: Int) -> Effect[()] {
+	---
+	Version 1 kept `expiresAt` as epoch milliseconds, `0` with no session.
+	---
+	migrate from 1 (old: SessionV1) {
+		expiresAt := if old.user.isSome() {
+			Some(Instant.fromEpochMillis(old.expiresAt))
+		} else {
+			None
+		}
+	}
+
+	on call start(u: GitHubUser, until: Instant) -> Effect[()] {
 		user := Some(u)
-		expiresAt := until
+		expiresAt := Some(until)
 		Effect.pure(())
 	}
 
-	on call who(now: Int) -> Effect[Option[GitHubUser]] {
-		if now < expiresAt { user } else { None }
+	on call who(now: Instant) -> Effect[Option[GitHubUser]] {
+		let until = expiresAt
+		if until.map((t) => now < t).getOrElse(false) { user } else { None }
 	}
 
 	on call end() -> Effect[()] {
 		user := None
-		expiresAt := 0
+		expiresAt := None
 		Effect.pure(())
 	}
 }
@@ -461,14 +535,14 @@ capability Accounts {
 	fn signIn(user: GitHubUser) -> Effect[SignedIn]
 	fn signOut(token: Option[String]) -> Effect[()]
 	---
-	Mint a publish token for `org`, as `who`, lasting `millis` milliseconds:
+	Mint a publish token for `org`, as `who`, lasting `lasts`:
 	the token (shown once) and how it is listed, or why it was refused.
 	---
 	fn mint(
 		who: Principal,
 		org: String,
 		can: List[String],
-		millis: Int,
+		lasts: Duration,
 		note: String
 	) -> Effect[Result[Minted, Changed]]
 	fn revoke(who: Principal, org: String, id: String) -> Effect[Changed]
@@ -510,7 +584,7 @@ provides Accounts = AgentAccounts given Secrets, Random, Clock, Crypto {
 				let hex = digest.toHex()
 				if t.startsWith("bynka_") {
 					let now <- Clock.now()
-					let found <- Session(hex).who(now.toEpochMillis())
+					let found <- Session(hex).who(now)
 					Effect.pure(found.map((u) => Person(u)))
 				} else {
 					let table <- Secrets.get("REGISTRY_TOKENS")
@@ -534,9 +608,9 @@ provides Accounts = AgentAccounts given Secrets, Random, Clock, Crypto {
 		let token = "bynka_".concat(raw.toHex())
 		let digest <- Crypto.digest(Sha256, Bytes.fromUtf8(token))
 		let now <- Clock.now()
-		let until = now.toEpochMillis() + SessionLasts.toMillis()
+		let until = now + SessionLasts
 		let _ <- Session(digest.toHex()).start(user, until)
-		Effect.pure(SignedIn { token: token, login: user.login, expiresAt: until })
+		Effect.pure(SignedIn { token: token, login: user.login, expiresAt: until.toEpochMillis() })
 	}
 
 	fn signOut(token: Option[String]) -> Effect[()] {
@@ -553,7 +627,7 @@ provides Accounts = AgentAccounts given Secrets, Random, Clock, Crypto {
 		who: Principal,
 		org: String,
 		can: List[String],
-		millis: Int,
+		lasts: Duration,
 		note: String
 	) -> Effect[Result[Minted, Changed]] {
 		let raw <- Random.bytes(32)
@@ -561,7 +635,7 @@ provides Accounts = AgentAccounts given Secrets, Random, Clock, Crypto {
 		let digest <- Crypto.digest(Sha256, Bytes.fromUtf8(token))
 		let id = digest.toHex()
 		let now <- Clock.now()
-		let until = now.toEpochMillis() + millis
+		let until = now + lasts
 		let minter = match who {
 			Person(u) => u.id,
 			Operator => 0,
@@ -569,7 +643,7 @@ provides Accounts = AgentAccounts given Secrets, Random, Clock, Crypto {
 		let info = TokenInfo {
 			id: id,
 			can: can,
-			expiresAt: until,
+			expiresAt: until.toEpochMillis(),
 			note: note,
 			mintedBy: minter,
 		}
@@ -1199,7 +1273,7 @@ service account from http {
 						p,
 						org,
 						body.can.distinct(),
-						body.days * Day.toMillis(),
+						Day * body.days,
 						body.note
 					)
 					match minted {

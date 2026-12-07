@@ -203,6 +203,19 @@ suite registry.store {
 		}
 	}
 
+	case "a spent jti is refused for a day, then forgotten" {
+		let first <- TrustedRepository("4242").spend("j1")
+		expect first
+		let again <- TrustedRepository("4242").spend("j1")
+		expect !again
+		advance Clock by 23.hours
+		let stillSpent <- TrustedRepository("4242").spend("j1")
+		expect !stillSpent
+		advance Clock by 2.hours
+		let forgotten <- TrustedRepository("4242").spend("j1")
+		expect forgotten
+	}
+
 	case "lapsed tokens are dropped as new ones are listed" {
 		let ann = GitHubUser {
 			id: 1,

@@ -73,6 +73,7 @@ service is seen there before it is released.
 | `scripts/check-limits.sh` | The rate limits and the quota end to end, as CI runs it |
 | `scripts/check-export.sh` | The export and a restore drill end to end, as CI runs it |
 | `scripts/check-withdraw.sh` | A takedown and an organisation restore end to end, as CI runs it |
+| `scripts/check-upgrade.sh` | Stored state across an upgrade: the base branch's tree writes accounts, tokens and a trusted publisher, and this tree reads them through its `migrate from` steps, as CI runs it |
 | `scripts/check-deploy-lock.sh`, `scripts/test-check-deploy-lock.sh` | The deploy workflow's first check, and its tests: `bynk.deploy.lock` records the environment's rate limiters, which CI can't allocate |
 | `scripts/deploy-guard.sh`, `scripts/test-deploy-guard.sh` | The deploy workflow's ref guard, and its tests |
 | `scripts/install-release.sh` | Installs a release's `bynk` and admission module for a deploy, checked against its `SHA256SUMS` |

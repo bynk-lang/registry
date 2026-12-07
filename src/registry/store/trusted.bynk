@@ -54,14 +54,6 @@ type TrustedEntry = {
 }
 
 ---
-An OIDC token this repository has exchanged: its `jti`, and when.
----
-type SpentToken = {
-	jti: String,
-	at: Int,
-}
-
----
 How long an exchanged token's `jti` is remembered: a day, far longer than any
 GitHub Actions OIDC token lives, so a token is exchanged at most once.
 ---
@@ -75,42 +67,80 @@ exchanged, so a leaked token can't be exchanged again.
 agent TrustedRepository {
 	key repositoryId: String
 
-	store entries: Cell[List[TrustedEntry]] = []
-	store spent: Cell[List[SpentToken]] = []
+	store entries: Map[String, TrustedEntry]
+	store spent: Cache[String, Bool] @ttl(1.day)
+	---
+	The `jti`s version 1 had spent, with when: a migrate step can't fill a
+	`Cache`, so they are kept here and honoured for `SpentFor` after `at`, and
+	no token is exchanged twice across the upgrade. Nothing new is written.
+	---
+	store spentBefore: Map[String, Instant]
+
+	---
+	Version 1 kept the entries as one list, and the spent `jti`s as a list it
+	pruned by hand. The entries are carried over by publisher id, and the spent
+	`jti`s into `spentBefore`.
+	---
+	migrate from 1 (old: TrustedRepositoryV1) {
+		entries := Map.of(old.entries.map((e) => MapEntry { key: e.publisherId, value: e }))
+		spentBefore := Map.of(old.spent.map((t) => MapEntry {
+			key: t.jti,
+			value: Instant.fromEpochMillis(t.at),
+		}))
+		drop spent
+	}
 
 	on call add(entry: TrustedEntry) -> Effect[()] {
-		let _ <- entries.update((es: List[TrustedEntry]) => es
-			.filter((e) => e.publisherId != entry.publisherId)
-			.append(entry))
+		let _ <- entries.put(entry.publisherId, entry)
 		Effect.pure(())
 	}
 
 	on call remove(publisherId: String) -> Effect[()] {
-		let _ <- entries.update((es: List[TrustedEntry]) => es.filter(
-			(e) => e.publisherId != publisherId
-		))
+		let _ <- entries.remove(publisherId)
 		Effect.pure(())
 	}
 
 	on call list() -> Effect[List[TrustedEntry]] {
-		entries
+		entries.values.collect()
 	}
 
 	---
-	Spend the token `jti` at `now`: `true` the first time, `false` when it was
-	already exchanged. Tokens older than `SpentFor` are forgotten as it goes.
+	Spend the token `jti`: `true` the first time, `false` when it was already
+	exchanged within `SpentFor`, the `Cache`'s lifetime, or before the upgrade
+	and less than `SpentFor` ago.
 	---
-	on call spend(jti: String, now: Int) -> Effect[Bool] {
-		let seen = spent
-		let since = now - SpentFor.toMillis()
-		if seen.any((t) => t.jti == jti && t.at > since) {
+	on call spend(jti: String) -> Effect[Bool] given Clock {
+		let seen <- spent.contains(jti)
+		let before <- spentBefore.get(jti)
+		let now <- Clock.now()
+		let lately = match before {
+			Some(at) => at + SpentFor > now,
+			None => false,
+		}
+		if seen || lately {
 			false
 		} else {
-			let _ <- spent.update((ts: List[SpentToken]) => ts.filter((t) => t.at > since
-				&& t.jti != jti).append(SpentToken { jti: jti, at: now }))
+			let _ <- spent.put(jti, true)
 			true
 		}
 	}
+}
+
+---
+A `TrustedRepository` as version 1 stored it, for its `migrate from 1` step.
+---
+type TrustedRepositoryV1 = {
+	entries: List[TrustedEntry],
+	spent: List[SpentTokenV1],
+}
+
+---
+An OIDC token version 1 had exchanged: its `jti`, and when, in epoch
+milliseconds.
+---
+type SpentTokenV1 = {
+	jti: String,
+	at: Int,
 }
 
 ---
@@ -256,10 +286,8 @@ provides TrustedPublishing = AgentTrustedPublishing given GitHub, Accounts, Rand
 							if claims.jti == "" {
 								Effect.pure(NotTrusted("the token has no `jti`"))
 							} else {
-								let now <- Clock.now()
 								let fresh <- TrustedRepository(claims.repositoryId).spend(
-									claims.jti,
-									now.toEpochMillis()
+									claims.jti
 								)
 								if !fresh {
 									Effect.pure(NotTrusted("that token was already exchanged"))
@@ -268,7 +296,7 @@ provides TrustedPublishing = AgentTrustedPublishing given GitHub, Accounts, Rand
 										Operator,
 										org,
 										entry.can,
-										ExchangedLasts.toMillis(),
+										ExchangedLasts,
 										"trusted: \(claims.repository)@\(claims.ref)"
 									)
 									Effect.pure(match minted {

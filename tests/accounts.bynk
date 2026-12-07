@@ -104,21 +104,21 @@ suite registry.store {
 		let _ <- PublishToken("d1").set(Grant {
 			org: "acme",
 			can: ["publish"],
-			expiresAt: 1000,
+			expiresAt: Instant.fromEpochMillis(1000),
 			revoked: false,
 		})
-		let ok <- PublishToken("d1").check("acme", "publish", 500)
+		let ok <- PublishToken("d1").check("acme", "publish", Instant.fromEpochMillis(500))
 		expect ok is Allowed
-		let yank <- PublishToken("d1").check("acme", "yank", 500)
+		let yank <- PublishToken("d1").check("acme", "yank", Instant.fromEpochMillis(500))
 		expect yank is CantDo
-		let other <- PublishToken("d1").check("globex", "publish", 500)
+		let other <- PublishToken("d1").check("globex", "publish", Instant.fromEpochMillis(500))
 		expect other is OtherOrg
-		let late <- PublishToken("d1").check("acme", "publish", 1000)
+		let late <- PublishToken("d1").check("acme", "publish", Instant.fromEpochMillis(1000))
 		expect late is Lapsed
 		let _ <- PublishToken("d1").revoke()
-		let revoked <- PublishToken("d1").check("acme", "publish", 500)
+		let revoked <- PublishToken("d1").check("acme", "publish", Instant.fromEpochMillis(500))
 		expect revoked is Revoked
-		let never <- PublishToken("d2").check("acme", "publish", 500)
+		let never <- PublishToken("d2").check("acme", "publish", Instant.fromEpochMillis(500))
 		expect never is NotIssued
 	}
 
@@ -127,13 +127,13 @@ suite registry.store {
 			id: 1,
 			login: "ann",
 		}
-		let _ <- Session("s1").start(ann, 1000)
-		let now <- Session("s1").who(500)
+		let _ <- Session("s1").start(ann, Instant.fromEpochMillis(1000))
+		let now <- Session("s1").who(Instant.fromEpochMillis(500))
 		expect now == Some(ann)
-		let later <- Session("s1").who(1000)
+		let later <- Session("s1").who(Instant.fromEpochMillis(1000))
 		expect later == None
 		let _ <- Session("s1").end()
-		let ended <- Session("s1").who(500)
+		let ended <- Session("s1").who(Instant.fromEpochMillis(500))
 		expect ended == None
 	}
 
@@ -223,7 +223,7 @@ suite registry.store {
 			login: "ann",
 		}
 		let _ <- Organisation("acme").claim(ann, false)
-		let minted <- Accounts.mint(Person(ann), "acme", ["publish"], 30 * Day.toMillis(), "ci")
+		let minted <- Accounts.mint(Person(ann), "acme", ["publish"], 30.days, "ci")
 		match minted {
 			Ok(m) => {
 				let bearer = RequestHeaders.of(["Authorization: Bearer ".concat(m.token)])
@@ -269,7 +269,7 @@ suite registry.store {
 			login: "ann",
 		}
 		let _ <- Organisation("held").claim(ann, true)
-		let minted <- Accounts.mint(Person(ann), "held", ["publish"], 30 * Day.toMillis(), "")
+		let minted <- Accounts.mint(Person(ann), "held", ["publish"], 30.days, "")
 		match minted {
 			Ok(m) => {
 				let r <- api.PUT(
@@ -300,7 +300,7 @@ suite registry.store {
 			login: "bob",
 		}
 		let _ <- Organisation("acme").claim(ann, false)
-		let minted <- Accounts.mint(Person(bob), "acme", ["publish"], 30 * Day.toMillis(), "")
+		let minted <- Accounts.mint(Person(bob), "acme", ["publish"], 30.days, "")
 		expect minted is Err(NotMember)
 	}
 
@@ -316,7 +316,7 @@ suite registry.store {
 		}
 		let _ <- Organisation("acme").claim(ann, false)
 		let _ <- Organisation("acme").addMember(Person(ann), bob)
-		let minted <- Accounts.mint(Person(bob), "acme", ["publish"], 30 * Day.toMillis(), "")
+		let minted <- Accounts.mint(Person(bob), "acme", ["publish"], 30.days, "")
 		match minted {
 			Ok(m) => {
 				let bearer = RequestHeaders.of(["Authorization: Bearer ".concat(m.token)])

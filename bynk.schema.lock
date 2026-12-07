@@ -177,7 +177,7 @@ path = "bytes"
 type = "Int"
 
 [agents."registry.store.Organisation"]
-version = 2
+version = 3
 floor = 1
 
 [[agents."registry.store.Organisation".shapes]]
@@ -350,6 +350,148 @@ type = "String"
 path = "trusted[].workflow"
 type = "String"
 
+[[agents."registry.store.Organisation".shapes]]
+version = 3
+additive = false
+
+[[agents."registry.store.Organisation".shapes.fields]]
+name = "blocked"
+kind = "Cell"
+type = "Bool"
+refinement = "Bool"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "blocked"
+type = "Bool"
+
+[[agents."registry.store.Organisation".shapes.fields]]
+name = "members"
+kind = "Map"
+type = "Int, {id: Int, login: String}"
+refinement = "Int, {id: Int, login: String}"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "members#0"
+type = "Int"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "members#1"
+type = "{}"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "members#1.id"
+type = "Int"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "members#1.login"
+type = "String"
+
+[[agents."registry.store.Organisation".shapes.fields]]
+name = "owner"
+kind = "Cell"
+type = "Option[{id: Int, login: String}]"
+refinement = "Option[{id: Int, login: String}]"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "owner"
+type = "Option"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "owner?"
+type = "{}"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "owner?.id"
+type = "Int"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "owner?.login"
+type = "String"
+
+[[agents."registry.store.Organisation".shapes.fields]]
+name = "tokens"
+kind = "Map"
+type = "String, {can: List[String], expiresAt: Int, id: String, mintedBy: Int, note: String}"
+refinement = "String, {can: List[String], expiresAt: Int, id: String, mintedBy: Int, note: String}"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "tokens#0"
+type = "String"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "tokens#1"
+type = "{}"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "tokens#1.can"
+type = "List"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "tokens#1.can[]"
+type = "String"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "tokens#1.expiresAt"
+type = "Int"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "tokens#1.id"
+type = "String"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "tokens#1.mintedBy"
+type = "Int"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "tokens#1.note"
+type = "String"
+
+[[agents."registry.store.Organisation".shapes.fields]]
+name = "trusted"
+kind = "Map"
+type = "String, {can: List[String], environment: Option[String], id: String, repository: String, repositoryId: String, workflow: String}"
+refinement = "String, {can: List[String], environment: Option[String], id: String, repository: String, repositoryId: String, workflow: String}"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "trusted#0"
+type = "String"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "trusted#1"
+type = "{}"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "trusted#1.can"
+type = "List"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "trusted#1.can[]"
+type = "String"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "trusted#1.environment"
+type = "Option"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "trusted#1.environment?"
+type = "String"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "trusted#1.id"
+type = "String"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "trusted#1.repository"
+type = "String"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "trusted#1.repositoryId"
+type = "String"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "trusted#1.workflow"
+type = "String"
+
 [agents."registry.store.PackageIndex"]
 version = 1
 floor = 1
@@ -383,7 +525,7 @@ path = "lines[]"
 type = "Line"
 
 [agents."registry.store.PublishToken"]
-version = 1
+version = 2
 floor = 1
 
 [[agents."registry.store.PublishToken".shapes]]
@@ -424,8 +566,46 @@ type = "String"
 path = "grant?.revoked"
 type = "Bool"
 
+[[agents."registry.store.PublishToken".shapes]]
+version = 2
+additive = false
+
+[[agents."registry.store.PublishToken".shapes.fields]]
+name = "grant"
+kind = "Cell"
+type = "Option[{can: List[String], expiresAt: Instant, org: String, revoked: Bool}]"
+refinement = "Option[{can: List[String], expiresAt: Instant, org: String, revoked: Bool}]"
+
+[[agents."registry.store.PublishToken".shapes.fields.paths]]
+path = "grant"
+type = "Option"
+
+[[agents."registry.store.PublishToken".shapes.fields.paths]]
+path = "grant?"
+type = "{}"
+
+[[agents."registry.store.PublishToken".shapes.fields.paths]]
+path = "grant?.can"
+type = "List"
+
+[[agents."registry.store.PublishToken".shapes.fields.paths]]
+path = "grant?.can[]"
+type = "String"
+
+[[agents."registry.store.PublishToken".shapes.fields.paths]]
+path = "grant?.expiresAt"
+type = "Instant"
+
+[[agents."registry.store.PublishToken".shapes.fields.paths]]
+path = "grant?.org"
+type = "String"
+
+[[agents."registry.store.PublishToken".shapes.fields.paths]]
+path = "grant?.revoked"
+type = "Bool"
+
 [agents."registry.store.Session"]
-version = 1
+version = 2
 floor = 1
 
 [[agents."registry.store.Session".shapes]]
@@ -441,6 +621,46 @@ refinement = "Int"
 [[agents."registry.store.Session".shapes.fields.paths]]
 path = "expiresAt"
 type = "Int"
+
+[[agents."registry.store.Session".shapes.fields]]
+name = "user"
+kind = "Cell"
+type = "Option[{id: Int, login: String}]"
+refinement = "Option[{id: Int, login: String}]"
+
+[[agents."registry.store.Session".shapes.fields.paths]]
+path = "user"
+type = "Option"
+
+[[agents."registry.store.Session".shapes.fields.paths]]
+path = "user?"
+type = "{}"
+
+[[agents."registry.store.Session".shapes.fields.paths]]
+path = "user?.id"
+type = "Int"
+
+[[agents."registry.store.Session".shapes.fields.paths]]
+path = "user?.login"
+type = "String"
+
+[[agents."registry.store.Session".shapes]]
+version = 2
+additive = false
+
+[[agents."registry.store.Session".shapes.fields]]
+name = "expiresAt"
+kind = "Cell"
+type = "Option[Instant]"
+refinement = "Option[Instant]"
+
+[[agents."registry.store.Session".shapes.fields.paths]]
+path = "expiresAt"
+type = "Option"
+
+[[agents."registry.store.Session".shapes.fields.paths]]
+path = "expiresAt?"
+type = "Instant"
 
 [[agents."registry.store.Session".shapes.fields]]
 name = "user"
@@ -519,7 +739,7 @@ path = "records[].version"
 type = "String"
 
 [agents."registry.store.TrustedRepository"]
-version = 1
+version = 2
 floor = 1
 
 [[agents."registry.store.TrustedRepository".shapes]]
@@ -589,3 +809,77 @@ type = "Int"
 [[agents."registry.store.TrustedRepository".shapes.fields.paths]]
 path = "spent[].jti"
 type = "String"
+
+[[agents."registry.store.TrustedRepository".shapes]]
+version = 2
+additive = false
+
+[[agents."registry.store.TrustedRepository".shapes.fields]]
+name = "entries"
+kind = "Map"
+type = "String, {can: List[String], environment: Option[String], org: String, publisherId: String, workflow: String}"
+refinement = "String, {can: List[String], environment: Option[String], org: String, publisherId: String, workflow: String}"
+
+[[agents."registry.store.TrustedRepository".shapes.fields.paths]]
+path = "entries#0"
+type = "String"
+
+[[agents."registry.store.TrustedRepository".shapes.fields.paths]]
+path = "entries#1"
+type = "{}"
+
+[[agents."registry.store.TrustedRepository".shapes.fields.paths]]
+path = "entries#1.can"
+type = "List"
+
+[[agents."registry.store.TrustedRepository".shapes.fields.paths]]
+path = "entries#1.can[]"
+type = "String"
+
+[[agents."registry.store.TrustedRepository".shapes.fields.paths]]
+path = "entries#1.environment"
+type = "Option"
+
+[[agents."registry.store.TrustedRepository".shapes.fields.paths]]
+path = "entries#1.environment?"
+type = "String"
+
+[[agents."registry.store.TrustedRepository".shapes.fields.paths]]
+path = "entries#1.org"
+type = "String"
+
+[[agents."registry.store.TrustedRepository".shapes.fields.paths]]
+path = "entries#1.publisherId"
+type = "String"
+
+[[agents."registry.store.TrustedRepository".shapes.fields.paths]]
+path = "entries#1.workflow"
+type = "String"
+
+[[agents."registry.store.TrustedRepository".shapes.fields]]
+name = "spent"
+kind = "Cache"
+type = "String, Bool"
+refinement = "String, Bool"
+
+[[agents."registry.store.TrustedRepository".shapes.fields.paths]]
+path = "spent#0"
+type = "String"
+
+[[agents."registry.store.TrustedRepository".shapes.fields.paths]]
+path = "spent#1"
+type = "Bool"
+
+[[agents."registry.store.TrustedRepository".shapes.fields]]
+name = "spentBefore"
+kind = "Map"
+type = "String, Instant"
+refinement = "String, Instant"
+
+[[agents."registry.store.TrustedRepository".shapes.fields.paths]]
+path = "spentBefore#0"
+type = "String"
+
+[[agents."registry.store.TrustedRepository".shapes.fields.paths]]
+path = "spentBefore#1"
+type = "Instant"
