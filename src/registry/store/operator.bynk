@@ -341,63 +341,56 @@ service operator from http {
 			rateLimited[WithdrawAnswer]()
 		} else {
 			let who <- Operators.check(headers.bearer(), "withdraw")
-			match who {
+			let Ok(tokenId) = who else match {
 				Err(d) => operatorDenial[WithdrawAnswer](d),
-				Ok(tokenId) => {
-					let reason = body.reason.trim()
-					match reasonProblem(reason) {
-						Some(why) => RawError(
-							BadRequest,
-							problem("invalid_reason", why),
+			}
+			let reason = body.reason.trim()
+			let Some(why) = reasonProblem(reason) else {
+				if indexKey(org, package) == None {
+					RawError(
+						NotFound,
+						problem("not_found", "no package `\(org)/\(package)`"),
+						"application/json"
+					)
+				} else {
+					let done <- Takedown.withdraw(tokenId, org, package, version, reason)
+					match done {
+						TookDown(line, archive, edge) => Ok(WithdrawAnswer {
+							package: line.name,
+							version: line.version,
+							reason: line.withdrawn.getOrElse(reason),
+							archive: archive,
+							edge: edge,
+						}),
+						AlreadyDown(_) => RawError(
+							Conflict,
+							problem(
+								"withdrawn",
+								"`\(org)/\(package)` \(version) is already withdrawn, and its archive is gone"
+							),
 							"application/json"
 						),
-						None => if indexKey(org, package) == None {
-							RawError(
-								NotFound,
-								problem("not_found", "no package `\(org)/\(package)`"),
-								"application/json"
-							)
-						} else {
-							let done <- Takedown.withdraw(tokenId, org, package, version, reason)
-							match done {
-								TookDown(line, archive, edge) => Ok(WithdrawAnswer {
-									package: line.name,
-									version: line.version,
-									reason: line.withdrawn.getOrElse(reason),
-									archive: archive,
-									edge: edge,
-								}),
-								AlreadyDown(_) => RawError(
-									Conflict,
-									problem(
-										"withdrawn",
-										"`\(org)/\(package)` \(version) is already withdrawn, and its archive is gone"
-									),
-									"application/json"
-								),
-								NoSuchVersionHere => RawError(
-									NotFound,
-									problem(
-										"not_found",
-										"`\(org)/\(package)` has no version \(version)"
-									),
-									"application/json"
-								),
-								TakedownFailed(why) => problemAt500[WithdrawAnswer](why),
-							}
-						},
+						NoSuchVersionHere => RawError(
+							NotFound,
+							problem("not_found", "`\(org)/\(package)` has no version \(version)"),
+							"application/json"
+						),
+						TakedownFailed(why) => problemAt500[WithdrawAnswer](why),
 					}
-				},
+				}
 			}
+			RawError(BadRequest, problem("invalid_reason", why), "application/json")
 		}
 	}
 
 	---
 	The takedown log, newest first: needs `withdraw`.
 	---
-	on GET("/_operator/takedowns") (
-		headers: RequestHeaders
-	) -> Effect[HttpResult[TakedownList]] by v: Visitor given Limits, Operators {
+	on GET("/_operator/takedowns") (headers: RequestHeaders)
+		-> Effect[HttpResult[TakedownList]]
+		by v: Visitor
+		given Limits, Operators
+	{
 		let allowed <- Limits.account(headers.clientIp())
 		if !allowed {
 			rateLimited[TakedownList]()
@@ -418,11 +411,11 @@ service operator from http {
 	`operate`. Only an unclaimed name is restored; publish tokens weren't
 	exported, so members mint new ones.
 	---
-	on PUT("/_operator/orgs/:org") (
-		org: String,
-		body: OrgExport,
-		headers: RequestHeaders
-	) -> Effect[HttpResult[Acknowledged]] by v: Visitor given Limits, Operators {
+	on PUT("/_operator/orgs/:org") (org: String, body: OrgExport, headers: RequestHeaders)
+		-> Effect[HttpResult[Acknowledged]]
+		by v: Visitor
+		given Limits, Operators
+	{
 		let allowed <- Limits.account(headers.clientIp())
 		if !allowed {
 			rateLimited[Acknowledged]()

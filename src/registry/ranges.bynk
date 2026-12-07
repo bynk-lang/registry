@@ -98,29 +98,21 @@ alphanumeric ones, which compare as text.
 fn compareIdentifier(a: String, b: String) -> Int {
 	let x: Option[Int] = if isDigits(a) { Int.parse(a) } else { None }
 	let y: Option[Int] = if isDigits(b) { Int.parse(b) } else { None }
-	match x {
-		Some(m) => match y {
-			Some(n) => sign(m - n),
-			None => -1,
-		},
-		None => match y {
+	let Some(m) = x else {
+		match y {
 			Some(_) => 1,
 			None => if a < b { -1 } else { if a > b { 1 } else { 0 } },
-		},
+		}
 	}
+	let Some(n) = y else { -1 }
+	sign(m - n)
 }
 
 fn comparePreFrom(xs: List[String], ys: List[String], i: Int) -> Int {
-	match xs.skip(i).first() {
-		None => if ys.skip(i).first() == None { 0 } else { -1 },
-		Some(x) => match ys.skip(i).first() {
-			None => 1,
-			Some(y) => {
-				let c = compareIdentifier(x, y)
-				if c != 0 { c } else { comparePreFrom(xs, ys, i + 1) }
-			},
-		},
-	}
+	let Some(x) = xs.skip(i).first() else { if ys.skip(i).first() == None { 0 } else { -1 } }
+	let Some(y) = ys.skip(i).first() else { 1 }
+	let c = compareIdentifier(x, y)
+	if c != 0 { c } else { comparePreFrom(xs, ys, i + 1) }
 }
 
 ---
@@ -211,29 +203,21 @@ fn caret(v: Version, c: Comparator) -> Bool {
 	if v.major != c.major {
 		false
 	} else {
-		match c.minor {
-			None => true,
-			Some(mi) => match c.patch {
-				None => if c.major > 0 { v.minor >= mi } else { v.minor == mi },
-				Some(pa) => if c.major > 0 {
-					if v.minor != mi {
-						v.minor > mi
-					} else {
-						if v.patch != pa { v.patch > pa } else { comparePre(v.pre, c.pre) >= 0 }
-					}
-				} else {
-					if mi > 0 {
-						v.minor == mi
-							&& (if v.patch != pa {
-								v.patch > pa
-							} else {
-								comparePre(v.pre, c.pre) >= 0
-							})
-					} else {
-						v.minor == mi && v.patch == pa && comparePre(v.pre, c.pre) >= 0
-					}
-				},
-			},
+		let Some(mi) = c.minor else { true }
+		let Some(pa) = c.patch else { if c.major > 0 { v.minor >= mi } else { v.minor == mi } }
+		if c.major > 0 {
+			if v.minor != mi {
+				v.minor > mi
+			} else {
+				if v.patch != pa { v.patch > pa } else { comparePre(v.pre, c.pre) >= 0 }
+			}
+		} else {
+			if mi > 0 {
+				v.minor == mi
+					&& (if v.patch != pa { v.patch > pa } else { comparePre(v.pre, c.pre) >= 0 })
+			} else {
+				v.minor == mi && v.patch == pa && comparePre(v.pre, c.pre) >= 0
+			}
 		}
 	}
 }
@@ -343,16 +327,14 @@ fn parseComparator(text: String) -> Result[Comparator, String] {
 }
 
 fn parseAll(texts: List[String], i: Int) -> Result[List[Comparator], String] {
-	match texts.skip(i).first() {
-		None => Ok([]),
-		Some(t) => match parseComparator(t) {
-			Err(e) => Err(e),
-			Ok(c) => match parseAll(texts, i + 1) {
-				Err(e) => Err(e),
-				Ok(cs) => Ok([c].concat(cs)),
-			},
-		},
+	let Some(t) = texts.skip(i).first() else { Ok([]) }
+	let Ok(c) = parseComparator(t) else match {
+		Err(e) => Err(e),
 	}
+	let Ok(cs) = parseAll(texts, i + 1) else match {
+		Err(e) => Err(e),
+	}
+	Ok([c].concat(cs))
 }
 
 ---
@@ -370,16 +352,14 @@ comparator must hold. A pre-release is admitted only when a comparator names a
 pre-release of the same `MAJOR.MINOR.PATCH`, as Cargo has it.
 ---
 fn admits(range: String, version: String) -> Result[Bool, String] {
-	match parseVersion(version) {
-		None => Err("`\(version)` isn't a version"),
-		Some(v) => match parseRange(range) {
-			Err(e) => Err(e),
-			Ok(cs) => Ok(cs.all((c) => holds(v, c))
-				&& (v.pre == ""
-					|| cs.any((c) => c.pre != ""
-						&& c.major == v.major
-						&& c.minor == Some(v.minor)
-						&& c.patch == Some(v.patch)))),
-		},
+	let Some(v) = parseVersion(version) else { Err("`\(version)` isn't a version") }
+	let Ok(cs) = parseRange(range) else match {
+		Err(e) => Err(e),
 	}
+	Ok(cs.all((c) => holds(v, c))
+		&& (v.pre == ""
+			|| cs.any((c) => c.pre != ""
+				&& c.major == v.major
+				&& c.minor == Some(v.minor)
+				&& c.patch == Some(v.patch))))
 }

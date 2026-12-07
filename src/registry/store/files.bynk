@@ -47,33 +47,22 @@ service files from http {
 	}
 
 	@cache(maxAge: 60.seconds, scope: public)
-	on GET("/:org/:package") (
-		org: String,
-		package: String
-	) -> Effect[HttpResult[()]] by Visitor given Store {
-		match indexKey(org, package) {
-			None => NotFound,
-			Some(key) => {
-				let found <- Store.get(key)
-				match found {
-					Some(body) => Raw(body, "application/x-ndjson"),
-					None => NotFound,
-				}
-			},
-		}
+	on GET("/:org/:package") (org: String, package: String)
+		-> Effect[HttpResult[()]]
+		by Visitor
+		given Store
+	{
+		let Some(key) = indexKey(org, package) else { NotFound }
+		let found <- Store.get(key)
+		let Some(body) = found else { NotFound }
+		Raw(body, "application/x-ndjson")
 	}
 
 	@cache(maxAge: 365.days, scope: public, immutable: true)
 	on GET("/dl/sha256/:hex") (hex: String) -> Effect[HttpResult[()]] by Visitor given Store {
-		match archiveKey(hex) {
-			None => NotFound,
-			Some(key) => {
-				let found <- Store.get(key)
-				match found {
-					Some(body) => RawTagged(body, "application/vnd.bynk.tree-v1", "\"\(hex)\""),
-					None => NotFound,
-				}
-			},
-		}
+		let Some(key) = archiveKey(hex) else { NotFound }
+		let found <- Store.get(key)
+		let Some(body) = found else { NotFound }
+		RawTagged(body, "application/vnd.bynk.tree-v1", "\"\(hex)\"")
 	}
 }

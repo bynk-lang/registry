@@ -348,7 +348,15 @@ service trusted from http {
 	Register a trusted publisher (R4): owner only. The repository is resolved
 	to GitHub's numeric id, which is what an exchange matches.
 	---
-	on POST("/account/orgs/:org/trusted") (org: String, body: TrustedRequest, headers: RequestHeaders) -> Effect[HttpResult[TrustedPublisher]] by v: Visitor given Limits, Accounts, TrustedPublishing {
+	on POST("/account/orgs/:org/trusted") (
+		org: String,
+		body: TrustedRequest,
+		headers: RequestHeaders
+	)
+		-> Effect[HttpResult[TrustedPublisher]]
+		by v: Visitor
+		given Limits, Accounts, TrustedPublishing
+	{
 		let allowed <- Limits.account(headers.clientIp())
 		if !allowed {
 			rateLimited[TrustedPublisher]()
@@ -372,11 +380,11 @@ service trusted from http {
 		}
 	}
 
-	on DELETE("/account/orgs/:org/trusted/:id") (
-		org: String,
-		id: String,
-		headers: RequestHeaders
-	) -> Effect[HttpResult[Acknowledged]] by v: Visitor given Limits, Accounts, TrustedPublishing {
+	on DELETE("/account/orgs/:org/trusted/:id") (org: String, id: String, headers: RequestHeaders)
+		-> Effect[HttpResult[Acknowledged]]
+		by v: Visitor
+		given Limits, Accounts, TrustedPublishing
+	{
 		let allowed <- Limits.account(headers.clientIp())
 		if !allowed {
 			rateLimited[Acknowledged]()
@@ -404,9 +412,11 @@ service trusted from http {
 	15-minute publish token, when a trusted publisher of `org` matches its
 	repository id, workflow file and environment.
 	---
-	on POST("/account/trusted/exchange") (
-		body: ExchangeRequest
-	) -> Effect[HttpResult[Minted]] by w: Workload given TrustedPublishing, Limits {
+	on POST("/account/trusted/exchange") (body: ExchangeRequest)
+		-> Effect[HttpResult[Minted]]
+		by w: Workload
+		given TrustedPublishing, Limits
+	{
 		let claims = WorkloadClaims {
 			repository: w.claims.get("repository").getOrElse(""),
 			repositoryId: w.claims.get("repository_id").getOrElse(""),

@@ -78,16 +78,14 @@ agent PackageIndex {
 	---
 	on call outlook(version: String, checksum: String) -> Effect[Outlook] given IndexFiles {
 		let known <- IndexFiles.known(self.name, adopted, lines)
-		match known {
+		let Ok(current) = known else match {
 			Err(why) => OutlookUnreadable(why),
-			Ok(current) => match current.filter((l) => l.version == version).first() {
-				None => Appendable,
-				Some(old) => if old.withdrawn.isSome() {
-					WasWithdrawn
-				} else {
-					if old.checksum == checksum { SameTree } else { OtherTree }
-				},
-			},
+		}
+		let Some(old) = current.filter((l) => l.version == version).first() else { Appendable }
+		if old.withdrawn.isSome() {
+			WasWithdrawn
+		} else {
+			if old.checksum == checksum { SameTree } else { OtherTree }
 		}
 	}
 
@@ -140,33 +138,23 @@ agent PackageIndex {
 	---
 	on call withdraw(version: String, reason: String) -> Effect[Withdrawal] given IndexFiles {
 		let known <- IndexFiles.known(self.name, adopted, lines)
-		match known {
+		let Ok(current) = known else match {
 			Err(why) => WithdrawUnreadable(why),
-			Ok(current) => {
-				adopted := true
-				lines := current
-				match current.filter((l) => l.version == version).first() {
-					None => NotHere,
-					Some(old) => {
-						let shared = current.any((l) => l.version != version
-							&& l.checksum == old.checksum
-							&& !l.withdrawn.isSome())
-						if old.withdrawn.isSome() {
-							AlreadyWithdrawn(old, shared)
-						} else {
-							let down = withdrawnLine(old, reason)
-							let next = current.map((l) => if l.version == version {
-								down
-							} else {
-								l
-							})
-							lines := next
-							let _ <- IndexFiles.write(self.name, next)
-							WithdrawnNow(down, shared)
-						}
-					},
-				}
-			},
+		}
+		adopted := true
+		lines := current
+		let Some(old) = current.filter((l) => l.version == version).first() else { NotHere }
+		let shared = current.any((l) => l.version != version
+			&& l.checksum == old.checksum
+			&& !l.withdrawn.isSome())
+		if old.withdrawn.isSome() {
+			AlreadyWithdrawn(old, shared)
+		} else {
+			let down = withdrawnLine(old, reason)
+			let next = current.map((l) => if l.version == version { down } else { l })
+			lines := next
+			let _ <- IndexFiles.write(self.name, next)
+			WithdrawnNow(down, shared)
 		}
 	}
 }
@@ -404,67 +392,34 @@ provides Delegate = CheckedDelegate given Crypto, Admit {
 		line: Line
 	) -> Effect[Result[Line, String]] {
 		let refused = Err("the signing key \(key) isn't a valid, unrevoked delegate in config.json")
-		match keyBytes(s.chainKey) {
-			None => Effect.pure(refused),
-			Some(chain) => match s.delegationSig.andThen((t) => Bytes.fromBase64(t)) {
-				None => Effect.pure(refused),
-				Some(delegation) => {
-					let chainKey <- Crypto.importVerifyKey(Ed25519, chain)
-					match chainKey {
-						Err(_) => Effect.pure(refused),
-						Ok(vk) => {
-							let vouched <- Crypto.verify(vk, s.delegationPayload, delegation)
-							if !vouched || !s.delegated || s.revoked {
-								Effect.pure(refused)
-							} else {
-								match Bytes.fromBase64(pkcs8) {
-									None => Effect.pure(Err("REGISTRY_SIGNING_KEY isn't base64")),
-									Some(der) => {
-										let imported <- Crypto.importSigningKey(
-											Ed25519,
-											pkcs8v1(der)
-										)
-										match imported {
-											Err(_) => Effect.pure(Err("REGISTRY_SIGNING_KEY isn't an Ed25519 PKCS#8 key")),
-											Ok(signing) => {
-												let payload <- Admit.payload(line, s.id)
-												let sig <- Crypto.sign(signing, payload)
-												match keyBytes(key) {
-													None => Effect.pure(refused),
-													Some(own) => {
-														let ownKey <- Crypto.importVerifyKey(
-															Ed25519,
-															own
-														)
-														match ownKey {
-															Err(_) => Effect.pure(refused),
-															Ok(check) => {
-																let good <- Crypto.verify(
-																	check,
-																	payload,
-																	sig
-																)
-																if good {
-																	Effect.pure(Ok(withSig(
-																		line,
-																		sig.toBase64()
-																	)))
-																} else {
-																	Effect.pure(Err("REGISTRY_SIGNING_KEY isn't the private half of REGISTRY_SIGNING_PUBLIC"))
-																}
-															},
-														}
-													},
-												}
-											},
-										}
-									},
-								}
-							}
-						},
-					}
-				},
-			},
+		let Some(chain) = keyBytes(s.chainKey) else { Effect.pure(refused) }
+		let Some(delegation) = s.delegationSig.andThen((t) => Bytes.fromBase64(t)) else {
+			Effect.pure(refused)
+		}
+		let chainKey <- Crypto.importVerifyKey(Ed25519, chain)
+		let Ok(vk) = chainKey else { Effect.pure(refused) }
+		let vouched <- Crypto.verify(vk, s.delegationPayload, delegation)
+		if !vouched || !s.delegated || s.revoked {
+			Effect.pure(refused)
+		} else {
+			let Some(der) = Bytes.fromBase64(pkcs8) else {
+				Effect.pure(Err("REGISTRY_SIGNING_KEY isn't base64"))
+			}
+			let imported <- Crypto.importSigningKey(Ed25519, pkcs8v1(der))
+			let Ok(signing) = imported else {
+				Effect.pure(Err("REGISTRY_SIGNING_KEY isn't an Ed25519 PKCS#8 key"))
+			}
+			let payload <- Admit.payload(line, s.id)
+			let sig <- Crypto.sign(signing, payload)
+			let Some(own) = keyBytes(key) else { Effect.pure(refused) }
+			let ownKey <- Crypto.importVerifyKey(Ed25519, own)
+			let Ok(check) = ownKey else { Effect.pure(refused) }
+			let good <- Crypto.verify(check, payload, sig)
+			if good {
+				Effect.pure(Ok(withSig(line, sig.toBase64())))
+			} else {
+				Effect.pure(Err("REGISTRY_SIGNING_KEY isn't the private half of REGISTRY_SIGNING_PUBLIC"))
+			}
 		}
 	}
 }
@@ -475,22 +430,18 @@ provides Signing = DelegateSigner given Secrets, Admit, Store, Delegate {
 		let public <- Secrets.get("REGISTRY_SIGNING_PUBLIC")
 		let configBytes <- Store.get(configKey())
 		let config = configBytes.andThen((b) => b.decodeUtf8())
-		match secret {
-			None => Effect.pure(Err("the signing key (REGISTRY_SIGNING_KEY) isn't set")),
-			Some(pkcs8) => match public {
-				None => Effect.pure(Err("the signing key's public half (REGISTRY_SIGNING_PUBLIC) isn't set")),
-				Some(key) => match config {
-					None => Effect.pure(Err("the bucket has no readable config.json")),
-					Some(text) => {
-						let info <- Admit.signer(text, key.reveal())
-						match info {
-							Err(r) => Effect.pure(Err("config.json couldn't be read: \(r.message)")),
-							Ok(s) => Delegate.signChecked(pkcs8.reveal(), key.reveal(), s, line),
-						}
-					},
-				},
-			},
+		let Some(pkcs8) = secret else {
+			Effect.pure(Err("the signing key (REGISTRY_SIGNING_KEY) isn't set"))
 		}
+		let Some(key) = public else {
+			Effect.pure(Err("the signing key's public half (REGISTRY_SIGNING_PUBLIC) isn't set"))
+		}
+		let Some(text) = config else { Effect.pure(Err("the bucket has no readable config.json")) }
+		let info <- Admit.signer(text, key.reveal())
+		let Ok(s) = info else match {
+			Err(r) => Effect.pure(Err("config.json couldn't be read: \(r.message)")),
+		}
+		Delegate.signChecked(pkcs8.reveal(), key.reveal(), s, line)
 	}
 }
 
@@ -578,133 +529,100 @@ service api from http {
 	}
 
 	@raw(contentType: "application/vnd.bynk.tree-v1")
-	on PUT("/api/:org/:package/:version") (org: String, package: String, version: String, body: Bytes, headers: RequestHeaders) -> Effect[HttpResult[Line]] by v: Visitor given Limits, Tokens, Admit, Store, Signing, Quota, Publication {
+	on PUT("/api/:org/:package/:version") (
+		org: String,
+		package: String,
+		version: String,
+		body: Bytes,
+		headers: RequestHeaders
+	)
+		-> Effect[HttpResult[Line]]
+		by v: Visitor
+		given Limits, Tokens, Admit, Store, Signing, Quota, Publication
+	{
 		let allowed <- Limits.write(headers.clientIp(), headers.bearer())
 		if !allowed {
 			rateLimited[Line]()
 		} else {
 			let denied <- Tokens.check(headers.bearer(), org, "publish")
-			match denied {
+			let None = denied else match {
 				Some(d) => denial[Line](d),
-				None => {
-					let name = "\(org)/\(package)"
-					let admitted <- Admit.admit(body, name, version)
-					match admitted {
-						Err(r) => refusal[Line](r),
-						Ok(a) => match archiveName(a.checksum) {
-							None => problemAt500[Line](
-								"the module gave a checksum this service can't name: \(a.checksum)"
-							),
-							Some(key) => {
-								let size = a.archive.length()
-								let verdict <- Quota.admits(org, name, version, a.checksum, size)
-								match verdict {
-									Over(used, quota) => RawError(
-										PayloadTooLarge,
-										problem(
-											"quota_exceeded",
-											"`\(org)` has used \(used) of its \(quota) bytes, and this upload is \(size) more"
-										),
-										"application/json"
-									),
-									QuotaUnreadable(why) => problemAt500[Line](why),
-									Within => {
-										// Settle what the index will do before storing anything: an
-										// upload the index refuses never reaches the bucket, so
-										// nothing is stored outside the quota's count.
-										let outlook <- PackageIndex(name).outlook(
-											version,
-											a.checksum
-										)
-										match outlook {
-											OtherTree => versionExists(name, version),
-											WasWithdrawn => withdrawnVersion(name, version),
-											OutlookUnreadable(why) => problemAt500[Line](why),
-											fresh => {
-												// The publication rule (R6.1, decision D), unless this is a
-												// retry of the very tree: it was admitted once (D10), and
-												// refusing it now would make a transient failure permanent.
-												let resolvable: Publishable = Resolvable
-												let verdict <- if fresh == SameTree {
-													Effect.pure(resolvable)
-												} else {
-													Publication.check(a.deps)
-												}
-												match verdict {
-													Unresolvable(why) => RawError(
-														BadRequest,
-														problem("unpublishable_dependency", why),
-														"application/json"
-													),
-													PublicationUnreadable(why) => problemAt500[Line](
-														why
-													),
-													Resolvable => {
-														let signed <- Signing.sign(unsigned(a))
-														match signed {
-															Err(why) => problemAt500[Line](why),
-															Ok(line) => {
-																// Content-addressed: an archive already there is this one.
-																let _ <- Store.putWith(
-																	key,
-																	a.archive,
-																	R2Put {
-																		contentType: Some("application/vnd.bynk.tree-v1"),
-																		metadata: Map.empty(),
-																		onlyIf: Absent,
-																	}
-																)
-																let appended <- PackageIndex(name).append(
-																	line
-																)
-																match appended {
-																	Exists => versionExists(
-																		name,
-																		version
-																	),
-																	Fresh(l) => {
-																		let _ <- Quota.count(
-																			org,
-																			size
-																		)
-																		RawCreated(
-																			Bytes.fromUtf8(
-																				renderLine(l)
-																			),
-																			"application/json"
-																		)
-																	},
-																	Retry(l) => Raw(
-																		Bytes.fromUtf8(renderLine(
-																			l
-																		)),
-																		"application/json"
-																	),
-																	Withdrawn => {
-																		// A takedown landed after `outlook`, and this
-																		// upload may have put its archive back. No other
-																		// line shares the tree (the tree's manifest names
-																		// this version), so it goes again (R5a.2).
-																		let _ <- Store.delete(key)
-																		withdrawnVersion(
-																			name,
-																			version
-																		)
-																	},
-																	Unreadable(why) => problemAt500[Line](
-																		why
-																	),
-																}
-															},
-														}
-													},
-												}
-											},
-										}
-									},
-								}
-							},
+			}
+			let name = "\(org)/\(package)"
+			let admitted <- Admit.admit(body, name, version)
+			let Ok(a) = admitted else match {
+				Err(r) => refusal[Line](r),
+			}
+			let Some(key) = archiveName(a.checksum) else {
+				problemAt500[Line](
+					"the module gave a checksum this service can't name: \(a.checksum)"
+				)
+			}
+			let size = a.archive.length()
+			let quota <- Quota.admits(org, name, version, a.checksum, size)
+			let QuotaVerdict.Within = quota else match {
+				Over(used, limit) => RawError(
+					PayloadTooLarge,
+					problem(
+						"quota_exceeded",
+						"`\(org)` has used \(used) of its \(limit) bytes, and this upload is \(size) more"
+					),
+					"application/json"
+				),
+				QuotaUnreadable(why) => problemAt500[Line](why),
+			}
+			// Settle what the index will do before storing anything: an upload the
+			// index refuses never reaches the bucket, so nothing is stored outside
+			// the quota's count.
+			let outlook <- PackageIndex(name).outlook(version, a.checksum)
+			match outlook {
+				OtherTree => versionExists(name, version),
+				WasWithdrawn => withdrawnVersion(name, version),
+				OutlookUnreadable(why) => problemAt500[Line](why),
+				fresh => {
+					// The publication rule (R6.1, decision D), unless this is a retry of
+					// the very tree: it was admitted once (D10), and refusing it now
+					// would make a transient failure permanent.
+					let resolvable: Publishable = Resolvable
+					let verdict <- if fresh == SameTree {
+						Effect.pure(resolvable)
+					} else {
+						Publication.check(a.deps)
+					}
+					let Publishable.Resolvable = verdict else match {
+						Unresolvable(why) => RawError(
+							BadRequest,
+							problem("unpublishable_dependency", why),
+							"application/json"
+						),
+						PublicationUnreadable(why) => problemAt500[Line](why),
+					}
+					let signed <- Signing.sign(unsigned(a))
+					let Ok(line) = signed else match {
+						Err(why) => problemAt500[Line](why),
+					}
+					// Content-addressed: an archive already there is this one.
+					let _ <- Store.putWith(key, a.archive, R2Put {
+						contentType: Some("application/vnd.bynk.tree-v1"),
+						metadata: Map.empty(),
+						onlyIf: Absent,
+					})
+					let appended <- PackageIndex(name).append(line)
+					match appended {
+						Exists => versionExists(name, version),
+						Fresh(l) => {
+							let _ <- Quota.count(org, size)
+							RawCreated(Bytes.fromUtf8(renderLine(l)), "application/json")
 						},
+						Retry(l) => Raw(Bytes.fromUtf8(renderLine(l)), "application/json"),
+						Withdrawn => {
+							// A takedown landed after `outlook`, and this upload may have put
+							// its archive back. No other line shares the tree (the tree's
+							// manifest names this version), so it goes again (R5a.2).
+							let _ <- Store.delete(key)
+							withdrawnVersion(name, version)
+						},
+						Unreadable(why) => problemAt500[Line](why),
 					}
 				},
 			}
@@ -865,19 +783,13 @@ provides IndexFiles = BucketIndexFiles given Store {
 		if adopted {
 			Effect.pure(Ok(lines))
 		} else {
-			match packageKey(name) {
-				None => Effect.pure(Ok([])),
-				Some(key) => {
-					let found <- Store.get(key)
-					match found {
-						None => Effect.pure(Ok([])),
-						Some(b) => match b.decodeUtf8() {
-							None => Effect.pure(Err("the index file of `\(name)` isn't UTF-8")),
-							Some(text) => Effect.pure(parseIndex(name, text)),
-						},
-					}
-				},
+			let Some(key) = packageKey(name) else { Effect.pure(Ok([])) }
+			let found <- Store.get(key)
+			let Some(b) = found else { Effect.pure(Ok([])) }
+			let Some(text) = b.decodeUtf8() else {
+				Effect.pure(Err("the index file of `\(name)` isn't UTF-8"))
 			}
+			Effect.pure(parseIndex(name, text))
 		}
 	}
 
