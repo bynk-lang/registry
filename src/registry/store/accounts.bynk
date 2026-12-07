@@ -700,38 +700,32 @@ provides GitHub = DeviceFlow given Secrets, Fetch {
 	fn start() -> Effect[Result[DeviceStart, String]] {
 		let clientId <- Secrets.get("GITHUB_CLIENT_ID")
 		let base <- Secrets.get("GITHUB_BASE")
-		match clientId {
-			None => Effect.pure(Err("GITHUB_CLIENT_ID isn't set")),
-			Some(id) => {
-				let sent <- Fetch.send(Request {
-					method: Post,
-					url: base
-						.map((b) => b.reveal())
-						.getOrElse("https://github.com")
-						.concat("/login/device/code"),
-					contentType: Some("application/x-www-form-urlencoded"),
-					authorization: None,
-					headers: githubHeaders("application/json"),
-					body: Some("client_id=".concat(id.reveal())),
-				})
-				match sent {
-					Err(_) => Effect.pure(Err("GitHub couldn't be reached")),
-					Ok(r) => if r.status != 200 {
-						Effect.pure(Err("GitHub refused to start a sign-in (\(r.status))"))
-					} else {
-						match Json.decode[DeviceCodeAnswer](r.body) {
-							Err(_) => Effect.pure(Err("GitHub's answer couldn't be read")),
-							Ok(a) => Effect.pure(Ok(DeviceStart {
-								poll: a.device_code,
-								userCode: a.user_code,
-								verificationUri: a.verification_uri,
-								interval: a.interval,
-								expiresIn: a.expires_in,
-							})),
-						}
-					},
-				}
-			},
+		let Some(id) = clientId else { Effect.pure(Err("GITHUB_CLIENT_ID isn't set")) }
+		let sent <- Fetch.send(Request {
+			method: Post,
+			url: base
+				.map((b) => b.reveal())
+				.getOrElse("https://github.com")
+				.concat("/login/device/code"),
+			contentType: Some("application/x-www-form-urlencoded"),
+			authorization: None,
+			headers: githubHeaders("application/json"),
+			body: Some("client_id=".concat(id.reveal())),
+		})
+		let Ok(r) = sent else { Effect.pure(Err("GitHub couldn't be reached")) }
+		if r.status != 200 {
+			Effect.pure(Err("GitHub refused to start a sign-in (\(r.status))"))
+		} else {
+			let Ok(a) = Json.decode[DeviceCodeAnswer](r.body) else {
+				Effect.pure(Err("GitHub's answer couldn't be read"))
+			}
+			Effect.pure(Ok(DeviceStart {
+				poll: a.device_code,
+				userCode: a.user_code,
+				verificationUri: a.verification_uri,
+				interval: a.interval,
+				expiresIn: a.expires_in,
+			}))
 		}
 	}
 
@@ -739,81 +733,61 @@ provides GitHub = DeviceFlow given Secrets, Fetch {
 		let clientId <- Secrets.get("GITHUB_CLIENT_ID")
 		let base <- Secrets.get("GITHUB_BASE")
 		let api <- Secrets.get("GITHUB_API_BASE")
-		match clientId {
-			None => Effect.pure(GitHubFailed("GITHUB_CLIENT_ID isn't set")),
-			Some(id) => if !isFormSafe(deviceCode) {
-				Effect.pure(Expired)
-			} else {
-				let sent <- Fetch.send(Request {
-					method: Post,
-					url: base
-						.map((b) => b.reveal())
-						.getOrElse("https://github.com")
-						.concat("/login/oauth/access_token"),
-					contentType: Some("application/x-www-form-urlencoded"),
-					authorization: None,
-					headers: githubHeaders("application/json"),
-					body: Some("client_id="
-						.concat(id.reveal())
-						.concat("&device_code=")
-						.concat(deviceCode)
-						.concat(
-							"&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code"
-						)),
+		let Some(id) = clientId else { Effect.pure(GitHubFailed("GITHUB_CLIENT_ID isn't set")) }
+		if !isFormSafe(deviceCode) {
+			Effect.pure(Expired)
+		} else {
+			let sent <- Fetch.send(Request {
+				method: Post,
+				url: base
+					.map((b) => b.reveal())
+					.getOrElse("https://github.com")
+					.concat("/login/oauth/access_token"),
+				contentType: Some("application/x-www-form-urlencoded"),
+				authorization: None,
+				headers: githubHeaders("application/json"),
+				body: Some("client_id="
+					.concat(id.reveal())
+					.concat("&device_code=")
+					.concat(deviceCode)
+					.concat("&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code")),
+			})
+			let Ok(r) = sent else { Effect.pure(GitHubFailed("GitHub couldn't be reached")) }
+			let Ok(a) = Json.decode[TokenAnswer](r.body) else {
+				Effect.pure(GitHubFailed("GitHub's answer couldn't be read"))
+			}
+			let Some(token) = a.access_token else {
+				Effect.pure(match a.error.getOrElse("") {
+					"authorization_pending" => Pending,
+					"slow_down" => SlowDown(a.interval.getOrElse(10)),
+					"expired_token" => Expired,
+					"access_denied" => Denied,
+					other => GitHubFailed("GitHub refused the sign-in (\(other))"),
 				})
-				match sent {
-					Err(_) => Effect.pure(GitHubFailed("GitHub couldn't be reached")),
-					Ok(r) => match Json.decode[TokenAnswer](r.body) {
-						Err(_) => Effect.pure(GitHubFailed("GitHub's answer couldn't be read")),
-						Ok(a) => match a.access_token {
-							Some(token) => {
-								let who <- Fetch.send(Request {
-									method: Get,
-									url: api
-										.map((b) => b.reveal())
-										.getOrElse("https://api.github.com")
-										.concat("/user"),
-									contentType: None,
-									// The device-flow access token is plain text from GitHub's
-									// answer, not a `Secret`, so it has no `Authorization` form
-									// (ADR 1046): it goes in the headers instead.
-									authorization: None,
-									headers: githubHeaders("application/vnd.github+json").insert(
-										"authorization",
-										"Bearer ".concat(token)
-									),
-									body: None,
-								})
-								Effect.pure(match who {
-									Err(_) => GitHubFailed("GitHub couldn't be reached"),
-									Ok(u) => if u.status != 200 {
-										GitHubFailed(
-											"GitHub wouldn't say who signed in (\(u.status))"
-										)
-									} else {
-										match Json.decode[UserAnswer](u.body) {
-											Ok(user) => SignedInAs(GitHubUser {
-												id: user.id,
-												login: user.login,
-											}),
-											Err(_) => GitHubFailed(
-												"GitHub's answer couldn't be read"
-											),
-										}
-									},
-								})
-							},
-							None => Effect.pure(match a.error.getOrElse("") {
-								"authorization_pending" => Pending,
-								"slow_down" => SlowDown(a.interval.getOrElse(10)),
-								"expired_token" => Expired,
-								"access_denied" => Denied,
-								other => GitHubFailed("GitHub refused the sign-in (\(other))"),
-							}),
-						},
-					},
+			}
+			let who <- Fetch.send(Request {
+				method: Get,
+				url: api.map((b) => b.reveal()).getOrElse("https://api.github.com").concat("/user"),
+				contentType: None,
+				// The device-flow access token is plain text from GitHub's answer, not
+				// a `Secret`, so it has no `Authorization` form (ADR 1046): it goes in
+				// the headers instead.
+				authorization: None,
+				headers: githubHeaders("application/vnd.github+json").insert(
+					"authorization",
+					"Bearer ".concat(token)
+				),
+				body: None,
+			})
+			let Ok(u) = who else { Effect.pure(GitHubFailed("GitHub couldn't be reached")) }
+			if u.status != 200 {
+				Effect.pure(GitHubFailed("GitHub wouldn't say who signed in (\(u.status))"))
+			} else {
+				let Ok(user) = Json.decode[UserAnswer](u.body) else {
+					Effect.pure(GitHubFailed("GitHub's answer couldn't be read"))
 				}
-			},
+				Effect.pure(SignedInAs(GitHubUser { id: user.id, login: user.login }))
+			}
 		}
 	}
 
