@@ -83,7 +83,7 @@ suite registry.store {
 			login: "ann",
 		}
 		let _ <- Organisation("acme").claim(ann, false)
-		let minted <- Accounts.mint(Person(ann), "acme", ["publish"], 30 * Day.toMillis(), "ci")
+		let minted <- Accounts.mint(Person(ann), "acme", ["publish"], 30.days, "ci")
 		match minted {
 			Ok(m) => {
 				let r <- api.PUT(
@@ -122,7 +122,7 @@ suite registry.store {
 			login: "ann",
 		}
 		let _ <- Organisation("acme").claim(ann, false)
-		let minted <- Accounts.mint(Person(ann), "acme", ["publish"], 30 * Day.toMillis(), "ci")
+		let minted <- Accounts.mint(Person(ann), "acme", ["publish"], 30.days, "ci")
 		match minted {
 			Ok(m) => {
 				let r <- api.PUT(

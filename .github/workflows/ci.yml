@@ -38,6 +38,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0 # check-upgrade.sh serves the base branch's tree too
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6
         with:
           node-version: "22"
@@ -72,6 +73,8 @@ jobs:
         run: scripts/check-export.sh
       - name: Takedowns, end to end (an operator withdraws a version, the client and conformance see it; an organisation restored)
         run: scripts/check-withdraw.sh
+      - name: Stored state across the upgrade (the base branch's tree writes it, this one reads it)
+        run: scripts/check-upgrade.sh "origin/${{ github.base_ref || 'main' }}"
 
   deploy-workflow:
     name: Deploy workflow (the guard's decisions, and actionlint)

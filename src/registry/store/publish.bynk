@@ -279,7 +279,7 @@ provides PublishTokens = AgentPublishTokens given Clock {
 		table: Result[List[TokenEntry], String]
 	) -> Effect[Option[Denied]] {
 		let now <- Clock.now()
-		let checked <- PublishToken(digest).check(org, can, now.toEpochMillis())
+		let checked <- PublishToken(digest).check(org, can, now)
 		Effect.pure(match checked {
 			Allowed => None,
 			Lapsed => Some(Dead),
