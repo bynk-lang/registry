@@ -73,6 +73,7 @@ service is seen there before it is released.
 | `scripts/check-limits.sh` | The rate limits and the quota end to end, as CI runs it |
 | `scripts/check-export.sh` | The export and a restore drill end to end, as CI runs it |
 | `scripts/check-withdraw.sh` | A takedown and an organisation restore end to end, as CI runs it |
+| `scripts/check-deploy-lock.sh` | The deploy workflow's first check: `bynk.deploy.lock` records the environment's rate limiters, which CI can't allocate |
 | `scripts/deploy-guard.sh`, `scripts/test-deploy-guard.sh` | The deploy workflow's ref guard, and its tests |
 | `scripts/install-release.sh` | Installs a release's `bynk` and admission module for a deploy, checked against its `SHA256SUMS` |
 | `scripts/registry-id.sh`, `scripts/test-registry-id.sh` | The registry id each environment may have (production `bynk`, staging anything else), and its tests |
@@ -571,7 +572,13 @@ GitHub's own issuer.
 `bynk deploy --env staging` and `--env production` allocate the buckets' names
 and the rate limiters' namespace ids into `bynk.deploy.lock`. That file holds
 no account ids or secrets, and is committed; the workflow refuses a limiter it
-doesn't list.
+doesn't list, and says so first (`scripts/check-deploy-lock.sh`).
+
+**A lost lock is regenerated the same way:** run `bynk deploy --env <name>
+--secrets-file <its secrets>` locally once and commit `bynk.deploy.lock`.
+Buckets and Durable Objects are found by name, and a limiter's namespace id is
+derived from the environment, the Worker and the binding, so nothing is
+recreated; at worst a limiter's counters start again.
 
 `scripts/go-live.sh` is that first deploy, end to end, for one environment:
 
