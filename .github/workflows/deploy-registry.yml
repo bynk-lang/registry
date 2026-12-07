@@ -92,6 +92,8 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6
         with:
           node-version: 22
+      - name: Refuse an environment bynk.deploy.lock has no limiters for
+        run: scripts/check-deploy-lock.sh staging
       - name: Install the released toolchain
         env:
           GH_TOKEN: ${{ github.token }}
@@ -206,6 +208,8 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6
         with:
           node-version: 22
+      - name: Refuse an environment bynk.deploy.lock has no limiters for
+        run: scripts/check-deploy-lock.sh production
       - name: Install the released toolchain
         env:
           GH_TOKEN: ${{ github.token }}

@@ -46,10 +46,10 @@ suite registry.store {
 	}
 
 	case "the directory lists each organisation once" {
-		let _ <- Directory(organisations()).add("acme")
-		let _ <- Directory(organisations()).add("globex")
-		let _ <- Directory(organisations()).add("acme")
-		let names <- Directory(organisations()).list()
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Directory(DirectoryKey).add("globex")
+		let _ <- Directory(DirectoryKey).add("acme")
+		let names <- Directory(DirectoryKey).list()
 		expect names == ["acme", "globex"]
 	}
 
@@ -73,7 +73,7 @@ suite registry.store {
 			login: "ann",
 		}
 		let _ <- Organisation("acme").claim(ann, false)
-		let _ <- Directory(organisations()).add("acme")
+		let _ <- Directory(DirectoryKey).add("acme")
 		let started <- Exporter.tick(0)
 		expect started is Started
 		let copied <- Exporter.tick(1)

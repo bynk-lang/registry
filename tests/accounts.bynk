@@ -223,7 +223,7 @@ suite registry.store {
 			login: "ann",
 		}
 		let _ <- Organisation("acme").claim(ann, false)
-		let minted <- Accounts.mint(Person(ann), "acme", ["publish"], 30 * dayMillis(), "ci")
+		let minted <- Accounts.mint(Person(ann), "acme", ["publish"], 30 * Day.toMillis(), "ci")
 		match minted {
 			Ok(m) => {
 				let bearer = RequestHeaders.of(["Authorization: Bearer ".concat(m.token)])
@@ -269,7 +269,7 @@ suite registry.store {
 			login: "ann",
 		}
 		let _ <- Organisation("held").claim(ann, true)
-		let minted <- Accounts.mint(Person(ann), "held", ["publish"], 30 * dayMillis(), "")
+		let minted <- Accounts.mint(Person(ann), "held", ["publish"], 30 * Day.toMillis(), "")
 		match minted {
 			Ok(m) => {
 				let r <- api.PUT(
@@ -300,7 +300,7 @@ suite registry.store {
 			login: "bob",
 		}
 		let _ <- Organisation("acme").claim(ann, false)
-		let minted <- Accounts.mint(Person(bob), "acme", ["publish"], 30 * dayMillis(), "")
+		let minted <- Accounts.mint(Person(bob), "acme", ["publish"], 30 * Day.toMillis(), "")
 		expect minted is Err(NotMember)
 	}
 
@@ -316,7 +316,7 @@ suite registry.store {
 		}
 		let _ <- Organisation("acme").claim(ann, false)
 		let _ <- Organisation("acme").addMember(Person(ann), bob)
-		let minted <- Accounts.mint(Person(bob), "acme", ["publish"], 30 * dayMillis(), "")
+		let minted <- Accounts.mint(Person(bob), "acme", ["publish"], 30 * Day.toMillis(), "")
 		match minted {
 			Ok(m) => {
 				let bearer = RequestHeaders.of(["Authorization: Bearer ".concat(m.token)])

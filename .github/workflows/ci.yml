@@ -84,6 +84,7 @@ jobs:
       - run: |
           scripts/test-deploy-guard.sh
           scripts/test-registry-id.sh
+          scripts/test-check-deploy-lock.sh
           docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.7 .github/workflows/ci.yml .github/workflows/deploy-registry.yml
 
   ci-green:

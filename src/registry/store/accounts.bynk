@@ -397,9 +397,7 @@ agent PublishToken {
 	---
 	on call revoke() -> Effect[()] {
 		let _ <- grant.update((current: Option[Grant]) => current.map((g: Grant) => Grant {
-			org: g.org,
-			can: g.can,
-			expiresAt: g.expiresAt,
+			...g,
 			revoked: true,
 		}))
 		Effect.pure(())
@@ -496,16 +494,12 @@ type Minted = {
 ---
 A day, in milliseconds.
 ---
-fn dayMillis() -> Int {
-	24 * 60 * 60 * 1000
-}
+const Day: Duration = 1.day
 
 ---
 A session lasts 30 days.
 ---
-fn sessionMillis() -> Int {
-	30 * 24 * 60 * 60 * 1000
-}
+const SessionLasts: Duration = 30.days
 
 provides Accounts = AgentAccounts given Secrets, Random, Clock, Crypto {
 	fn principal(token: Option[String]) -> Effect[Option[Principal]] {
@@ -540,7 +534,7 @@ provides Accounts = AgentAccounts given Secrets, Random, Clock, Crypto {
 		let token = "bynka_".concat(raw.toHex())
 		let digest <- Crypto.digest(Sha256, Bytes.fromUtf8(token))
 		let now <- Clock.now()
-		let until = now.toEpochMillis() + sessionMillis()
+		let until = now.toEpochMillis() + SessionLasts.toMillis()
 		let _ <- Session(digest.toHex()).start(user, until)
 		Effect.pure(SignedIn { token: token, login: user.login, expiresAt: until })
 	}
@@ -700,38 +694,32 @@ provides GitHub = DeviceFlow given Secrets, Fetch {
 	fn start() -> Effect[Result[DeviceStart, String]] {
 		let clientId <- Secrets.get("GITHUB_CLIENT_ID")
 		let base <- Secrets.get("GITHUB_BASE")
-		match clientId {
-			None => Effect.pure(Err("GITHUB_CLIENT_ID isn't set")),
-			Some(id) => {
-				let sent <- Fetch.send(Request {
-					method: Post,
-					url: base
-						.map((b) => b.reveal())
-						.getOrElse("https://github.com")
-						.concat("/login/device/code"),
-					contentType: Some("application/x-www-form-urlencoded"),
-					authorization: None,
-					headers: githubHeaders("application/json"),
-					body: Some("client_id=".concat(id.reveal())),
-				})
-				match sent {
-					Err(_) => Effect.pure(Err("GitHub couldn't be reached")),
-					Ok(r) => if r.status != 200 {
-						Effect.pure(Err("GitHub refused to start a sign-in (\(r.status))"))
-					} else {
-						match Json.decode[DeviceCodeAnswer](r.body) {
-							Err(_) => Effect.pure(Err("GitHub's answer couldn't be read")),
-							Ok(a) => Effect.pure(Ok(DeviceStart {
-								poll: a.device_code,
-								userCode: a.user_code,
-								verificationUri: a.verification_uri,
-								interval: a.interval,
-								expiresIn: a.expires_in,
-							})),
-						}
-					},
-				}
-			},
+		let Some(id) = clientId else { Effect.pure(Err("GITHUB_CLIENT_ID isn't set")) }
+		let sent <- Fetch.send(Request {
+			method: Post,
+			url: base
+				.map((b) => b.reveal())
+				.getOrElse("https://github.com")
+				.concat("/login/device/code"),
+			contentType: Some("application/x-www-form-urlencoded"),
+			authorization: None,
+			headers: githubHeaders("application/json"),
+			body: Some("client_id=".concat(id.reveal())),
+		})
+		let Ok(r) = sent else { Effect.pure(Err("GitHub couldn't be reached")) }
+		if r.status != 200 {
+			Effect.pure(Err("GitHub refused to start a sign-in (\(r.status))"))
+		} else {
+			let Ok(a) = Json.decode[DeviceCodeAnswer](r.body) else {
+				Effect.pure(Err("GitHub's answer couldn't be read"))
+			}
+			Effect.pure(Ok(DeviceStart {
+				poll: a.device_code,
+				userCode: a.user_code,
+				verificationUri: a.verification_uri,
+				interval: a.interval,
+				expiresIn: a.expires_in,
+			}))
 		}
 	}
 
@@ -739,81 +727,61 @@ provides GitHub = DeviceFlow given Secrets, Fetch {
 		let clientId <- Secrets.get("GITHUB_CLIENT_ID")
 		let base <- Secrets.get("GITHUB_BASE")
 		let api <- Secrets.get("GITHUB_API_BASE")
-		match clientId {
-			None => Effect.pure(GitHubFailed("GITHUB_CLIENT_ID isn't set")),
-			Some(id) => if !isFormSafe(deviceCode) {
-				Effect.pure(Expired)
-			} else {
-				let sent <- Fetch.send(Request {
-					method: Post,
-					url: base
-						.map((b) => b.reveal())
-						.getOrElse("https://github.com")
-						.concat("/login/oauth/access_token"),
-					contentType: Some("application/x-www-form-urlencoded"),
-					authorization: None,
-					headers: githubHeaders("application/json"),
-					body: Some("client_id="
-						.concat(id.reveal())
-						.concat("&device_code=")
-						.concat(deviceCode)
-						.concat(
-							"&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code"
-						)),
+		let Some(id) = clientId else { Effect.pure(GitHubFailed("GITHUB_CLIENT_ID isn't set")) }
+		if !isFormSafe(deviceCode) {
+			Effect.pure(Expired)
+		} else {
+			let sent <- Fetch.send(Request {
+				method: Post,
+				url: base
+					.map((b) => b.reveal())
+					.getOrElse("https://github.com")
+					.concat("/login/oauth/access_token"),
+				contentType: Some("application/x-www-form-urlencoded"),
+				authorization: None,
+				headers: githubHeaders("application/json"),
+				body: Some("client_id="
+					.concat(id.reveal())
+					.concat("&device_code=")
+					.concat(deviceCode)
+					.concat("&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code")),
+			})
+			let Ok(r) = sent else { Effect.pure(GitHubFailed("GitHub couldn't be reached")) }
+			let Ok(a) = Json.decode[TokenAnswer](r.body) else {
+				Effect.pure(GitHubFailed("GitHub's answer couldn't be read"))
+			}
+			let Some(token) = a.access_token else {
+				Effect.pure(match a.error.getOrElse("") {
+					"authorization_pending" => Pending,
+					"slow_down" => SlowDown(a.interval.getOrElse(10)),
+					"expired_token" => Expired,
+					"access_denied" => Denied,
+					other => GitHubFailed("GitHub refused the sign-in (\(other))"),
 				})
-				match sent {
-					Err(_) => Effect.pure(GitHubFailed("GitHub couldn't be reached")),
-					Ok(r) => match Json.decode[TokenAnswer](r.body) {
-						Err(_) => Effect.pure(GitHubFailed("GitHub's answer couldn't be read")),
-						Ok(a) => match a.access_token {
-							Some(token) => {
-								let who <- Fetch.send(Request {
-									method: Get,
-									url: api
-										.map((b) => b.reveal())
-										.getOrElse("https://api.github.com")
-										.concat("/user"),
-									contentType: None,
-									// The device-flow access token is plain text from GitHub's
-									// answer, not a `Secret`, so it has no `Authorization` form
-									// (ADR 1046): it goes in the headers instead.
-									authorization: None,
-									headers: githubHeaders("application/vnd.github+json").insert(
-										"authorization",
-										"Bearer ".concat(token)
-									),
-									body: None,
-								})
-								Effect.pure(match who {
-									Err(_) => GitHubFailed("GitHub couldn't be reached"),
-									Ok(u) => if u.status != 200 {
-										GitHubFailed(
-											"GitHub wouldn't say who signed in (\(u.status))"
-										)
-									} else {
-										match Json.decode[UserAnswer](u.body) {
-											Ok(user) => SignedInAs(GitHubUser {
-												id: user.id,
-												login: user.login,
-											}),
-											Err(_) => GitHubFailed(
-												"GitHub's answer couldn't be read"
-											),
-										}
-									},
-								})
-							},
-							None => Effect.pure(match a.error.getOrElse("") {
-								"authorization_pending" => Pending,
-								"slow_down" => SlowDown(a.interval.getOrElse(10)),
-								"expired_token" => Expired,
-								"access_denied" => Denied,
-								other => GitHubFailed("GitHub refused the sign-in (\(other))"),
-							}),
-						},
-					},
+			}
+			let who <- Fetch.send(Request {
+				method: Get,
+				url: api.map((b) => b.reveal()).getOrElse("https://api.github.com").concat("/user"),
+				contentType: None,
+				// The device-flow access token is plain text from GitHub's answer, not
+				// a `Secret`, so it has no `Authorization` form (ADR 1046): it goes in
+				// the headers instead.
+				authorization: None,
+				headers: githubHeaders("application/vnd.github+json").insert(
+					"authorization",
+					"Bearer ".concat(token)
+				),
+				body: None,
+			})
+			let Ok(u) = who else { Effect.pure(GitHubFailed("GitHub couldn't be reached")) }
+			if u.status != 200 {
+				Effect.pure(GitHubFailed("GitHub wouldn't say who signed in (\(u.status))"))
+			} else {
+				let Ok(user) = Json.decode[UserAnswer](u.body) else {
+					Effect.pure(GitHubFailed("GitHub's answer couldn't be read"))
 				}
-			},
+				Effect.pure(SignedInAs(GitHubUser { id: user.id, login: user.login }))
+			}
 		}
 	}
 
@@ -994,21 +962,24 @@ and publish tokens. Every answer is JSON; every refusal is the protocol's
 (`Authorization: Bearer bynka_…`), or an operator token with `operate`.
 ---
 service account from http {
+	// Stated, not defaulted: small JSON requests.
+	limits {
+		maxBody: 65_536,
+	}
+
 	---
 	Start signing in: open `verificationUri`, enter `userCode`, then poll.
 	---
-	on POST("/account/login") (
-		headers: RequestHeaders
-	) -> Effect[HttpResult[DeviceStart]] by v: Visitor given Limits, GitHub {
-		let allowed <- Limits.account(headers.clientIp())
-		if !allowed {
-			rateLimited[DeviceStart]()
-		} else {
-			let started <- GitHub.start()
-			match started {
-				Ok(s) => Ok(s),
-				Err(why) => RawError(BadGateway, problem("github", why), "application/json"),
-			}
+	@rateLimit(AccountLimit, key: clientIp)
+	on POST("/account/login") (headers: RequestHeaders)
+		-> Effect[HttpResult[DeviceStart]]
+		by v: Visitor
+		given GitHub
+	{
+		let started <- GitHub.start()
+		match started {
+			Ok(s) => Ok(s),
+			Err(why) => RawError(BadGateway, problem("github", why), "application/json"),
 		}
 	}
 
@@ -1017,301 +988,249 @@ service account from http {
 	approves, `429 slow_down` to poll less often, `410 expired_token`, `403
 	access_denied`; then the account token.
 	---
-	on POST("/account/login/poll") (
-		body: PollRequest,
-		headers: RequestHeaders
-	) -> Effect[HttpResult[SignedIn]] by v: Visitor given Limits, GitHub, Accounts {
-		let allowed <- Limits.account(headers.clientIp())
-		if !allowed {
-			rateLimited[SignedIn]()
-		} else {
-			let polled <- GitHub.poll(body.poll)
-			match polled {
-				SignedInAs(user) => {
-					let session <- Accounts.signIn(user)
-					Ok(session)
-				},
-				Pending => RawError(
-					BadRequest,
-					problem("authorization_pending", "approve the code at GitHub, then poll again"),
-					"application/json"
-				),
-				SlowDown(n) => RawError(
-					TooManyRequests,
-					problem("slow_down", "poll at most every \(n) seconds"),
-					"application/json"
-				),
-				Expired => RawError(
-					Gone,
-					problem("expired_token", "the code expired; start signing in again"),
-					"application/json"
-				),
-				Denied => RawError(
-					Forbidden,
-					problem("access_denied", "the sign-in was declined at GitHub"),
-					"application/json"
-				),
-				GitHubFailed(why) => RawError(
-					BadGateway,
-					problem("github", why),
-					"application/json"
-				),
-			}
+	@rateLimit(AccountLimit, key: clientIp)
+	on POST("/account/login/poll") (body: PollRequest, headers: RequestHeaders)
+		-> Effect[HttpResult[SignedIn]]
+		by v: Visitor
+		given GitHub, Accounts
+	{
+		let polled <- GitHub.poll(body.poll)
+		match polled {
+			SignedInAs(user) => {
+				let session <- Accounts.signIn(user)
+				Ok(session)
+			},
+			Pending => RawError(
+				BadRequest,
+				problem("authorization_pending", "approve the code at GitHub, then poll again"),
+				"application/json"
+			),
+			SlowDown(n) => RawError(
+				TooManyRequests,
+				problem("slow_down", "poll at most every \(n) seconds"),
+				"application/json"
+			),
+			Expired => RawError(
+				Gone,
+				problem("expired_token", "the code expired; start signing in again"),
+				"application/json"
+			),
+			Denied => RawError(
+				Forbidden,
+				problem("access_denied", "the sign-in was declined at GitHub"),
+				"application/json"
+			),
+			GitHubFailed(why) => RawError(BadGateway, problem("github", why), "application/json"),
 		}
 	}
 
-	on DELETE("/account/session") (
-		headers: RequestHeaders
-	) -> Effect[HttpResult[()]] by v: Visitor given Limits, Accounts {
-		let allowed <- Limits.account(headers.clientIp())
-		if !allowed {
-			rateLimited[()]()
-		} else {
-			let _ <- Accounts.signOut(headers.bearer())
-			NoContent
-		}
+	@rateLimit(AccountLimit, key: clientIp)
+	on DELETE("/account/session") (headers: RequestHeaders)
+		-> Effect[HttpResult[()]]
+		by v: Visitor
+		given Accounts
+	{
+		let _ <- Accounts.signOut(headers.bearer())
+		NoContent
 	}
 
 	---
 	Claim an organisation, first come: the claimant becomes its owner. A
 	reserved name is refused unless an operator claims it for someone.
 	---
-	on POST("/account/orgs/:org") (
-		org: String,
-		body: ClaimRequest,
-		headers: RequestHeaders
-	) -> Effect[HttpResult[ClaimAnswer]] by v: Visitor given Limits, Accounts, Claimants {
-		let allowed <- Limits.account(headers.clientIp())
-		if !allowed {
-			rateLimited[ClaimAnswer]()
-		} else {
-			let who <- Accounts.principal(headers.bearer())
-			match who {
-				None => signInFirst[ClaimAnswer](),
-				Some(p) => if !isOrg(org) {
-					noSuchOrg[ClaimAnswer](org)
-				} else {
-					let claimant <- Claimants.claimantOf(p, body.owner)
-					match claimant {
-						None => RawError(
-							BadRequest,
+	@rateLimit(AccountLimit, key: clientIp)
+	on POST("/account/orgs/:org") (org: String, body: ClaimRequest, headers: RequestHeaders)
+		-> Effect[HttpResult[ClaimAnswer]]
+		by v: Visitor
+		given Accounts, Claimants
+	{
+		let who <- Accounts.principal(headers.bearer())
+		match who {
+			None => signInFirst[ClaimAnswer](),
+			Some(p) => if !isOrg(org) {
+				noSuchOrg[ClaimAnswer](org)
+			} else {
+				let claimant <- Claimants.claimantOf(p, body.owner)
+				match claimant {
+					None => RawError(
+						BadRequest,
+						problem(
+							"bad_request",
+							"an operator claims for someone: name their GitHub `owner`"
+						),
+						"application/json"
+					),
+					Some(user) => if isReserved(org) && p != Operator {
+						RawError(
+							Forbidden,
 							problem(
-								"bad_request",
-								"an operator claims for someone: name their GitHub `owner`"
+								"reserved",
+								"`\(org)` is reserved; ask the registry's operators"
 							),
 							"application/json"
-						),
-						Some(user) => if isReserved(org) && p != Operator {
-							RawError(
-								Forbidden,
-								problem(
-									"reserved",
-									"`\(org)` is reserved; ask the registry's operators"
-								),
+						)
+					} else {
+						let claimed <- Organisation(org).claim(user, body.block)
+						// The export finds organisations through the directory (R5.2);
+						// a refused claim adds nothing.
+						match claimed {
+							ClaimedNow => {
+								let _ <- Directory(DirectoryKey).add(org)
+								Created(ClaimAnswer {
+									org: org,
+									owner: user.login,
+									blocked: body.block,
+								})
+							},
+							AlreadyYours(held) => {
+								let _ <- Directory(DirectoryKey).add(org)
+								Ok(ClaimAnswer { org: org, owner: user.login, blocked: held })
+							},
+							Taken => RawError(
+								Conflict,
+								problem("taken", "`\(org)` is already claimed"),
 								"application/json"
-							)
-						} else {
-							let claimed <- Organisation(org).claim(user, body.block)
-							// The export finds organisations through the directory (R5.2);
-							// a refused claim adds nothing.
-							match claimed {
-								ClaimedNow => {
-									let _ <- Directory(organisations()).add(org)
-									Created(ClaimAnswer {
-										org: org,
-										owner: user.login,
-										blocked: body.block,
-									})
-								},
-								AlreadyYours(held) => {
-									let _ <- Directory(organisations()).add(org)
-									Ok(ClaimAnswer { org: org, owner: user.login, blocked: held })
-								},
-								Taken => RawError(
-									Conflict,
-									problem("taken", "`\(org)` is already claimed"),
-									"application/json"
-								),
-							}
-						},
-					}
-				},
-			}
+							),
+						}
+					},
+				}
+			},
 		}
 	}
 
-	on GET("/account/orgs/:org") (
-		org: String,
-		headers: RequestHeaders
-	) -> Effect[HttpResult[OrgView]] by v: Visitor given Limits, Accounts {
-		let allowed <- Limits.account(headers.clientIp())
-		if !allowed {
-			rateLimited[OrgView]()
-		} else {
-			let who <- Accounts.principal(headers.bearer())
-			match who {
-				None => signInFirst[OrgView](),
-				Some(p) => {
-					let seen <- Organisation(org).view(p)
-					match seen {
-						Some(view) => Ok(view),
-						None => noSuchOrg[OrgView](org),
-					}
-				},
-			}
-		}
+	@rateLimit(AccountLimit, key: clientIp)
+	on GET("/account/orgs/:org") (org: String, headers: RequestHeaders)
+		-> Effect[HttpResult[OrgView]]
+		by v: Visitor
+		given Accounts
+	{
+		let who <- Accounts.principal(headers.bearer())
+		let Some(p) = who else { signInFirst[OrgView]() }
+		let seen <- Organisation(org).view(p)
+		let Some(view) = seen else { noSuchOrg[OrgView](org) }
+		Ok(view)
 	}
 
-	on PUT("/account/orgs/:org/blocked") (
-		org: String,
-		body: BlockRequest,
-		headers: RequestHeaders
-	) -> Effect[HttpResult[Acknowledged]] by v: Visitor given Limits, Accounts {
-		let allowed <- Limits.account(headers.clientIp())
-		if !allowed {
-			rateLimited[Acknowledged]()
-		} else {
-			let who <- Accounts.principal(headers.bearer())
-			match who {
-				None => signInFirst[Acknowledged](),
-				Some(p) => {
-					let changed <- Organisation(org).setBlocked(p, body.blocked)
-					changedAnswer(changed, org)
-				},
-			}
+	@rateLimit(AccountLimit, key: clientIp)
+	on PUT("/account/orgs/:org/blocked") (org: String, body: BlockRequest, headers: RequestHeaders)
+		-> Effect[HttpResult[Acknowledged]]
+		by v: Visitor
+		given Accounts
+	{
+		let who <- Accounts.principal(headers.bearer())
+		match who {
+			None => signInFirst[Acknowledged](),
+			Some(p) => {
+				let changed <- Organisation(org).setBlocked(p, body.blocked)
+				changedAnswer(changed, org)
+			},
 		}
 	}
 
 	---
 	Add a member by GitHub login; they are stored by GitHub's numeric id.
 	---
+	@rateLimit(AccountLimit, key: clientIp)
 	on PUT("/account/orgs/:org/members/:login") (
 		org: String,
 		login: String,
 		headers: RequestHeaders
-	) -> Effect[HttpResult[Acknowledged]] by v: Visitor given Limits, Accounts, GitHub {
-		let allowed <- Limits.account(headers.clientIp())
-		if !allowed {
-			rateLimited[Acknowledged]()
-		} else {
-			let who <- Accounts.principal(headers.bearer())
-			match who {
-				None => signInFirst[Acknowledged](),
-				Some(p) => {
-					let found <- GitHub.lookup(login)
-					match found {
-						None => RawError(
-							NotFound,
-							problem("not_found", "GitHub has no user `\(login)`"),
-							"application/json"
-						),
-						Some(member) => {
-							let changed <- Organisation(org).addMember(p, member)
-							changedAnswer(changed, org)
-						},
-					}
-				},
-			}
+	) -> Effect[HttpResult[Acknowledged]] by v: Visitor given Accounts, GitHub {
+		let who <- Accounts.principal(headers.bearer())
+		let Some(p) = who else { signInFirst[Acknowledged]() }
+		let found <- GitHub.lookup(login)
+		let Some(member) = found else {
+			RawError(
+				NotFound,
+				problem("not_found", "GitHub has no user `\(login)`"),
+				"application/json"
+			)
 		}
+		let changed <- Organisation(org).addMember(p, member)
+		changedAnswer(changed, org)
 	}
 
-	on DELETE("/account/orgs/:org/members/:id") (
-		org: String,
-		id: String,
-		headers: RequestHeaders
-	) -> Effect[HttpResult[Acknowledged]] by v: Visitor given Limits, Accounts {
-		let allowed <- Limits.account(headers.clientIp())
-		if !allowed {
-			rateLimited[Acknowledged]()
-		} else {
-			let who <- Accounts.principal(headers.bearer())
-			match who {
-				None => signInFirst[Acknowledged](),
-				Some(p) => match Int.parse(id) {
-					None => RawError(
-						NotFound,
-						problem("not_found", "a member is named by their GitHub id"),
-						"application/json"
-					),
-					Some(n) => {
-						let changed <- Organisation(org).removeMember(p, n)
-						changedAnswer(changed, org)
-					},
-				},
-			}
+	@rateLimit(AccountLimit, key: clientIp)
+	on DELETE("/account/orgs/:org/members/:id") (org: String, id: String, headers: RequestHeaders)
+		-> Effect[HttpResult[Acknowledged]]
+		by v: Visitor
+		given Accounts
+	{
+		let who <- Accounts.principal(headers.bearer())
+		let Some(p) = who else { signInFirst[Acknowledged]() }
+		let Some(n) = Int.parse(id) else {
+			RawError(
+				NotFound,
+				problem("not_found", "a member is named by their GitHub id"),
+				"application/json"
+			)
 		}
+		let changed <- Organisation(org).removeMember(p, n)
+		changedAnswer(changed, org)
 	}
 
 	---
 	Mint a publish token for the organisation: shown once, in the answer.
 	---
-	on POST("/account/orgs/:org/tokens") (
-		org: String,
-		body: TokenRequest,
-		headers: RequestHeaders
-	) -> Effect[HttpResult[Minted]] by v: Visitor given Limits, Accounts {
-		let allowed <- Limits.account(headers.clientIp())
-		if !allowed {
-			rateLimited[Minted]()
-		} else {
-			let who <- Accounts.principal(headers.bearer())
-			match who {
-				None => signInFirst[Minted](),
-				Some(p) => if body.can == []
-					|| !body.can.all((c) => c == "publish" || c == "yank") {
+	@rateLimit(AccountLimit, key: clientIp)
+	on POST("/account/orgs/:org/tokens") (org: String, body: TokenRequest, headers: RequestHeaders)
+		-> Effect[HttpResult[Minted]]
+		by v: Visitor
+		given Accounts
+	{
+		let who <- Accounts.principal(headers.bearer())
+		match who {
+			None => signInFirst[Minted](),
+			Some(p) => if body.can == [] || !body.can.all((c) => c == "publish" || c == "yank") {
+				RawError(
+					BadRequest,
+					problem("bad_request", "`can` is some of `publish` and `yank`"),
+					"application/json"
+				)
+			} else {
+				if body.days < 1 || body.days > 365 {
 					RawError(
 						BadRequest,
-						problem("bad_request", "`can` is some of `publish` and `yank`"),
+						problem("bad_request", "a token lasts 1 to 365 days"),
 						"application/json"
 					)
 				} else {
-					if body.days < 1 || body.days > 365 {
-						RawError(
-							BadRequest,
-							problem("bad_request", "a token lasts 1 to 365 days"),
-							"application/json"
-						)
-					} else {
-						let minted <- Accounts.mint(
-							p,
-							org,
-							body.can.distinct(),
-							body.days * dayMillis(),
-							body.note
-						)
-						match minted {
-							Ok(m) => Created(m),
-							Err(c) => refusedChange[Minted](c, org),
-						}
+					let minted <- Accounts.mint(
+						p,
+						org,
+						body.can.distinct(),
+						body.days * Day.toMillis(),
+						body.note
+					)
+					match minted {
+						Ok(m) => Created(m),
+						Err(c) => refusedChange[Minted](c, org),
 					}
-				},
-			}
+				}
+			},
 		}
 	}
 
-	on DELETE("/account/orgs/:org/tokens/:id") (
-		org: String,
-		id: String,
-		headers: RequestHeaders
-	) -> Effect[HttpResult[Acknowledged]] by v: Visitor given Limits, Accounts {
-		let allowed <- Limits.account(headers.clientIp())
-		if !allowed {
-			rateLimited[Acknowledged]()
-		} else {
-			let who <- Accounts.principal(headers.bearer())
-			match who {
-				None => signInFirst[Acknowledged](),
-				Some(p) => {
-					let changed <- Accounts.revoke(p, org, id)
-					changedAnswer(changed, org)
-				},
-			}
+	@rateLimit(AccountLimit, key: clientIp)
+	on DELETE("/account/orgs/:org/tokens/:id") (org: String, id: String, headers: RequestHeaders)
+		-> Effect[HttpResult[Acknowledged]]
+		by v: Visitor
+		given Accounts
+	{
+		let who <- Accounts.principal(headers.bearer())
+		match who {
+			None => signInFirst[Acknowledged](),
+			Some(p) => {
+				let changed <- Accounts.revoke(p, org, id)
+				changedAnswer(changed, org)
+			},
 		}
 	}
 
 	// The router's own refusals, in the protocol's shape.
 	on rejected(why: BoundaryRejection) -> Effect[HttpResult[()]] {
 		match why {
+			BoundaryRejection.RateLimited(_) => rateLimited[()](),
 			MethodNotAllowed => RawError(
 				MethodNotAllowed,
 				problem("method_not_allowed", "this endpoint doesn't take that method"),
