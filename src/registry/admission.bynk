@@ -20,8 +20,9 @@ type Requirement = {
 
 ---
 An upload the rules admitted: the package it names, its canonical-tree
-checksum (`sha256-<base64>`), its dependencies, and the canonical archive to
-store.
+checksum (`sha256-<base64>`), its dependencies, the oldest `bynk` it compiles
+with (`[package] toolchain`, bynk ADR 1242; `None` when it names none, or from
+a module that predates the key), and the canonical archive to store.
 ---
 type Admitted = {
 	name: String,
@@ -29,6 +30,7 @@ type Admitted = {
 	checksum: String,
 	deps: List[Requirement],
 	npm: List[Requirement],
+	toolchain: Option[String],
 	archive: Bytes,
 }
 

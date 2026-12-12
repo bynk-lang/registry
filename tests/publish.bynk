@@ -1,5 +1,5 @@
 suite registry.store {
-	consumes registry.admission { Line, Refusal, Admit }
+	consumes registry.admission { Admitted, Line, Refusal, Admit }
 	consumes bynk { Secret, Secrets }
 	consumes bynk.crypto { Crypto }
 
@@ -24,6 +24,24 @@ suite registry.store {
 		expect first is Fresh(_)
 		let again <- PackageIndex("acme/money").append(line)
 		expect again is Retry(l) && l.sig == line.sig
+	}
+
+	case "an upload's minimum toolchain is carried into its line, and written as the protocol says" {
+		let admitted = (toolchain: Option[String]) => Admitted {
+			name: "acme/money",
+			version: "1.0.0",
+			checksum: "sha256-AAAA",
+			deps: [],
+			npm: [],
+			toolchain: toolchain,
+			archive: Bytes.fromUtf8("tree"),
+		}
+		let with = unsigned(admitted(Some("0.925.0")))
+		expect with.toolchain == Some("0.925.0")
+		expect renderLine(with).contains("\"toolchain\":\"0.925.0\"")
+		let without = unsigned(admitted(None))
+		expect without.toolchain == None
+		expect renderLine(without).contains("\"toolchain\":null")
 	}
 
 	case "another tree under a published version is refused" {
