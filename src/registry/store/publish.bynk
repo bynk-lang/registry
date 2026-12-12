@@ -866,8 +866,9 @@ fn archiveName(checksum: String) -> Option[String] {
 }
 
 ---
-The line an admitted upload becomes, before it is signed. Like the reference
-server's, it names no minimum toolchain.
+The line an admitted upload becomes, before it is signed. It carries the
+package's minimum toolchain, so a client older than it skips the version
+before fetching it (bynk ADR 1242).
 ---
 fn unsigned(a: Admitted) -> Line {
 	Line {
@@ -876,7 +877,7 @@ fn unsigned(a: Admitted) -> Line {
 		checksum: a.checksum,
 		deps: a.deps,
 		npm: a.npm,
-		toolchain: None,
+		toolchain: a.toolchain,
 		yanked: false,
 		withdrawn: None,
 		sig: "",

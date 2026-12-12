@@ -76,7 +76,7 @@ suite registry.store {
 	}
 
 	case "an upload past the organisation's quota is 413 quota_exceeded" {
-		stub Admit.admit(_, _, _) returns Ok(Admitted { name: "acme/money", version: "1.0.0", checksum: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", deps: [], npm: [], archive: Bytes.fromUtf8("tree") })
+		stub Admit.admit(_, _, _) returns Ok(Admitted { name: "acme/money", version: "1.0.0", checksum: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", deps: [], npm: [], toolchain: None, archive: Bytes.fromUtf8("tree") })
 		stub Quota.admits(_, _, _, _, _) returns Over(1073741822, 1073741824)
 		let ann = GitHubUser {
 			id: 1,
@@ -105,7 +105,7 @@ suite registry.store {
 	}
 
 	case "another tree for a published version is refused before anything is stored" {
-		stub Admit.admit(_, _, _) returns Ok(Admitted { name: "acme/money", version: "1.0.0", checksum: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", deps: [], npm: [], archive: Bytes.fromUtf8("tree") })
+		stub Admit.admit(_, _, _) returns Ok(Admitted { name: "acme/money", version: "1.0.0", checksum: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", deps: [], npm: [], toolchain: None, archive: Bytes.fromUtf8("tree") })
 		let _ <- PackageIndex("acme/money").append(Line {
 			name: "acme/money",
 			version: "1.0.0",

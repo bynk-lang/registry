@@ -91,6 +91,8 @@ export class WasmAdmit implements Admit {
       checksum: string;
       deps: Requirement[];
       npm: Requirement[];
+      // Absent from a module built before `[package] toolchain` (bynk ADR 1242).
+      toolchain?: string | null;
       archive: string;
     };
     return Ok({
@@ -99,6 +101,7 @@ export class WasmAdmit implements Admit {
       checksum: a.checksum,
       deps: a.deps,
       npm: a.npm,
+      toolchain: typeof a.toolchain === "string" ? { tag: "Some", value: a.toolchain } : { tag: "None" },
       archive: fromBase64(a.archive),
     });
   }
