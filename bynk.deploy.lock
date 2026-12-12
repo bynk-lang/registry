@@ -1,5 +1,47 @@
 version = 1
 
+[environments.production.kv]
+
+[environments.production.r2_instances.registry-store.R2_BACKUP]
+name = "registry-store-backup-production"
+
+[environments.production.r2_instances.registry-store.R2_STORE]
+name = "registry-store-store-production"
+
+[environments.production.ratelimit_instances.registry-store.RATELIMIT_ACCOUNT_LIMIT]
+namespace_id = "639093309"
+
+[environments.production.ratelimit_instances.registry-store.RATELIMIT_EXCHANGE_LIMIT]
+namespace_id = "548932347"
+
+[environments.production.ratelimit_instances.registry-store.RATELIMIT_FLOOD_LIMIT]
+namespace_id = "677406688"
+
+[environments.production.ratelimit_instances.registry-store.RATELIMIT_PUBLISH_LIMIT]
+namespace_id = "880249777"
+
+[environments.production.workers.registry-store]
+deployed = true
+consumes = []
+build = "04a7e6ed803e132d"
+
+[environments.production.workers.registry-store.contracts]
+
+[environments.production.workers.registry-store.expects]
+
+[environments.production.event_routes.registry-store]
+
+[environments.production.agent_jurisdictions.registry-store]
+Directory = "none"
+ExportRun = "none"
+OrgUsage = "none"
+Organisation = "none"
+PackageIndex = "none"
+PublishToken = "none"
+Session = "none"
+Takedowns = "none"
+TrustedRepository = "none"
+
 [environments.staging.kv]
 
 [environments.staging.r2_instances.registry-store.R2_BACKUP]
