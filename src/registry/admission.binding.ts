@@ -57,6 +57,14 @@ function fromBase64(text: string): Uint8Array {
   return out;
 }
 
+// An absent or `null` minimum is none; anything else is a fault in the module,
+// never read as "no minimum", which would let an older client select the version.
+function toolchainOf(value: unknown): Line["toolchain"] {
+  if (typeof value === "string") return { tag: "Some", value };
+  if (value === undefined || value === null) return { tag: "None" };
+  throw new Error(`the admission module answered a toolchain that isn't a string: ${JSON.stringify(value)}`);
+}
+
 function lineJson(line: Line): Record<string, unknown> {
   return {
     name: line.name,
@@ -101,7 +109,7 @@ export class WasmAdmit implements Admit {
       checksum: a.checksum,
       deps: a.deps,
       npm: a.npm,
-      toolchain: typeof a.toolchain === "string" ? { tag: "Some", value: a.toolchain } : { tag: "None" },
+      toolchain: toolchainOf(a.toolchain),
       archive: fromBase64(a.archive),
     });
   }
