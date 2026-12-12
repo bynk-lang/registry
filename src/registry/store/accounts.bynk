@@ -877,16 +877,17 @@ provides GitHub = DeviceFlow given Secrets, Fetch {
 				headers: githubHeaders("application/vnd.github+json"),
 				body: None,
 			})
-			Effect.pure(match sent {
-				Ok(r) => if r.status != 200 {
+			// A failed or refused lookup is "no such user" (`.ok()`): the caller says so.
+			Effect.pure(match sent.ok() {
+				Some(r) => if r.status != 200 {
 					None
 				} else {
-					match Json.decode[UserAnswer](r.body) {
-						Ok(user) => Some(GitHubUser { id: user.id, login: user.login }),
-						Err(_) => None,
-					}
+					Json.decode[UserAnswer](r.body).ok().map((user) => GitHubUser {
+						id: user.id,
+						login: user.login,
+					})
 				},
-				Err(_) => None,
+				None => None,
 			})
 		}
 	}
@@ -910,19 +911,17 @@ provides GitHub = DeviceFlow given Secrets, Fetch {
 				headers: githubHeaders("application/vnd.github+json"),
 				body: None,
 			})
-			Effect.pure(match sent {
-				Ok(r) => if r.status != 200 {
+			// A failed or refused lookup is "no such repository" (`.ok()`): the caller says so.
+			Effect.pure(match sent.ok() {
+				Some(r) => if r.status != 200 {
 					None
 				} else {
-					match Json.decode[RepositoryAnswer](r.body) {
-						Ok(repo) => Some(RepositoryInfo {
-							id: repo.id.toString(),
-							fullName: repo.full_name,
-						}),
-						Err(_) => None,
-					}
+					Json.decode[RepositoryAnswer](r.body).ok().map((repo) => RepositoryInfo {
+						id: repo.id.toString(),
+						fullName: repo.full_name,
+					})
 				},
-				Err(_) => None,
+				None => None,
 			})
 		}
 	}
