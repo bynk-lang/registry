@@ -47,12 +47,31 @@ type ClaimAnswer = {
 }
 
 ---
+The registry's web UI (#29, #36): the only origins a browser may call the
+account and trusted-publishing APIs from, with credentials (#35's cookie
+session) and the `Authorization` header. Exact origins, never `*`: the compiler
+refuses `*` or `null` with credentials. Each environment sets its own in
+`bynk.toml` (`APP_ORIGINS`), so staging can allow a staging UI and local
+development without production doing so.
+---
+const AppOrigins: List[String] = env(APP_ORIGINS, ["https://packages.bynk-lang.dev"])
+
+---
 The account API (R3, #2363): signing in with GitHub, organisations, members
 and publish tokens. Every answer is JSON; every refusal is the protocol's
 `{"error", "message"}`. A request names its session with an account token
-(`Authorization: Bearer bynka_…`), or an operator token with `operate`.
+(`Authorization: Bearer bynka_…`), or an operator token with `operate`. The
+web UI's origins may call it from a browser (`AppOrigins`).
 ---
 service account from http {
+	// The token is read from the header by hand, not by a Bearer actor, so
+	// `authorization` is listed rather than inferred.
+	cors {
+		origins: AppOrigins,
+		headers: ["content-type", "authorization"],
+		credentials: true,
+	}
+
 	// Stated, not defaulted: small JSON requests.
 	limits {
 		maxBody: 65_536,

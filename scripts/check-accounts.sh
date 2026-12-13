@@ -129,6 +129,41 @@ expect 502 POST /account/orgs/outage-claim "$operator" '{"block":true,"owner":"o
 expect 400 POST /account/orgs/outage-claim "$operator" '{"block":true,"owner":"nobody-here"}' >/dev/null
 echo "check-accounts: GitHub failing is a 502, not a missing name"
 
+# CORS (#29): the web UI's origin (`AppOrigins`, `bynk dev`'s default) may call
+# the account API with credentials and `Authorization`; any other origin gets
+# no grant. Preflights are answered before the rate limit: 70 of them, more
+# than the account limit's 60 a minute, leave the next real request allowed.
+ui="https://packages.bynk-lang.dev"
+grant() { # grant <header> <curl args…>
+  local name="$1"; shift
+  curl -s -o /dev/null -D - "$@" | tr -d '\r' | awk -v n="$name" 'tolower($0) ~ "^"n":" { sub(/^[^:]*: */, ""); print; exit }'
+}
+preflight=(-X OPTIONS -H "origin: $ui" -H 'access-control-request-method: PUT' -H 'access-control-request-headers: authorization, content-type')
+[[ "$(curl -s -o /dev/null -w '%{http_code}' "${preflight[@]}" "$url/account/orgs/$org/members/bob")" == 204 ]] ||
+  fail "the UI's preflight isn't 204"
+[[ "$(grant access-control-allow-origin "${preflight[@]}" "$url/account/orgs/$org/members/bob")" == "$ui" ]] ||
+  fail "the UI's preflight isn't granted its origin"
+[[ "$(grant access-control-allow-credentials "${preflight[@]}" "$url/account/orgs/$org/members/bob")" == true ]] ||
+  fail "the UI's preflight doesn't allow credentials"
+allowed="$(grant access-control-allow-headers "${preflight[@]}" "$url/account/orgs/$org/members/bob")"
+[[ "${allowed,,}" == *authorization* && "${allowed,,}" == *content-type* ]] ||
+  fail "the UI's preflight allows headers \`$allowed\`, not authorization and content-type"
+[[ "$(grant access-control-allow-origin -H "origin: $ui" -H "authorization: Bearer $ann" "$url/account/orgs/$org")" == "$ui" ]] ||
+  fail "the UI's read of an organisation isn't granted its origin"
+[[ "$(grant vary -H "origin: $ui" -H "authorization: Bearer $ann" "$url/account/orgs/$org")" == *[Oo]rigin* ]] ||
+  fail "the account API's grant doesn't vary on origin"
+[[ -z "$(grant access-control-allow-origin -X OPTIONS -H 'origin: https://elsewhere.example' -H 'access-control-request-method: PUT' "$url/account/orgs/$org/members/bob")" ]] ||
+  fail "another origin's preflight was granted"
+[[ -z "$(grant access-control-allow-origin -H 'origin: https://elsewhere.example' -H "authorization: Bearer $ann" "$url/account/orgs/$org")" ]] ||
+  fail "another origin's read was granted"
+# One client IP of their own, so the limit's count for it is only preflights.
+for _ in $(seq 1 70); do
+  curl -s -o /dev/null -H 'cf-connecting-ip: 10.8.8.8' "${preflight[@]}" "$url/account/orgs/$org/members/bob"
+done
+after="$(curl -s -o /dev/null -w '%{http_code}' -H 'cf-connecting-ip: 10.8.8.8' -H "authorization: Bearer $ann" "$url/account/orgs/$org")"
+[[ "$after" == 200 ]] || fail "after 70 preflights the next request was $after, not 200: preflights count against the account limit"
+echo "check-accounts: the web UI's origin may call the account API with credentials; others may not, and preflights aren't rate limited"
+
 # 6. Tokens: bob, a member, mints the run's token; ann mints a narrow one for
 # another organisation (auth.scope).
 full="$(field "$(expect 201 POST "/account/orgs/$org/tokens" "$bob" '{"can":["publish","yank"],"days":7,"note":"conformance"}')" token)"
