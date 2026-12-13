@@ -1,6 +1,6 @@
 # Organisation claims bound to GitHub (refs #34)
 
-**Status: Draft** (answers recorded below; awaiting confirmation of Q8's two new numbers) · 13 December 2026 · Lane G1 · Refs #34 · Design only: no service code.
+**Status: Settled** · Decided (13 December 2026), all fourteen questions answered; S0 gates S2, with A2 as the recorded fallback · 13 December 2026 · Lane G1 · Refs #34 · Design only: no service code.
 
 Today any signed-in person can claim any free organisation name, first come. The maintainer's concern is squatting, and their proposal is that a claim must be made against a GitHub organisation (or a person's own GitHub login) that the claimant really controls, since identity here is already GitHub. This document works out how to prove that control, what it changes for members, renames, operators and the web sign-in, and in what slices to build it. It ends with numbered open questions for the maintainer; nothing here is decided until they are answered.
 
@@ -257,7 +257,7 @@ Each has options and a recommendation.
 
 ## Decided (13 December 2026)
 
-The maintainer accepted the recommendation of each of Q1 to Q14, with one exception still being put to them. Each answer, in one line:
+The maintainer accepted the recommendation of each of Q1 to Q14, and, for Q8, the 7-day grace and declined (d) for now. Each answer, in one line:
 
 1. **A GitHub App, installed by an owner, its key held by the registry (A1);** A2 is the recorded fallback if S0 disagrees with Section 4.
 2. **Active owners only.**
@@ -266,7 +266,7 @@ The maintainer accepted the recommendation of each of Q1 to Q14, with one except
 5. **Exactly the lower-cased login;** a digit-leading login only by an operator.
 6. **Existing names are grandfathered unbound;** an owner may bind; operators bind and transfer; no automatic transfer.
 7. **`block` needs the same proof as a claim.**
-8. **(a): a lazy re-check older than 24 hours and a daily sweep that ends a lapsed owner's tokens. The 7-day grace for an uninstalled App and (d), suspending trusted exchange and member minting after an unadopted lapse, are pending the maintainer's answer.** The status stays Draft until they are given.
+8. **(a), with the 24-hour re-check, a daily sweep and a 7-day grace for an uninstalled App; (d) not now.** The residual in D10 (members and trusted publishers of an unadopted lapse) stands as stated, and (d) can be revisited.
 9. **A per-person claim limit of 20 and a cap of 100 on `GET /_/account/orgs`,** in S4.
 10. **Teams as a membership source for a bound organisation,** built last (S5).
 11. **No webhooks now;** the sweep is the authority.
