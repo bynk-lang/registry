@@ -108,8 +108,8 @@ suite registry.store {
 			id: 1,
 			login: "ann",
 		}
-		let _ <- Organisation("acme").claim(ann, false)
-		let _ <- Organisation("evil").claim(ann, true)
+		let _ <- Organisation("acme").claim(ann, false, None)
+		let _ <- Organisation("evil").claim(ann, true, None)
 		let _ <- Directory(DirectoryKey).add("acme")
 		let _ <- Directory(DirectoryKey).add("evil")
 		let headers = RequestHeaders.of(["Authorization: Bearer op"])

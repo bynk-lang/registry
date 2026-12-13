@@ -6,6 +6,7 @@
 context registry.store
 
 uses registry.paths
+consumes bynk { Clock }
 
 ---
 A poll of a sign-in: the `poll` value `POST /_/account/login` returned.
@@ -44,6 +45,7 @@ type ClaimAnswer = {
 	org: String,
 	owner: String,
 	blocked: Bool,
+	github: Option[GitHubRef],
 }
 
 ---
@@ -172,27 +174,143 @@ service account from http {
 	}
 
 	---
-	Claim an organisation. For now only the registry's operators claim (an
-	interim, fail-closed gate, pending the GitHub-claims design): any other
-	principal is refused `403 claims_closed` whatever the name, before any state
-	is touched. An operator names the GitHub `owner`, who becomes its owner; a
-	reserved name is claimable by an operator only.
+	Claim an organisation (design 2026-12-13, D3 and D4). A person claims only
+	the name of their own GitHub login, and the claim is bound to their GitHub
+	account by its id: the login is fetched by id now (the session's may have
+	been renamed since), lower-cased, and must equal the route's name. Any
+	other name by a person is `403 claims_closed` for now (organisation claims
+	come with the GitHub App), and `block` needs the same proof as a claim.
+	Refusals made before GitHub is asked, so only a plausible claim of a free
+	name costs a request: `400 unmappable` (no login maps to the name), `403
+	reserved`, `409 taken`. After it: `403 claims_closed` (not their login), `409 already_bound` (the account holds another
+	name), `409 github_changed`, and `502 github` when GitHub can't be asked.
+	Every refusal changes nothing. An operator names the GitHub `owner`, who
+	becomes its owner, unbound and proving nothing about GitHub; a reserved
+	name is claimable by an operator only.
 	---
 	@rateLimit(AccountLimit, key: clientIp)
 	on POST("/_/account/orgs/:org") (org: String, body: ClaimRequest, headers: RequestHeaders)
 		-> Effect[HttpResult[ClaimAnswer]]
 		by v: Visitor
-		given Accounts, Claimants
+		given Accounts, Claimants, GitHub, NameBindings, Clock
 	{
 		let who <- Accounts.principal(headers.bearer())
 		match who {
 			None => signInFirst[ClaimAnswer](),
-			Some(p) => if p != Operator {
+			Some(Person(u)) => if body.owner != None {
+				// Naming an owner is an operator's act.
 				RawError(Forbidden, claimsClosed(org), "application/json")
-			} else if !isOrg(org) {
+			} else if nameForLogin(org) != Some(org) {
+				// No login maps to this name, whoever asks: nothing to ask GitHub.
+				RawError(
+					BadRequest,
+					problem(
+						"unmappable",
+						"`\(org)` can't be a GitHub login's name; ask the registry's operators"
+					),
+					"application/json"
+				)
+			} else if isReserved(org) {
+				RawError(
+					Forbidden,
+					problem("reserved", "`\(org)` is reserved; ask the registry's operators"),
+					"application/json"
+				)
+			} else {
+				// Every refusal that needs no GitHub answer comes before it, so only
+				// a plausible claim of a free name spends a GitHub request.
+				let held <- Organisation(org).heldByOthers(u.id)
+				if held {
+					takenRefusal[ClaimAnswer](org)
+				} else {
+					let current <- GitHub.userById(u.id)
+					match current {
+						Err(why) => githubUnavailable[ClaimAnswer](why),
+						Ok(None) => RawError(
+							Conflict,
+							problem(
+								"github_changed",
+								"GitHub has no account with your id any more; sign in again"
+							),
+							"application/json"
+						),
+						Ok(Some(me)) => if org != me.login.toLower() {
+							RawError(Forbidden, claimsClosed(org), "application/json")
+						} else {
+							let reserved <- NameBindings.reserve(me.id, org)
+							match reserved {
+								HeldFor(other) => RawError(
+									Conflict,
+									problem(
+										"already_bound",
+										"your GitHub account already holds `\(other)`; one account holds one name"
+									),
+									"application/json"
+								),
+								Reserved => {
+									let now <- Clock.now()
+									let bound = Binding {
+										kind: User,
+										id: me.id,
+										login: me.login,
+										installationId: None,
+										verifiedAt: now.toEpochMillis(),
+										app: Installed,
+										account: Present,
+										appMissingSince: None,
+									}
+									// Indexed before the claim, so a failure between the two
+									// leaves an extra entry (filtered at read), never a
+									// missing one.
+									let _ <- Memberships(me.id).add(org)
+									let claimed <- Organisation(org).claim(
+										me,
+										body.block,
+										Some(bound)
+									)
+									match claimed {
+										ClaimedNow => {
+											let _ <- Directory(DirectoryKey).add(org)
+											Created(ClaimAnswer {
+												org: org,
+												owner: me.login,
+												blocked: body.block,
+												github: Some(githubRef(bound)),
+											})
+										},
+										AlreadyYours(heldBlock) => {
+											// Repeating an interrupted claim finishes it; an
+											// operator's unbound claim for the same person
+											// isn't bound by this, and gives the reservation back.
+											let _ <- NameBindings.releaseUnlessBound(me.id, org)
+											let stillBound <- Organisation(org).boundTo(me.id)
+											let _ <- Directory(DirectoryKey).add(org)
+											Ok(ClaimAnswer {
+												org: org,
+												owner: me.login,
+												blocked: heldBlock,
+												github: if stillBound {
+													Some(githubRef(bound))
+												} else {
+													None
+												},
+											})
+										},
+										Taken => {
+											let _ <- NameBindings.releaseUnlessBound(me.id, org)
+											takenRefusal[ClaimAnswer](org)
+										},
+									}
+								},
+							}
+						},
+					}
+				}
+			},
+			Some(Operator) => if !isOrg(org) {
 				noSuchOrg[ClaimAnswer](org)
 			} else {
-				let claimant <- Claimants.claimantOf(p, body.owner)
+				let claimant <- Claimants.claimantOf(Operator, body.owner)
 				match claimant {
 					Err(why) => githubUnavailable[ClaimAnswer](why),
 					Ok(None) => RawError(
@@ -203,22 +321,13 @@ service account from http {
 						),
 						"application/json"
 					),
-					Ok(Some(user)) => if isReserved(org) && p != Operator {
-						RawError(
-							Forbidden,
-							problem(
-								"reserved",
-								"`\(org)` is reserved; ask the registry's operators"
-							),
-							"application/json"
-						)
-					} else {
+					Ok(Some(user)) => {
 						// Indexed before the claim, so a failure between the two leaves
 						// an extra entry (filtered at read), never a missing one. A name
 						// someone else holds is certain to be refused: no entry for it.
 						let held <- Organisation(org).heldByOthers(user.id)
 						let _ <- if held { Effect.pure(()) } else { Memberships(user.id).add(org) }
-						let claimed <- Organisation(org).claim(user, body.block)
+						let claimed <- Organisation(org).claim(user, body.block, None)
 						// The export finds organisations through the directory (R5.2);
 						// a refused claim adds nothing.
 						match claimed {
@@ -228,17 +337,19 @@ service account from http {
 									org: org,
 									owner: user.login,
 									blocked: body.block,
+									github: None,
 								})
 							},
 							AlreadyYours(held) => {
 								let _ <- Directory(DirectoryKey).add(org)
-								Ok(ClaimAnswer { org: org, owner: user.login, blocked: held })
+								Ok(ClaimAnswer {
+									org: org,
+									owner: user.login,
+									blocked: held,
+									github: None,
+								})
 							},
-							Taken => RawError(
-								Conflict,
-								problem("taken", "`\(org)` is already claimed"),
-								"application/json"
-							),
+							Taken => takenRefusal[ClaimAnswer](org),
 						}
 					},
 				}

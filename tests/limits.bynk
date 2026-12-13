@@ -82,7 +82,7 @@ suite registry.store {
 			id: 1,
 			login: "ann",
 		}
-		let _ <- Organisation("acme").claim(ann, false)
+		let _ <- Organisation("acme").claim(ann, false, None)
 		let minted <- Accounts.mint(Person(ann), "acme", ["publish"], 30.days, "ci")
 		match minted {
 			Ok(m) => {
@@ -121,7 +121,7 @@ suite registry.store {
 			id: 1,
 			login: "ann",
 		}
-		let _ <- Organisation("acme").claim(ann, false)
+		let _ <- Organisation("acme").claim(ann, false, None)
 		let minted <- Accounts.mint(Person(ann), "acme", ["publish"], 30.days, "ci")
 		match minted {
 			Ok(m) => {
