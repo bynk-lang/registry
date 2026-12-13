@@ -158,6 +158,28 @@ type = "variant"
 path = "phase|Organisations.offset"
 type = "Int"
 
+[agents."registry.store.Memberships"]
+version = 1
+floor = 1
+
+[[agents."registry.store.Memberships".shapes]]
+version = 1
+additive = false
+
+[[agents."registry.store.Memberships".shapes.fields]]
+name = "orgs"
+kind = "Cell"
+type = "List[String]"
+refinement = "List[String]"
+
+[[agents."registry.store.Memberships".shapes.fields.paths]]
+path = "orgs"
+type = "List"
+
+[[agents."registry.store.Memberships".shapes.fields.paths]]
+path = "orgs[]"
+type = "String"
+
 [agents."registry.store.OrgUsage"]
 version = 1
 floor = 1

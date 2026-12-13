@@ -208,6 +208,11 @@ service account from http {
 							"application/json"
 						)
 					} else {
+						// Indexed before the claim, so a failure between the two leaves
+						// an extra entry (filtered at read), never a missing one. A name
+						// someone else holds is certain to be refused: no entry for it.
+						let held <- Organisation(org).heldByOthers(user.id)
+						let _ <- if held { Effect.pure(()) } else { Memberships(user.id).add(org) }
 						let claimed <- Organisation(org).claim(user, body.block)
 						// The export finds organisations through the directory (R5.2);
 						// a refused claim adds nothing.
@@ -234,6 +239,28 @@ service account from http {
 				}
 			},
 		}
+	}
+
+	---
+	The organisations the signed-in person owns or belongs to, by name. A
+	person's account token only: an operator token, as no token, is `401`.
+	Each entry of their index is checked against its organisation, so one they
+	were removed from, or never held, shows nothing. A blocked organisation is
+	listed, flagged, for its members only: the rule `GET /account/orgs/<org>`
+	applies.
+	---
+	@rateLimit(AccountLimit, key: clientIp)
+	on GET("/account/orgs") (headers: RequestHeaders)
+		-> Effect[HttpResult[List[OrgSummary]]]
+		by v: Visitor
+		given Accounts
+	{
+		let seen <- Accounts.session(headers.bearer())
+		let Some(s) = seen else { signInFirst[List[OrgSummary]]() }
+		let names <- Memberships(s.user.id).list()
+		let roles <- names.traverse((n) => Organisation(n).roleOf(s.user.id))
+		let listed = roles.filterMap((r) => r)
+		Ok(listed.sortBy((o) => o.name))
 	}
 
 	@rateLimit(AccountLimit, key: clientIp)
@@ -285,7 +312,22 @@ service account from http {
 				"application/json"
 			),
 			Ok(Some(member)) => {
+				// Only the owner's request is indexed, and the index first, so a
+				// failure leaves an extra entry, never a missing one.
+				let allowed <- Organisation(org).mayManage(p)
+				let _ <- if allowed == Done {
+					Memberships(member.id).add(org)
+				} else {
+					Effect.pure(())
+				}
 				let changed <- Organisation(org).addMember(p, member)
+				// Again once added: a removal that ran between the two, unlisting
+				// them, would otherwise leave a member with no entry. Idempotent.
+				let _ <- if changed == Done {
+					Memberships(member.id).add(org)
+				} else {
+					Effect.pure(())
+				}
 				changedAnswer(changed, org)
 			},
 		}
@@ -307,6 +349,9 @@ service account from http {
 			)
 		}
 		let changed <- Organisation(org).removeMember(p, n)
+		// Unlisted after the membership ends: a failure here leaves an extra
+		// entry, which the list route filters.
+		let _ <- if changed == Done { Memberships(n).remove(org) } else { Effect.pure(()) }
 		changedAnswer(changed, org)
 	}
 

@@ -590,6 +590,11 @@ suite registry.store {
 		expect entries.map((e) => e.org == "acme" && e.publisherId == "p1") == [true]
 		let names <- Directory(DirectoryKey).list()
 		expect names == ["acme"]
+		// The people's index is rebuilt from the restored state.
+		let anns <- Memberships(1).list()
+		expect anns == ["acme"]
+		let bobs <- Memberships(2).list()
+		expect bobs == ["acme"]
 		let again <- operator.PUT(
 			"/_operator/orgs/:org",
 			"acme",

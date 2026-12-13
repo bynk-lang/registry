@@ -79,9 +79,14 @@ done
 url="$(grep -o 'http://[^"]*' "$work/ready.json" | head -1)"
 
 # `call <method> <path> <token|-> [json]`: the status, then the body, on two lines.
+# `CALL_IP`, when set, is the client address the request claims. The account
+# limit is 60 a minute per address, and this script makes more account calls
+# than that, so each stretch claims an address of its own (the real client, in
+# 9, uses the real one).
 call() {
   local auth=()
   [[ "$3" != "-" ]] && auth=(-H "authorization: Bearer $3")
+  [[ -n "${CALL_IP:-}" ]] && auth+=(-H "cf-connecting-ip: $CALL_IP")
   if [[ $# -ge 4 ]]; then
     curl -s -o "$work/body" -w '%{http_code}' -X "$1" "${auth[@]}" -H 'content-type: application/json' --data "$4" "$url$2"
   else
@@ -97,6 +102,12 @@ expect() { # expect <status> <method> <path> <token> [json]
   tail -n +2 <<<"$got"
 }
 
+# `listing <token>`: `GET /account/orgs` as `name:role:blocked,…`, by name.
+listing() {
+  python3 -c 'import json,sys; print(",".join("%s:%s:%s" % (o["name"], o["role"], str(o["blocked"]).lower()) for o in json.loads(sys.argv[1])))' "$(expect 200 GET /account/orgs "$1")"
+}
+
+export CALL_IP=10.6.6.1
 # 4. Sign in through the device flow: start, poll while pending, then the token.
 sign_in() {
   local started poll answer
@@ -194,20 +205,48 @@ view="$(expect 200 GET "/account/orgs/$org" "$bob")"
 python3 -c 'import json,sys; v=json.loads(sys.argv[1]); assert [m["login"] for m in v["members"]] == ["ann","bob"], v; assert len(v["tokens"]) == 1, v' "$view" ||
   fail "the organisation's view is wrong: $view"
 
+# 6b. The list of a person's organisations (#34). `/account/orgs` is two
+# segments, as is the files service's `/:org/:package`: a refusal must be the
+# account service's, not an empty 404. It sits beside `/account/orgs/<org>`,
+# which keeps its meaning.
+[[ "$(listing "$ann")" == "$org:owner:false,someone-else:owner:false" ]] || fail "ann's organisations are $(listing "$ann")"
+[[ "$(listing "$bob")" == "$org:member:false" ]] || fail "bob's organisations are $(listing "$bob")"
+for token in - "$operator" bynka_ "bynka_$(printf 'f%.0s' $(seq 64))" "bynk_$(printf 'f%.0s' $(seq 64))"; do
+  refusal="$(expect 401 GET /account/orgs "$token")"
+  [[ "$(field "$refusal" error)" == unauthorised ]] || fail "/account/orgs with \`$token\` wasn't the account service's 401: $refusal"
+done
+[[ "$(curl -s -D - -o /dev/null -H "authorization: Bearer $ann" "$url/account/orgs" | tr -d '\r' | awk 'tolower($0) ~ /^cache-control:/ { sub(/^[^:]*: */, ""); print; exit }')" == *no-store* ]] ||
+  fail "/account/orgs isn't no-store"
+[[ "$(field "$(expect 200 GET "/account/orgs/$org" "$ann")" name)" == "$org" ]] || fail "/account/orgs/<org> lost its meaning"
+# A member added and removed: listed while a member, gone once removed, and an
+# organisation they were never in never appears.
+expect 200 PUT /account/orgs/someone-else/members/bob "$ann" >/dev/null
+[[ "$(listing "$bob")" == "$org:member:false,someone-else:member:false" ]] || fail "bob after being added: $(listing "$bob")"
+expect 200 DELETE /account/orgs/someone-else/members/102 "$ann" >/dev/null
+[[ "$(listing "$bob")" == "$org:member:false" ]] || fail "bob after being removed: $(listing "$bob")"
+echo "check-accounts: /account/orgs lists a person's organisations, follows adds and removals, and refuses everything but a person's session"
+
 # 7. Hold it to the protocol with the account-minted token.
 BYNK_REGISTRY_CONFORMANCE_TOKEN="$full" NARROW="$narrow" \
   "$bynk" registry conformance "$url" --org "$org" --key "$root" --narrow-token-env NARROW ||
   fail "the conformance run failed with an account-minted token"
 
+export CALL_IP=10.6.6.2
 # 8. Revoking the token stops it; a blocked organisation refuses publishes;
 # signing out ends the session.
 id="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["tokens"][0]["id"])' "$view")"
 # A stranger (cy, signed in) is told the organisation isn't there.
-expect 404 DELETE "/account/orgs/$org/tokens/$id" "$(sign_in)" >/dev/null
+cy="$(sign_in)"
+expect 404 DELETE "/account/orgs/$org/tokens/$id" "$cy" >/dev/null
+# The operator claimed `npm` for cy: it is cy's, listed as theirs and blocked.
+[[ "$(listing "$cy")" == "npm:owner:true" ]] || fail "cy's organisations are $(listing "$cy")"
 expect 200 DELETE "/account/orgs/$org/tokens/$id" "$ann" >/dev/null
 status="$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "authorization: Bearer $full" -H 'content-type: application/vnd.bynk.tree-v1' --data-binary x "$url/api/$org/probe/0.0.1")"
 [[ "$status" == 401 ]] || fail "a revoked token was answered $status, not 401"
 expect 201 POST /account/orgs/held "$ann" '{"block":true}' >/dev/null
+# A blocked organisation is flagged to its owner, and never listed to anyone else.
+[[ "$(listing "$ann")" == "$org:owner:false,held:owner:true,someone-else:owner:false" ]] || fail "ann with a blocked organisation: $(listing "$ann")"
+[[ "$(listing "$bob")" == "$org:member:false" ]] || fail "bob sees a blocked organisation he isn't in: $(listing "$bob")"
 held="$(field "$(expect 201 POST /account/orgs/held/tokens "$ann" '{"can":["publish"],"days":1,"note":""}')" token)"
 status="$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "authorization: Bearer $held" -H 'content-type: application/vnd.bynk.tree-v1' --data-binary x "$url/api/held/probe/0.0.1")"
 [[ "$status" == 403 ]] || fail "a blocked organisation answered $status, not 403"
@@ -217,6 +256,7 @@ expect 401 GET "/account/orgs/$org" "$bob" >/dev/null
 expect 401 GET /account/me "$bob" >/dev/null
 echo "check-accounts: revoked tokens, blocked names and signed-out sessions (/account/me too) are refused"
 
+unset CALL_IP
 # 9. The real client (R3.1, #2378): sign in with `bynk login` (the fake signs
 # in ann again), claim an organisation, add a member, mint a token straight
 # into the credentials file, and `bynk publish` with it.
