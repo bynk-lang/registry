@@ -729,20 +729,37 @@ probe package is still there. `go-live.sh` adds that package for production
 (`bynk-probe/hello`, with `registry add`), so **production has an archive under
 `dl/` if `go-live.sh` has run for it**; staging's archives are the conformance
 publishes of earlier deploys, held only in its bucket, and each deploy
-publishes fresh ones. Before the deploy:
+publishes fresh ones. Staging goes first, then production, each in this
+order:
 
-1. Production: in its registry directory (`~/.bynk-registry/production/reg`),
-   `mkdir -p _ && mv dl _/dl`, so that no archive is left under `dl/`
-   (`go-live.sh` refuses a directory that still has one), then rerun
-   `go-live.sh production --only keys`, which sets `"dl": "_/dl"` and
-   `"api": "_/api"` in `config.json`. Seed the directory again (`--only seed`):
-   the probe archive is uploaded under `_/dl/`. Staging: rerun
-   `go-live.sh staging --only keys,seed`, which sets `config.json` the same way.
-2. Delete the old objects under `dl/` (`wrangler r2 object delete
-   <bucket>/dl/sha256/<hex> --remote`): they stay in the bucket, unserved.
-3. Purge the edge's copies of the old archive URLs (`/dl/sha256/<hex>`), or
-   the zone's cache once: they are held for a year (`immutable`), and would
-   otherwise outlive a takedown, which purges only the new path.
+1. **Locally** (production), in its registry directory
+   (`~/.bynk-registry/production/reg`): `mkdir -p _ && mv dl _/dl`, so that no
+   archive is left under `dl/` (`go-live.sh` refuses a directory that still has
+   one), then `go-live.sh production --only keys`, which sets `"dl": "_/dl"` and
+   `"api": "_/api"` in the local `config.json`. Nothing remote changes.
+2. **Copy the archive** (production): upload the probe archive to its new key,
+   leaving the old object: `wrangler r2 object put
+   <bucket>/_/dl/sha256/<hex> --file ~/.bynk-registry/production/reg/_/dl/sha256/<hex> --remote`.
+   The old tree ignores it, so this is safe before the deploy.
+3. **Switch `config.json` and deploy together**: `go-live.sh <env> --only seed`
+   (uploads the new `config.json`; every other file is unchanged) in the same
+   window as the deploy workflow, which is why the archive is copied first:
+   the workflow's production read check (`--read-only --package …`) runs right
+   after the deploy, against the live `config.json`, and fetches that archive.
+   `config.json` is cached for 60 seconds at the edge. Staging has no archive
+   to copy (each deploy publishes its own): switch and deploy, and its
+   conformance runs as usual.
+4. **Purge the edge's copies of both URLs**, `/dl/sha256/<hex>` and
+   `/_/dl/sha256/<hex>` (Cloudflare's purge by URL, or the zone's cache once):
+   an archive is held for a year (`immutable`), and a copy at the old URL would
+   outlive a later takedown, which purges only the new path.
+5. **Delete every old object under `dl/sha256/`**, in the store and the backup
+   bucket (the backup is never pruned). Left in place, they are a problem as
+   soon as someone claims the organisation `dl` and publishes a package named
+   `sha256`: the bucket would hold the file `dl/sha256` beside the keys
+   `dl/sha256/<hex>`, which an export or a restore into a filesystem can't hold.
+6. **Check**: `go-live.sh <env> --only verify,conformance`, and `bynk add` of
+   the probe package from the new `config.json`.
 
 `scripts/check-upgrade.sh` proves the behaviour above: the older tree's archive
 is served at neither path after the upgrade.
