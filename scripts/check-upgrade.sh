@@ -65,6 +65,9 @@ c = json.load(open(p))
 c["api"] = "api"
 open(p, "w").write(json.dumps(c, indent=2) + "\n")
 PY
+# An operator token that can `operate`, for the people's index rebuild.
+operator="bynk_$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+operator_table="$(python3 -c 'import hashlib,json,sys; print(json.dumps([{"sha256": hashlib.sha256(sys.argv[1].encode()).hexdigest(), "organisations": [], "can": ["operate"]}]))' "$operator")"
 persist="$work/persist"
 (cd "$work" && "$here/seed/seed.sh" "$work/reg" --bucket registry-store-store --local --persist-to "$persist")
 
@@ -75,7 +78,7 @@ serve() {
     --persist-to "$persist" \
     --var "REGISTRY_SIGNING_KEY:$(base64 -w0 <"$work/online.key")" \
     --var "REGISTRY_SIGNING_PUBLIC:$public" \
-    --var "REGISTRY_TOKENS:[]" \
+    --var "REGISTRY_TOKENS:$operator_table" \
     --var "GITHUB_CLIENT_ID:fake-client" \
     --var "GITHUB_BASE:$github" \
     --var "GITHUB_API_BASE:$github" \
@@ -96,9 +99,12 @@ stop() {
   dev_pid=
 }
 
+# `CALL_IP`, when set, is the client address the request claims: the account
+# limit is 60 a minute per address, and the checks of the index have their own.
 call() { # call <method> <path> <token|-> [json]: the status, then the body
   local auth=()
   [[ "$3" != "-" ]] && auth=(-H "authorization: Bearer $3")
+  [[ -n "${CALL_IP:-}" ]] && auth+=(-H "cf-connecting-ip: $CALL_IP")
   if [[ $# -ge 4 ]]; then
     curl -s -o "$work/body" -w '%{http_code}' -X "$1" "${auth[@]}" -H 'content-type: application/json' --data "$4" "$url$2"
   else
@@ -165,3 +171,54 @@ expect 200 DELETE "/account/orgs/$org/tokens/$gone_id" "$ann" >/dev/null
 expect 403 POST /account/trusted/exchange "$(oidc upgrade-j1)" "{\"org\":\"$org\"}" >/dev/null
 expect 201 POST /account/trusted/exchange "$(oidc upgrade-j2)" "{\"org\":\"$org\"}" >/dev/null
 echo "check-upgrade: this tree reads it all: the session, the organisation, a live token, a revoke, the publisher, a spent token"
+
+# 5. The people's index (#34). A tree from before it has no index: this one
+# starts empty, the rebuild fills it, and a repeat changes nothing. A tree that
+# already keeps it (the base branch, once it has landed) wrote it as it went, so
+# the same rebuild leaves it as it was.
+rebuild_path=/_operator/memberships/rebuild
+listing() { # listing <token>: `name:role,…` of `GET /account/orgs`
+  python3 -c 'import json,sys; print(",".join("%s:%s" % (o["name"], o["role"]) for o in json.loads(sys.argv[1])))' "$(expect 200 GET /account/orgs "$1")"
+}
+rebuild() { # rebuild: every batch, from the first; prints the entries written
+  local offset=0 total=0 answer
+  while :; do
+    answer="$(expect 200 POST "$rebuild_path" "$operator" "{\"offset\":$offset}")"
+    total=$((total + $(field "$answer" entries)))
+    [[ "$(field "$answer" done)" == True ]] && break
+    offset="$(field "$answer" next)"
+  done
+  echo "$total"
+}
+export CALL_IP=10.5.5.5
+# Each list is read into a variable first: `listing` failing (a non-200, an
+# unreadable answer) then stops the script, where inside `[[ … ]]` it would be
+# an empty string that an empty expectation matches.
+lists() { # lists: ann's and bob's lists, into `anns` and `bobs`
+  anns="$(listing "$ann")"
+  bobs="$(listing "$bob")"
+}
+lists
+if git -C "$work/old" grep -q 'agent Memberships' -- src; then
+  [[ "$anns" == "$org:owner" && "$bobs" == "$org:member" ]] ||
+    fail "the base keeps the index, but it isn't there after the upgrade: ann $anns, bob $bobs"
+  indexed=kept
+else
+  [[ -z "$anns" && -z "$bobs" ]] ||
+    fail "the index isn't empty after an upgrade from a tree without one: ann $anns, bob $bobs"
+  indexed=empty
+fi
+expect 401 POST "$rebuild_path" - '{"offset":0}' >/dev/null
+expect 401 POST "$rebuild_path" "$ann" '{"offset":0}' >/dev/null
+expect 400 POST "$rebuild_path" "$operator" '{"offset":-1}' >/dev/null
+written="$(rebuild)"
+[[ "$written" == 2 ]] || fail "the rebuild wrote $written entries, not the organisation's two"
+lists
+[[ "$anns" == "$org:owner" && "$bobs" == "$org:member" ]] ||
+  fail "after the rebuild: ann $anns, bob $bobs"
+[[ "$(rebuild)" == 2 ]] || fail "a repeat of the rebuild wasn't the same"
+lists
+[[ "$anns" == "$org:owner" && "$bobs" == "$org:member" ]] ||
+  fail "a repeat of the rebuild changed the lists: ann $anns, bob $bobs"
+unset CALL_IP
+echo "check-upgrade: the people's index was $indexed across the upgrade; the rebuild fills it, and repeating it changes nothing"

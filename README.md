@@ -328,8 +328,28 @@ extra entry shows nothing: a removed member, or a name the person never held,
 isn't listed. A **blocked** organisation is listed, flagged `"blocked": true`,
 to its members only, the rule `GET /account/orgs/<org>` follows. Only the
 owner's request indexes a member, and a claim of a name someone else holds
-indexes nothing. Backfilling the index for organisations that predate it is a
-separate step (#34).
+indexes nothing.
+
+An organisation that predates the index is listed once an operator rebuilds it
+from the organisations (needs `operate`). A call reads at most 20 organisations
+and writes about 200 entries (an organisation costs one read and one write per
+person), and always takes at least one, so a very large organisation is a call
+of its own and a run can't stick at it:
+
+```bash
+# Start at offset 0, then send each answer's `next` until `done` is true.
+curl -X POST https://<registry>/_operator/memberships/rebuild -H "authorization: Bearer $OPERATE" \
+  -H 'content-type: application/json' -d '{"offset":0}'
+#   200 — {"organisations": 20, "entries": 41, "done": false, "next": 20}
+```
+
+Every write only adds an entry, so a repeat of any batch, or of the whole run,
+changes nothing already right, and a call that failed is finished by sending
+the same offset again. The directory only grows, so an offset stays where it
+was, and an organisation claimed meanwhile indexes itself. A member removed
+between a batch's read and its write can be left with an extra entry, which the
+list filters. `scripts/check-upgrade.sh` proves that an upgrade from a tree
+without the index starts empty and that the rebuild fills it.
 
 **Names.** An organisation follows the manifest rule. A short list is reserved
 (`bynk` and `bynk-*`, `cloudflare`, `workers`, `npm`, `node`, `deno` and

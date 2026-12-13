@@ -108,6 +108,89 @@ type TakedownOutcome =
 	| TakedownFailed(why: String)
 
 ---
+Where to resume a rebuild of the people's index: the position in the
+`Directory` (`0` to start).
+---
+type RebuildRequest = {
+	offset: Int,
+}
+
+---
+One batch of a rebuild: how many organisations it read, how many entries it
+wrote (an entry already there counts), whether that was the last batch
+(`done`), and, if not, the `offset` to send next (`next`).
+---
+type RebuildAnswer = {
+	organisations: Int,
+	entries: Int,
+	done: Bool,
+	next: Int,
+}
+
+---
+Organisations a rebuild reads per call at most. Each is one read.
+---
+const MembershipBatch: Int = 20
+
+---
+Entries a rebuild writes per call at most (a call also takes at least one
+organisation, however many people it has). An organisation costs one read and
+one write per person, and a call must stay inside a Worker's subrequest limit,
+so a batch is cut by its writes, not only by its organisations.
+---
+const MembershipBudget: Int = 200
+
+---
+An organisation read for a rebuild: its name and the people to index.
+---
+type Staged = {
+	name: String,
+	people: List[GitHubUser],
+}
+
+---
+The organisations a rebuild takes so far, the entries they come to, and
+whether the budget closed the batch.
+---
+type Taking = {
+	taken: List[Staged],
+	entries: Int,
+	closed: Bool,
+}
+
+---
+The longest prefix of `staged` that fits `MembershipBudget`, and always its
+first organisation, so a run can't stick at one that is over it.
+---
+fn withinBudget(staged: List[Staged]) -> List[Staged] {
+	let taking = staged.fold(
+		Taking {
+			taken: [],
+			entries: 0,
+			closed: false,
+		},
+		(t: Taking, o: Staged) => if t.closed {
+			t
+		} else {
+			if t.taken != [] && t.entries + o.people.length() > MembershipBudget {
+				Taking {
+					taken: t.taken,
+					entries: t.entries,
+					closed: true,
+				}
+			} else {
+				Taking {
+					taken: t.taken.append(o),
+					entries: t.entries + o.people.length(),
+					closed: false,
+				}
+			}
+		}
+	)
+	taking.taken
+}
+
+---
 Who may use an operator route: an operator token from `REGISTRY_TOKENS` whose
 `can` lists `can` (`withdraw`, or `operate`). Account and publish tokens are
 never operator tokens. Answers the token's sha256, the log's `tokenId`.
@@ -470,6 +553,60 @@ service operator from http {
 						}
 					}
 				}
+			},
+		}
+	}
+
+	---
+	Rebuild the people's index (#34) from the organisations, a batch at a time:
+	needs `operate`. A batch is at most 20 organisations and about 200 entries,
+	and at least one organisation, so it stays inside a Worker's subrequest
+	limit and a run can't stick. For organisations that predate the index, or any it lost.
+	Send `{"offset": 0}`, then each answer's `next` until `done` is true. Every
+	write only adds an entry, so a repeat of any batch, or of the whole run,
+	changes nothing already right, and a call that failed is finished by
+	sending the same offset again. The directory only grows, so an offset
+	stays where it was. An organisation claimed meanwhile indexes itself.
+	---
+	@rateLimit(AccountLimit, key: clientIp)
+	on POST("/_operator/memberships/rebuild") (body: RebuildRequest, headers: RequestHeaders)
+		-> Effect[HttpResult[RebuildAnswer]]
+		by v: Visitor
+		given Operators
+	{
+		let who <- Operators.check(headers.bearer(), "operate")
+		match who {
+			Err(d) => operatorDenial[RebuildAnswer](d),
+			Ok(_) => if body.offset < 0 {
+				RawError(
+					BadRequest,
+					problem("bad_request", "`offset` is where to resume: 0 or more"),
+					"application/json"
+				)
+			} else {
+				let names <- Directory(DirectoryKey).list()
+				let candidates = names.skip(body.offset).take(MembershipBatch)
+				let staged <- candidates.traverse((n) => {
+					let state <- Organisation(n).snapshot()
+					Effect.pure(Staged {
+						name: n,
+						people: state.owner
+							.map((o) => [o])
+							.getOrElse([])
+							.concat(state.members)
+							.distinctBy((u) => u.id),
+					})
+				})
+				let batch = withinBudget(staged)
+				let _ <- batch.traverse((o) => o.people.traverse((u) => Memberships(u.id).add(
+					o.name
+				)))
+				Ok(RebuildAnswer {
+					organisations: batch.length(),
+					entries: batch.sum((o) => o.people.length()),
+					done: afterBatch(body.offset, batch.length(), names.length()) == None,
+					next: body.offset + batch.length(),
+				})
 			},
 		}
 	}
