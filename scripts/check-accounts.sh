@@ -192,6 +192,113 @@ expect 502 POST /_/account/orgs/outage-claim "$operator" '{"block":true,"owner":
 expect 400 POST /_/account/orgs/outage-claim "$operator" '{"block":true,"owner":"nobody-here"}' >/dev/null
 echo "check-accounts: GitHub failing is a 502, not a missing name"
 
+# 5b. Personal claims, bound to GitHub (design 2026-12-13-github-claims.md,
+# slice S1). A person may claim the name of their own GitHub login, and only
+# that: the login is fetched by id at claim time and lower-cased, never taken
+# from the session. Each person below is one of the fake's extra accounts,
+# signed in by id (`POST /_fake/next`).
+export CALL_IP=10.6.6.9
+fake() { # fake <what> <json>: bend the fake GitHub
+  [[ "$(curl -s -o /dev/null -w '%{http_code}' -X POST --data "$2" "$github/_fake/$1")" == 200 ]] || fail "the fake GitHub refused $1 $2"
+}
+sign_in_as() { # sign_in_as <id>: a session for that fake account
+  fake next "{\"id\":$1}"
+  sign_in
+}
+untouched() { # untouched <name> <token>: nothing of the name, for the person
+  expect 404 GET "/_/account/orgs/$1" "$2" >/dev/null
+  [[ -z "$(listing "$2")" ]] || fail "a refused claim of $1 left a listing: $(listing "$2")"
+}
+error_of() { # error_of <name> <token> <body> <status> <code>
+  local body; body="$(expect "$4" POST "/_/account/orgs/$1" "$2" "$3")"
+  [[ "$(field "$body" error)" == "$5" ]] || fail "$2's claim of $1 wasn't $5: $body"
+}
+
+# A mixed-case login claims its lower-cased name, bound by id.
+dee="$(sign_in_as 104)"
+claimed="$(expect 201 POST /_/account/orgs/dee "$dee" '{"block":false}')"
+python3 - "$claimed" <<'PY' || fail "dee's claim answered wrongly: $claimed"
+import json, sys
+v = json.loads(sys.argv[1])
+assert v["org"] == "dee" and v["owner"] == "Dee" and v["blocked"] is False, v
+# An `Option` is written as the toolchain writes one: `{"kind":"Some","value":…}`.
+assert v["github"] == {"kind": "Some", "value": {"kind": "user", "id": 104, "login": "Dee"}}, v
+PY
+view="$(expect 200 GET /_/account/orgs/dee "$dee")"
+python3 - "$view" <<'PY' || fail "dee's view has no binding: $view"
+import json, sys
+v = json.loads(sys.argv[1])
+assert v["github"]["kind"] == "Some", v
+g = v["github"]["value"]
+assert (g["kind"], g["id"], g["login"], g["state"]) == ("user", 104, "Dee", "current"), v
+assert isinstance(g["verifiedAt"], int) and g["verifiedAt"] > 0, v
+PY
+[[ "$(listing "$dee")" == "dee:owner:false" ]] || fail "dee's organisations are $(listing "$dee")"
+# Repeating it is the same answer; an operator's claim shows no binding.
+expect 200 POST /_/account/orgs/dee "$dee" '{"block":false}' >/dev/null
+[[ "$(field "$(expect 200 GET "/_/account/orgs/$org" "$ann")" github)" == "{'kind': 'None'}" ]] || fail "an operator's claim shows a binding"
+# One GitHub account holds one name: renamed on GitHub, Dee can't claim a second.
+fake rename '{"id":104,"login":"Dee-Two"}'
+error_of dee-two "$dee" '{"block":false}' 409 already_bound
+expect 404 GET /_/account/orgs/dee-two "$dee" >/dev/null
+[[ "$(listing "$dee")" == "dee:owner:false" ]] || fail "dee's organisations after a refused second name are $(listing "$dee")"
+
+# A login the registry can't name, and a reserved one: refused, nothing kept.
+zip="$(sign_in_as 105)"
+error_of 7zip "$zip" '{"block":false}' 400 unmappable
+untouched 7zip "$zip"
+npm="$(sign_in_as 106)"
+error_of npm "$npm" '{"block":false}' 403 reserved
+untouched npm "$npm"
+
+# A stale session claims nothing: eve's session says `eve`; GitHub says `eve2`
+# now. The old name is refused (an operator holds it meanwhile, unbound), the
+# current one is hers, under her current login.
+eve="$(sign_in_as 107)"
+fake rename '{"id":107,"login":"eve2"}'
+expect 201 POST /_/account/orgs/eve "$operator" '{"block":false,"owner":"ann"}' >/dev/null
+refused_claim eve "$eve" '{"block":false}'
+refused_claim eve "$eve" '{"block":true}'
+python3 -c 'import json,sys; assert json.loads(sys.argv[1])["owner"]["login"] == "ann"' "$(expect 200 GET /_/account/orgs/eve "$ann")" ||
+  fail "eve's stale claim moved the name"
+claimed="$(expect 201 POST /_/account/orgs/eve2 "$eve" '{"block":false}')"
+[[ "$(field "$claimed" owner)" == eve2 ]] || fail "eve2 is owned under a stale login: $claimed"
+
+# (The account limit is 60 a minute per address: each stretch has its own.)
+export CALL_IP=10.6.6.10
+# GitHub failing is a 502 and changes nothing; so is an answer about another
+# account. A deleted account is 409 github_changed.
+fay="$(sign_in_as 108)"
+fake outage '{"id":108,"on":true}'
+error_of fay "$fay" '{"block":false}' 502 github
+error_of fay "$fay" '{"block":true}' 502 github
+untouched fay "$fay"
+fake outage '{"id":108,"on":false}'
+gus="$(sign_in_as 109)"
+fake mismatch '{"id":109,"as":4242}'
+error_of gus "$gus" '{"block":false}' 502 github
+untouched gus "$gus"
+hal="$(sign_in_as 110)"
+fake gone '{"id":110,"on":true}'
+error_of hal "$hal" '{"block":false}' 409 github_changed
+untouched hal "$hal"
+# Once GitHub answers, the same claims go through.
+expect 201 POST /_/account/orgs/fay "$fay" '{"block":false}' >/dev/null
+
+export CALL_IP=10.6.6.11
+# `block` under the same proof: a person holds their own login's name, and no
+# one else's; a name an operator or another person holds is 409 taken.
+ivy="$(sign_in_as 111)"
+[[ "$(field "$(expect 201 POST /_/account/orgs/ivy "$ivy" '{"block":true}')" blocked)" == True ]] || fail "ivy's blocking claim isn't blocked"
+refused_claim someone-elses-name "$ivy" '{"block":true}'
+[[ "$(listing "$ivy")" == "ivy:owner:true" ]] || fail "ivy's organisations are $(listing "$ivy")"
+jay="$(sign_in_as 112)"
+expect 201 POST /_/account/orgs/jay "$operator" '{"block":false,"owner":"ann"}' >/dev/null
+error_of jay "$jay" '{"block":false}' 409 taken
+untouched jay "$jay"
+unset CALL_IP
+echo "check-accounts: a person claims their own login's name, bound by id, and nothing else: another name, a stale login, an unmappable or reserved one, a name held, GitHub failing or answering about another account, a deleted account, and a second name for one account are refused, and change nothing"
+
 # CORS (#29): the web UI's origin (`AppOrigins`, `bynk dev`'s default) may call
 # the account API with credentials and `Authorization`; any other origin gets
 # no grant. Preflights are answered before the rate limit: 70 of them, more
@@ -238,7 +345,7 @@ python3 -c 'import json,sys; v=json.loads(sys.argv[1]); assert [m["login"] for m
 # 6b. The list of a person's organisations (#34). A refusal of
 # `/_/account/orgs` must be the account service's, not an empty 404. It sits
 # beside `/_/account/orgs/<org>`, which keeps its meaning.
-[[ "$(listing "$ann")" == "$org:owner:false,someone-else:owner:false" ]] || fail "ann's organisations are $(listing "$ann")"
+[[ "$(listing "$ann")" == "$org:owner:false,eve:owner:false,jay:owner:false,someone-else:owner:false" ]] || fail "ann's organisations are $(listing "$ann")"
 [[ "$(listing "$bob")" == "$org:member:false" ]] || fail "bob's organisations are $(listing "$bob")"
 for token in - "$operator" bynka_ "bynka_$(printf 'f%.0s' $(seq 64))" "bynk_$(printf 'f%.0s' $(seq 64))"; do
   refusal="$(expect 401 GET /_/account/orgs "$token")"
@@ -274,7 +381,7 @@ status="$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "authorization: Beare
 [[ "$status" == 401 ]] || fail "a revoked token was answered $status, not 401"
 expect 201 POST /_/account/orgs/held "$operator" '{"block":true,"owner":"ann"}' >/dev/null
 # A blocked organisation is flagged to its owner, and never listed to anyone else.
-[[ "$(listing "$ann")" == "$org:owner:false,held:owner:true,someone-else:owner:false" ]] || fail "ann with a blocked organisation: $(listing "$ann")"
+[[ "$(listing "$ann")" == "$org:owner:false,eve:owner:false,held:owner:true,jay:owner:false,someone-else:owner:false" ]] || fail "ann with a blocked organisation: $(listing "$ann")"
 [[ "$(listing "$bob")" == "$org:member:false" ]] || fail "bob sees a blocked organisation he isn't in: $(listing "$bob")"
 held="$(field "$(expect 201 POST /_/account/orgs/held/tokens "$ann" '{"can":["publish"],"days":1,"note":""}')" token)"
 status="$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "authorization: Bearer $held" -H 'content-type: application/vnd.bynk.tree-v1' --data-binary x "$url/_/api/held/probe/0.0.1")"

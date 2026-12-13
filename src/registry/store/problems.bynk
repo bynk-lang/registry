@@ -118,6 +118,10 @@ fn claimsClosed(org: String) -> Bytes {
 	)
 }
 
+fn takenRefusal[T](org: String) -> HttpResult[T] {
+	RawError(Conflict, problem("taken", "`\(org)` is already claimed"), "application/json")
+}
+
 fn noSuchOrg[T](org: String) -> HttpResult[T] {
 	RawError(
 		NotFound,

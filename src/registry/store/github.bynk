@@ -71,6 +71,14 @@ capability GitHub {
 	---
 	fn lookup(login: String) -> Effect[Result[Option[GitHubUser], String]]
 	---
+	A user by GitHub's numeric id, as GitHub has them now: the current login of
+	an account whose login may have been renamed since a session recorded it
+	(`GET /user/{id}`). `Ok(None)` only for a `404`; `Err` when GitHub couldn't
+	be asked, wouldn't answer, or answered about a different id, so a claim is
+	never decided on anything but the account asked about.
+	---
+	fn userById(id: Int) -> Effect[Result[Option[GitHubUser], String]]
+	---
 	A repository by `owner/name`: GitHub's numeric id (as a string, as Actions
 	tokens carry it) and its canonical name. `Ok(None)` when there's none;
 	`Err` when GitHub couldn't be asked or wouldn't answer, as for `lookup`.
@@ -216,6 +224,47 @@ provides GitHub = DeviceFlow given Secrets, Fetch {
 						Effect.pure(Err("GitHub's answer couldn't be read"))
 					}
 					Effect.pure(Ok(Some(GitHubUser { id: user.id, login: user.login })))
+				}
+			}
+		}
+	}
+
+	fn userById(id: Int) -> Effect[Result[Option[GitHubUser], String]] {
+		let api <- Secrets.get("GITHUB_API_BASE")
+		let token <- Secrets.get("GITHUB_API_TOKEN")
+		if id < 1 {
+			Effect.pure(Ok(None))
+		} else {
+			let sent <- Fetch.send(Request {
+				method: Get,
+				url: api
+					.map((a) => a.reveal())
+					.getOrElse("https://api.github.com")
+					.concat("/user/")
+					.concat(id.toString()),
+				contentType: None,
+				authorization: token.map((t) => t.bearer()),
+				headers: githubHeaders("application/vnd.github+json"),
+				body: None,
+			})
+			// Only a `404` is "no such account"; any other failure is GitHub's.
+			let Ok(r) = sent else { Effect.pure(Err("GitHub couldn't be reached")) }
+			if r.status == 404 {
+				Effect.pure(Ok(None))
+			} else {
+				if r.status != 200 {
+					Effect.pure(Err("GitHub couldn't look up the account (\(r.status))"))
+				} else {
+					let Ok(user) = Json.decode[UserAnswer](r.body) else {
+						Effect.pure(Err("GitHub's answer couldn't be read"))
+					}
+					// An answer about another account, or one whose login can't be a
+					// login, is never taken for this one.
+					if user.id != id || !isGitHubLogin(user.login) {
+						Effect.pure(Err("GitHub's answer couldn't be read"))
+					} else {
+						Effect.pure(Ok(Some(GitHubUser { id: user.id, login: user.login })))
+					}
 				}
 			}
 		}

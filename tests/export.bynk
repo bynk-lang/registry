@@ -72,7 +72,7 @@ suite registry.store {
 			id: 1,
 			login: "ann",
 		}
-		let _ <- Organisation("acme").claim(ann, false)
+		let _ <- Organisation("acme").claim(ann, false, None)
 		let _ <- Directory(DirectoryKey).add("acme")
 		let started <- Exporter.tick(0)
 		expect started is Started

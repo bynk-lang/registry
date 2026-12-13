@@ -495,7 +495,7 @@ service operator from http {
 	on PUT("/_/operator/orgs/:org") (org: String, body: OrgExport, headers: RequestHeaders)
 		-> Effect[HttpResult[Acknowledged]]
 		by v: Visitor
-		given Operators
+		given Operators, NameBindings
 	{
 		let who <- Operators.check(headers.bearer(), "operate")
 		match who {
@@ -513,44 +513,78 @@ service operator from http {
 						problem("bad_request", "the export of `\(org)` names no owner"),
 						"application/json"
 					)
+				} else if bindingMismatch(body) {
+					RawError(
+						BadRequest,
+						problem(
+							"bad_request",
+							"the export of `\(org)` binds a personal name to someone other than its owner"
+						),
+						"application/json"
+					)
 				} else {
-					let restored <- Organisation(org).restore(body)
-					if restored == OtherwiseClaimed {
-						RawError(
+					// A bound organisation holds its GitHub account's one name, by the
+					// claim's rule: reserved first, so a restore whose account already
+					// holds another bound name overwrites nothing.
+					let reserved <- match body.github {
+						Some(b) => NameBindings.reserve(b.id, org),
+						None => Effect.pure(Reserved),
+					}
+					match reserved {
+						HeldFor(_) => RawError(
 							Conflict,
 							problem(
 								"claimed",
-								"`\(org)` is already claimed; a restore never overwrites"
+								"the GitHub account of `\(org)` already holds another name; a restore never overwrites"
 							),
 							"application/json"
-						)
-					} else {
-						// Indexed after the claim, and idempotent: a restore
-						// interrupted here is finished by repeating it, which
-						// finds the very state and re-runs these.
-						let _ <- body.trusted.forEach((p) => TrustedRepository(p.repositoryId).add(
-							TrustedEntry {
-								org: org,
-								publisherId: p.id,
-								workflow: p.workflow,
-								environment: p.environment,
-								can: p.can,
+						),
+						Reserved => {
+							let restored <- Organisation(org).restore(body)
+							if restored == OtherwiseClaimed {
+								// Not this export's: the reservation goes back unless the
+								// name is bound to the account after all.
+								let _ <- match body.github {
+									Some(b) => NameBindings.releaseUnlessBound(b.id, org),
+									None => Effect.pure(()),
+								}
+								RawError(
+									Conflict,
+									problem(
+										"claimed",
+										"`\(org)` is already claimed; a restore never overwrites"
+									),
+									"application/json"
+								)
+							} else {
+								// Indexed after the claim, and idempotent: a restore
+								// interrupted here is finished by repeating it, which
+								// finds the very state and re-runs these.
+								let _ <- body.trusted.forEach((p) => TrustedRepository(
+									p.repositoryId
+								).add(TrustedEntry {
+									org: org,
+									publisherId: p.id,
+									workflow: p.workflow,
+									environment: p.environment,
+									can: p.can,
+								}))
+								let _ <- Directory(DirectoryKey).add(org)
+								// The people's index is derived, so it isn't exported: a
+								// restore rebuilds this organisation's entries, owner and
+								// members, and repeating it finishes an interrupted one.
+								let _ <- match body.owner {
+									Some(o) => Memberships(o.id).add(org),
+									None => Effect.pure(()),
+								}
+								let _ <- body.members.forEach((m) => Memberships(m.id).add(org))
+								if restored == RestoredNow {
+									Created(Acknowledged { ok: true })
+								} else {
+									Ok(Acknowledged { ok: true })
+								}
 							}
-						))
-						let _ <- Directory(DirectoryKey).add(org)
-						// The people's index is derived, so it isn't exported: a
-						// restore rebuilds this organisation's entries, owner and
-						// members, and repeating it finishes an interrupted one.
-						let _ <- match body.owner {
-							Some(o) => Memberships(o.id).add(org),
-							None => Effect.pure(()),
-						}
-						let _ <- body.members.forEach((m) => Memberships(m.id).add(org))
-						if restored == RestoredNow {
-							Created(Acknowledged { ok: true })
-						} else {
-							Ok(Acknowledged { ok: true })
-						}
+						},
 					}
 				}
 			},
