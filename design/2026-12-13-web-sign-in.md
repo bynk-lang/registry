@@ -151,8 +151,8 @@ still read and that the new agents start empty.
 6. **Already signed in at `/account/login/github`: redirect to `APP_HOME` (a).** No GitHub
    round trip; switching account means signing out first. *Options:* (b) run the flow again.
 7. **"Sign out everywhere" ends web sessions only (a).** `Session` is keyed by token digest
-   and can't be listed per person; the README says so. *Options:* (b) a per-person index
-   agent, which would be its own issue.
+   and can't be listed per person; slice 3's README Accounts text says so. *Options:* (b) a
+   per-person index agent, which would be its own issue.
 8. **`go-live.sh` generates the two HMAC keys once (a).** `WEB_SESSION_KEY` and
    `LOGIN_STATE_KEY` (32 random bytes, base64url, as tokens are) go into
    `~/.bynk-registry/<env>` (mode 0700), the deploy's secrets file and the GitHub
@@ -162,7 +162,8 @@ still read and that the new agents start empty.
    old value to `WEB_SESSION_KEY_PREV` (verification only, chosen by the cookie's `kid`),
    set a new `WEB_SESSION_KEY`, deploy, and drop `_PREV` after 24 hours (30 days for a
    full cap). Both rows join the README's Secrets table in slice 1. *Options:* (b) leave
-   them to `bynk deploy`, whose `--force` in go-live would sign everyone out each rerun.
+   them to `bynk deploy`, which mints an unset key, but go-live's `--force` would replace it
+   on every rerun and sign everyone out.
 9. **Sign-out ends the current session only (a).** Older, pre-renewal cookies lapse within
    24 hours; "sign out everywhere" covers a suspected theft; a replay test pins it.
    *Options:* (b) sign-out calls `Web.revokeAll(id)`, signing out every device; (c) renewal
