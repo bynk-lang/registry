@@ -63,7 +63,7 @@ service is seen there before it is released.
 | `src/registry/store/account_tokens.bynk` | Account and publish tokens: the `Session` and `PublishToken` agents, and `Accounts`, which signs people in and mints and revokes publish tokens |
 | `src/registry/store/github.bynk` | GitHub: the device flow, the user and repository lookups, and `Claimants` |
 | `src/registry/store/problems.bynk` | The refusals every service shares: the protocol's `{"error", "message"}` body, and the answers for a refused token, a missing session or organisation, a refused change and GitHub failing |
-| `src/registry/store/operator.bynk` | The operator routes: the takedown, its `Takedowns` log, and restoring an organisation |
+| `src/registry/store/operator.bynk` | The operator routes: the takedown, its `Takedowns` log, and restoring an organisation, and the rebuild of the people's index (`/_/operator/memberships/rebuild`) |
 | `src/registry/admission.bynk` | `adapter registry.admission`: the shared rules (`bynk-registry-core`) as a wasm module |
 | `scripts/admission-module.sh` | Install the pinned release's module into `src/registry/` (git-ignored) |
 | `bynk-toolchain`, `scripts/toolchain.sh` | The pinned `bynk` release, and the script that reads it |
@@ -82,7 +82,7 @@ service is seen there before it is released.
 | `scripts/check-limits.sh` | The rate limits and the quota end to end, as CI runs it |
 | `scripts/check-export.sh` | The export and a restore drill end to end, as CI runs it |
 | `scripts/check-withdraw.sh` | A takedown and an organisation restore end to end, as CI runs it |
-| `scripts/check-upgrade.sh` | Stored state across an upgrade: the base branch's tree writes accounts, tokens and a trusted publisher, and this tree reads them through its `migrate from` steps, as CI runs it |
+| `scripts/check-upgrade.sh` | Stored state across an upgrade: the base branch's tree writes accounts, tokens and a trusted publisher, and this tree reads them through its `migrate from` steps, as CI runs it. It also checks the people's index and its rebuild, and states what an upgrade does to archives the older tree stored under `dl/`: nothing, they are left unserved (#49) |
 | `scripts/check-deploy-lock.sh`, `scripts/test-check-deploy-lock.sh` | The deploy workflow's first check, and its tests: `bynk.deploy.lock` records the environment's rate limiters, which CI can't allocate |
 | `scripts/deploy-guard.sh`, `scripts/test-deploy-guard.sh` | The deploy workflow's ref guard, and its tests |
 | `scripts/install-release.sh` | Installs a release's `bynk` and admission module for a deploy, checked against its `SHA256SUMS` |
@@ -95,8 +95,20 @@ publish service and the per-package index writers all live in `registry.store`.
 
 **The bucket mirrors a static registry.** Its keys are exactly a
 `bynk registry` directory's paths: `config.json`, `<org>/<package>` (index
-files) and `dl/sha256/<hex>` (archives). A seed is a copy of such a directory,
-and an export is the reverse.
+files) and `_/dl/sha256/<hex>` (archives). A seed is a copy of such a directory,
+and an export is the reverse. That directory's `config.json` says
+`"dl": "_/dl"` and `"api": "_/api"`.
+
+**The root belongs to organisations.** Only `GET /config.json` and
+`GET /<org>/<package>` sit at the root: they are the protocol. Everything the
+service adds lives under `/_/`: the archives (`/_/dl/sha256/<hex>`), the publish
+API (`/_/api/…`), the account API (`/_/account/…`), and the operator and status
+routes (`/_/operator/…`, `/_/status/…`). An organisation name starts with a
+letter, so none can be `_`, and no route will ever need a name reserved against
+organisations: `account`, `api` and `dl` are ordinary organisations. The old
+root-level paths (`/account/…`, `/api/…`, `/dl/…`, `/_operator/…`,
+`/_status/…`) are not aliases: each answers what any unknown path does, the
+files service's `404`.
 
 ## Reading
 
@@ -104,7 +116,7 @@ and an export is the reverse.
 |---|---|---|
 | `GET /config.json` | `config.json` | `application/json` |
 | `GET /<org>/<package>` | the package's index file | `application/x-ndjson` |
-| `GET /dl/sha256/<hex>` | an archive | `application/vnd.bynk.tree-v1` |
+| `GET /_/dl/sha256/<hex>` | an archive | `application/vnd.bynk.tree-v1` |
 
 A missing object, or a name outside the manifest's rules (a malformed
 organisation, package or digest), is `404`; a malformed name never reaches the
@@ -119,8 +131,8 @@ the Worker:
 | Request | `Cache-Control` | Validator |
 |---|---|---|
 | `GET /config.json`, `GET /<org>/<package>` | `public, max-age=60` | a weak `ETag`; a matching `If-None-Match` is `304` |
-| `GET /dl/sha256/<hex>` | `public, max-age=31536000, immutable` | the strong `ETag` `"<hex>"`, whatever the archive's size |
-| any other `GET` (every `404`, a fault, `/_status/export`, the account API) | `no-store` | — |
+| `GET /_/dl/sha256/<hex>` | `public, max-age=31536000, immutable` | the strong `ETag` `"<hex>"`, whatever the archive's size |
+| any other `GET` (every `404`, a fault, `/_/status/export`, the account API) | `no-store` | — |
 | any other method (`PUT`, `POST`, `DELETE`) | none: such an answer is never cached | — |
 
 **Any web page may read these paths** (#29). Every answer, and every preflight,
@@ -162,9 +174,9 @@ against it unchanged:
 
 | Request | Does | Answers |
 |---|---|---|
-| `PUT /api/<org>/<package>/<version>` | admit the archive, store it, sign and append its line | `201` and the line; `200` and the existing line for the same tree again |
-| `POST /api/<org>/<package>/<version>/yank` | mark the version yanked | `200` `{"ok": true}` |
-| `POST /api/<org>/<package>/<version>/unyank` | clear it | `200` `{"ok": true}` |
+| `PUT /_/api/<org>/<package>/<version>` | admit the archive, store it, sign and append its line | `201` and the line; `200` and the existing line for the same tree again |
+| `POST /_/api/<org>/<package>/<version>/yank` | mark the version yanked | `200` `{"ok": true}` |
+| `POST /_/api/<org>/<package>/<version>/unyank` | clear it | `200` `{"ok": true}` |
 
 Every refusal is JSON `{"error", "message"}` with the reference server's status:
 `400 invalid_package` for an archive the rules refuse (or one naming another
@@ -270,31 +282,31 @@ The API underneath is JSON, so `curl` drives it too:
 
 ```bash
 # Sign in: open verificationUri, enter userCode, then poll every `interval` seconds.
-curl -X POST https://<registry>/account/login
-curl -X POST https://<registry>/account/login/poll -H 'content-type: application/json' -d '{"poll":"<poll>"}'
+curl -X POST https://<registry>/_/account/login
+curl -X POST https://<registry>/_/account/login/poll -H 'content-type: application/json' -d '{"poll":"<poll>"}'
 #   400 authorization_pending — not yet; 429 slow_down — poll less often; 200 — {"token": "bynka_…"}
 
 # Claim an organisation (first come), add a member, mint a publish token.
-curl -X POST https://<registry>/account/orgs/acme -H "authorization: Bearer $ACCOUNT" -H 'content-type: application/json' -d '{"block":false}'
-curl -X PUT  https://<registry>/account/orgs/acme/members/<github-login> -H "authorization: Bearer $ACCOUNT"
-curl -X POST https://<registry>/account/orgs/acme/tokens -H "authorization: Bearer $ACCOUNT" -H 'content-type: application/json' \
+curl -X POST https://<registry>/_/account/orgs/acme -H "authorization: Bearer $ACCOUNT" -H 'content-type: application/json' -d '{"block":false}'
+curl -X PUT  https://<registry>/_/account/orgs/acme/members/<github-login> -H "authorization: Bearer $ACCOUNT"
+curl -X POST https://<registry>/_/account/orgs/acme/tokens -H "authorization: Bearer $ACCOUNT" -H 'content-type: application/json' \
   -d '{"can":["publish","yank"],"days":90,"note":"laptop"}'
 #   201 — {"token": "bynk_…" (shown once), "info": {"id": …, "expiresAt": …}}
 ```
 
 | Request | Who | Does |
 |---|---|---|
-| `POST /account/login`, `POST /account/login/poll` | anyone | sign in; the account token lasts 30 days |
-| `DELETE /account/session` | the session | sign out |
-| `GET /account/me` | the session | who is signed in: `{"id", "login", "expiresAt"}` (`expiresAt` in epoch milliseconds, as at sign-in). `401` for no token, a malformed or unknown one, a lapsed or signed-out session and an operator token: it is about people, and doesn't say what kind of token it was given. Never echoes the token; `no-store` |
-| `POST /account/orgs/<org>` `{"block", "owner"?}` | a person; an operator for someone (`owner`) | claim a free name; `block: true` holds it without publishing |
-| `GET /account/orgs` | the session | the organisations the person owns or belongs to: `[{"name", "role": "owner" \| "member", "blocked"}]`, by name. An operator token, as no token, is `401` |
-| `GET /account/orgs/<org>` | members | the owner, members, whether it is blocked, and its tokens (never the tokens themselves) |
-| `PUT /account/orgs/<org>/blocked` `{"blocked"}` | the owner | block or unblock |
-| `PUT /account/orgs/<org>/members/<login>` | the owner | add a member (stored by GitHub's numeric id) |
-| `DELETE /account/orgs/<org>/members/<id>` | the owner | remove a member (the owner stays) |
-| `POST /account/orgs/<org>/tokens` `{"can", "days", "note"}` | members | mint a publish token for 1 to 365 days |
-| `DELETE /account/orgs/<org>/tokens/<id>` | the owner; the member who minted it | revoke it |
+| `POST /_/account/login`, `POST /_/account/login/poll` | anyone | sign in; the account token lasts 30 days |
+| `DELETE /_/account/session` | the session | sign out |
+| `GET /_/account/me` | the session | who is signed in: `{"id", "login", "expiresAt"}` (`expiresAt` in epoch milliseconds, as at sign-in). `401` for no token, a malformed or unknown one, a lapsed or signed-out session and an operator token: it is about people, and doesn't say what kind of token it was given. Never echoes the token; `no-store` |
+| `POST /_/account/orgs/<org>` `{"block", "owner"?}` | a person; an operator for someone (`owner`) | claim a free name; `block: true` holds it without publishing |
+| `GET /_/account/orgs` | the session | the organisations the person owns or belongs to: `[{"name", "role": "owner" \| "member", "blocked"}]`, by name. An operator token, as no token, is `401` |
+| `GET /_/account/orgs/<org>` | members | the owner, members, whether it is blocked, and its tokens (never the tokens themselves) |
+| `PUT /_/account/orgs/<org>/blocked` `{"blocked"}` | the owner | block or unblock |
+| `PUT /_/account/orgs/<org>/members/<login>` | the owner | add a member (stored by GitHub's numeric id) |
+| `DELETE /_/account/orgs/<org>/members/<id>` | the owner | remove a member (the owner stays) |
+| `POST /_/account/orgs/<org>/tokens` `{"can", "days", "note"}` | members | mint a publish token for 1 to 365 days |
+| `DELETE /_/account/orgs/<org>/tokens/<id>` | the owner; the member who minted it | revoke it |
 
 **When GitHub fails.** Adding a member, an operator's claim with `owner` and
 registering a trusted publisher ask GitHub who or what a name is. Only GitHub's
@@ -316,7 +328,7 @@ refuses with credentials. A preflight is answered before the account limit, so
 it doesn't use up the 60 a minute. The publish API and the operator routes
 stay same-origin.
 
-**A person's organisations.** `GET /account/orgs` reads a per-person index (the
+**A person's organisations.** `GET /_/account/orgs` reads a per-person index (the
 `Memberships` agent, keyed by GitHub id), because agents can't be listed. It is
 derived from the organisations, so it isn't exported; a restore rebuilds the
 restored organisation's entries. Each entry is written *before* the membership
@@ -326,7 +338,7 @@ so a failure part-way, or a removal racing the add, leaves an extra entry, never
 a missing one. The list asks each organisation for the person's role, so an
 extra entry shows nothing: a removed member, or a name the person never held,
 isn't listed. A **blocked** organisation is listed, flagged `"blocked": true`,
-to its members only, the rule `GET /account/orgs/<org>` follows. Only the
+to its members only, the rule `GET /_/account/orgs/<org>` follows. Only the
 owner's request indexes a member, and a claim of a name someone else holds
 indexes nothing.
 
@@ -338,7 +350,7 @@ of its own and a run can't stick at it:
 
 ```bash
 # Start at offset 0, then send each answer's `next` until `done` is true.
-curl -X POST https://<registry>/_operator/memberships/rebuild -H "authorization: Bearer $OPERATE" \
+curl -X POST https://<registry>/_/operator/memberships/rebuild -H "authorization: Bearer $OPERATE" \
   -H 'content-type: application/json' -d '{"offset":0}'
 #   200 — {"organisations": 20, "entries": 41, "done": false, "next": 20}
 ```
@@ -382,7 +394,7 @@ lasts 15 minutes, and runs `bynk publish`. An organisation's owner says which
 repository, which workflow file and, optionally, which GitHub environment may:
 
 ```bash
-curl -X POST https://<registry>/account/orgs/acme/trusted -H "authorization: Bearer $ACCOUNT" \
+curl -X POST https://<registry>/_/account/orgs/acme/trusted -H "authorization: Bearer $ACCOUNT" \
   -H 'content-type: application/json' \
   -d '{"repository":"acme/money","workflow":".github/workflows/release.yml","environment":"release","can":["publish"]}'
 ```
@@ -390,7 +402,7 @@ curl -X POST https://<registry>/account/orgs/acme/trusted -H "authorization: Bea
 The repository is stored by **GitHub's numeric id**, which is what an exchange
 matches, so a repository renamed, deleted and recreated, or transferred, doesn't
 inherit the trust. A repository GitHub doesn't have is `400`; GitHub failing
-to answer is `502 github`, and nothing is registered (see "When GitHub fails"). `DELETE /account/orgs/<org>/trusted/<id>` removes one (the
+to answer is `502 github`, and nothing is registered (see "When GitHub fails"). `DELETE /_/account/orgs/<org>/trusted/<id>` removes one (the
 publish tokens it already minted run out within 15 minutes); the organisation's
 view lists them. When several publishers match a job, one bound to its
 environment is used before one that takes any. Each OIDC token is exchanged
@@ -411,7 +423,7 @@ jobs:
         run: |
           oidc=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
             "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=bynk-registry" | jq -r .value)
-          token=$(curl -sS -X POST https://<registry>/account/trusted/exchange \
+          token=$(curl -sS -X POST https://<registry>/_/account/trusted/exchange \
             -H "authorization: Bearer $oidc" -H 'content-type: application/json' \
             -d '{"org":"acme"}' | jq -r .token)
           BYNK_REGISTRY_<NAME>_TOKEN="$token" bynk publish
@@ -465,7 +477,7 @@ registry (track D8). Yanking never deletes; a **withdrawal** does, and it is
 final. An operator token that can `withdraw` does it:
 
 ```bash
-curl -X POST https://<registry>/_operator/withdraw/acme/money/1.4.2 -H "authorization: Bearer $WITHDRAW" \
+curl -X POST https://<registry>/_/operator/withdraw/acme/money/1.4.2 -H "authorization: Bearer $WITHDRAW" \
   -H 'content-type: application/json' -d '{"reason":"Removed after a confirmed malware report"}'
 #   200 — {"package", "version", "reason", "archive": "deleted", "edge": "purged"}
 ```
@@ -475,7 +487,7 @@ It:
 - marks the line `yanked`, with the reason as its unsigned `withdrawn`. Nothing
   is re-signed;
 - deletes the archive from the store and the backup;
-- purges `/dl/sha256/<hex>` and the package's index file from the edge, in
+- purges `/_/dl/sha256/<hex>` and the package's index file from the edge, in
   one purge. A content address has a fixed length, so the purge names no other
   archive. A shared archive stays, so then only the index file is purged;
 - gives the organisation its bytes back on the quota;
@@ -512,7 +524,7 @@ answered `"edge": "purge_failed"`,** until it answers `409` or
 `"edge": "purged"`.
 
 ```bash
-curl https://<registry>/_operator/takedowns -H "authorization: Bearer $WITHDRAW"
+curl https://<registry>/_/operator/takedowns -H "authorization: Bearer $WITHDRAW"
 #   {"takedowns": [{"at", "tokenId", "package", "version", "checksum", "reason", "archive", "edge"}, …]}, newest first
 ```
 
@@ -544,7 +556,7 @@ bucket (up to 1000 objects), or a batch of 200 organisations. A pass copies:
   archive the log names from the backup, in case a tick copied one back while a
   takedown ran.
 
-`GET /_status/export` reports the pass in progress and the last one finished
+`GET /_/status/export` reports the pass in progress and the last one finished
 (times and counts only), for an operator or an uptime monitor.
 
 **Restoring packages.** Copy the backup's objects (everything but `agents/`)
@@ -557,7 +569,7 @@ check nothing was lost between the last write and the export.
 with an operator token that can `operate`:
 
 ```bash
-curl -X PUT https://<registry>/_operator/orgs/acme -H "authorization: Bearer $OPERATE" \
+curl -X PUT https://<registry>/_/operator/orgs/acme -H "authorization: Bearer $OPERATE" \
   -H 'content-type: application/json' --data-binary @agents/orgs/acme.json
 #   201 — restored; 200 — already restored to this very state (a repeat finishes an interrupted restore);
 #   409 claimed — the name is held otherwise, and a restore never overwrites
@@ -683,7 +695,7 @@ releases or dispatches; it ends by saying what to do next.
 ## Seeding
 
 The bucket starts as a registry built offline with the `bynk registry` tooling:
-at least its `config.json`, with `"api": "api"` so clients find the publish API.
+at least its `config.json`, with `"dl": "_/dl"` and `"api": "_/api"`, so clients find the archives and the publish API under `/_/`.
 Production's id is `bynk`, exactly: the client pins the first-party registry and
 expects `"id": "bynk"` in its `config.json`, and refuses id `bynk` from any
 other registry. So staging's id is anything else (`go-live.sh` defaults it to
@@ -697,6 +709,8 @@ delegate signs:
 ```bash
 bynk registry init ./reg --id bynk --key-out ~/secrets/root.key
 bynk registry delegate ./reg --key ~/secrets/root.key --delegate-out ~/secrets/online.key
+# before the first `add` (it writes archives where config.json points):
+# set "dl": "_/dl" and "api": "_/api" in ./reg/config.json
 bynk registry add ./reg ./packages/hello --key ~/secrets/online.key
 seed/seed.sh ./reg --bucket <bucket-name>
 ```
@@ -704,6 +718,52 @@ seed/seed.sh ./reg --bucket <bucket-name>
 `seed.sh` copies every file (skipping dot-directories) to an object keyed by
 its relative path. It carries no keys: the directory arrives signed.
 `WRANGLER` may name the command to run (`npx -y wrangler@4`).
+
+**Moving an existing registry to `/_/` (#49).** The deploy that moved every
+route under `/_/` and a `config.json` saying `"dl": "_/dl"` and
+`"api": "_/api"` must ship together, staging first: the clients resolve both
+against `config.json`'s own URL, and need no change. The upgrade does not move
+an archive stored under `dl/` by an older deploy: the service serves it at
+neither `/dl/` nor `/_/dl/`, and the read checks fail on a registry whose
+probe package is still there. `go-live.sh` adds that package for production
+(`bynk-probe/hello`, with `registry add`), so **production has an archive under
+`dl/` if `go-live.sh` has run for it**; staging's archives are the conformance
+publishes of earlier deploys, held only in its bucket, and each deploy
+publishes fresh ones. Staging goes first, then production, each in this
+order:
+
+1. **Locally** (production), in its registry directory
+   (`~/.bynk-registry/production/reg`): `mkdir -p _ && mv dl _/dl`, so that no
+   archive is left under `dl/` (`go-live.sh` refuses a directory that still has
+   one), then `go-live.sh production --only keys`, which sets `"dl": "_/dl"` and
+   `"api": "_/api"` in the local `config.json`. Nothing remote changes.
+2. **Copy the archive** (production): upload `bynk-probe/hello` 0.1.0's archive
+   (the one file under `_/dl/sha256/` locally) to its new key,
+   leaving the old object: `wrangler r2 object put
+   <bucket>/_/dl/sha256/<hex> --file ~/.bynk-registry/production/reg/_/dl/sha256/<hex> --remote`.
+   The old tree ignores it, so this is safe before the deploy.
+3. **Switch `config.json` and deploy together**: `go-live.sh <env> --only seed`
+   (uploads the new `config.json`; every other file is unchanged) in the same
+   window as the deploy workflow, which is why the archive is copied first:
+   the workflow's production read check (`--read-only --package …`) runs right
+   after the deploy, against the live `config.json`, and fetches that archive.
+   `config.json` is cached for 60 seconds at the edge. Staging has no archive
+   to copy (each deploy publishes its own): switch and deploy, and its
+   conformance runs as usual.
+4. **Purge the edge's copies of both URLs**, `/dl/sha256/<hex>` and
+   `/_/dl/sha256/<hex>` (Cloudflare's purge by URL, or the zone's cache once):
+   an archive is held for a year (`immutable`), and a copy at the old URL would
+   outlive a later takedown, which purges only the new path.
+5. **Delete every old object under `dl/sha256/`**, in the store and the backup
+   bucket (the backup is never pruned). Left in place, they are a problem as
+   soon as someone claims the organisation `dl` and publishes a package named
+   `sha256`: the bucket would hold the file `dl/sha256` beside the keys
+   `dl/sha256/<hex>`, which an export or a restore into a filesystem can't hold.
+6. **Check**: `go-live.sh <env> --only verify,conformance`, and `bynk add` of
+   `bynk-probe/hello` from the new `config.json`.
+
+`scripts/check-upgrade.sh` proves the behaviour above: the older tree's archive
+is served at neither path after the upgrade.
 
 ## Running it locally
 

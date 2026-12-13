@@ -8,7 +8,7 @@ context registry.store
 uses registry.paths
 
 ---
-A poll of a sign-in: the `poll` value `POST /account/login` returned.
+A poll of a sign-in: the `poll` value `POST /_/account/login` returned.
 ---
 type PollRequest = {
 	poll: String,
@@ -47,7 +47,7 @@ type ClaimAnswer = {
 }
 
 ---
-Who is signed in, as `GET /account/me` answers it. `expiresAt` is epoch
+Who is signed in, as `GET /_/account/me` answers it. `expiresAt` is epoch
 milliseconds, as in `SignedIn`.
 ---
 type Me = {
@@ -91,7 +91,7 @@ service account from http {
 	Start signing in: open `verificationUri`, enter `userCode`, then poll.
 	---
 	@rateLimit(AccountLimit, key: clientIp)
-	on POST("/account/login") (headers: RequestHeaders)
+	on POST("/_/account/login") (headers: RequestHeaders)
 		-> Effect[HttpResult[DeviceStart]]
 		by v: Visitor
 		given GitHub
@@ -109,7 +109,7 @@ service account from http {
 	access_denied`; then the account token.
 	---
 	@rateLimit(AccountLimit, key: clientIp)
-	on POST("/account/login/poll") (body: PollRequest, headers: RequestHeaders)
+	on POST("/_/account/login/poll") (body: PollRequest, headers: RequestHeaders)
 		-> Effect[HttpResult[SignedIn]]
 		by v: Visitor
 		given GitHub, Accounts
@@ -151,7 +151,7 @@ service account from http {
 	echoes the token. Not cacheable, as any non-`@cache` `GET`.
 	---
 	@rateLimit(AccountLimit, key: clientIp)
-	on GET("/account/me") (headers: RequestHeaders)
+	on GET("/_/account/me") (headers: RequestHeaders)
 		-> Effect[HttpResult[Me]]
 		by v: Visitor
 		given Accounts
@@ -162,7 +162,7 @@ service account from http {
 	}
 
 	@rateLimit(AccountLimit, key: clientIp)
-	on DELETE("/account/session") (headers: RequestHeaders)
+	on DELETE("/_/account/session") (headers: RequestHeaders)
 		-> Effect[HttpResult[()]]
 		by v: Visitor
 		given Accounts
@@ -176,7 +176,7 @@ service account from http {
 	reserved name is refused unless an operator claims it for someone.
 	---
 	@rateLimit(AccountLimit, key: clientIp)
-	on POST("/account/orgs/:org") (org: String, body: ClaimRequest, headers: RequestHeaders)
+	on POST("/_/account/orgs/:org") (org: String, body: ClaimRequest, headers: RequestHeaders)
 		-> Effect[HttpResult[ClaimAnswer]]
 		by v: Visitor
 		given Accounts, Claimants
@@ -246,11 +246,11 @@ service account from http {
 	person's account token only: an operator token, as no token, is `401`.
 	Each entry of their index is checked against its organisation, so one they
 	were removed from, or never held, shows nothing. A blocked organisation is
-	listed, flagged, for its members only: the rule `GET /account/orgs/<org>`
+	listed, flagged, for its members only: the rule `GET /_/account/orgs/<org>`
 	applies.
 	---
 	@rateLimit(AccountLimit, key: clientIp)
-	on GET("/account/orgs") (headers: RequestHeaders)
+	on GET("/_/account/orgs") (headers: RequestHeaders)
 		-> Effect[HttpResult[List[OrgSummary]]]
 		by v: Visitor
 		given Accounts
@@ -264,7 +264,7 @@ service account from http {
 	}
 
 	@rateLimit(AccountLimit, key: clientIp)
-	on GET("/account/orgs/:org") (org: String, headers: RequestHeaders)
+	on GET("/_/account/orgs/:org") (org: String, headers: RequestHeaders)
 		-> Effect[HttpResult[OrgView]]
 		by v: Visitor
 		given Accounts
@@ -277,11 +277,11 @@ service account from http {
 	}
 
 	@rateLimit(AccountLimit, key: clientIp)
-	on PUT("/account/orgs/:org/blocked") (org: String, body: BlockRequest, headers: RequestHeaders)
-		-> Effect[HttpResult[Acknowledged]]
-		by v: Visitor
-		given Accounts
-	{
+	on PUT("/_/account/orgs/:org/blocked") (
+		org: String,
+		body: BlockRequest,
+		headers: RequestHeaders
+	) -> Effect[HttpResult[Acknowledged]] by v: Visitor given Accounts {
 		let who <- Accounts.principal(headers.bearer())
 		match who {
 			None => signInFirst[Acknowledged](),
@@ -296,7 +296,7 @@ service account from http {
 	Add a member by GitHub login; they are stored by GitHub's numeric id.
 	---
 	@rateLimit(AccountLimit, key: clientIp)
-	on PUT("/account/orgs/:org/members/:login") (
+	on PUT("/_/account/orgs/:org/members/:login") (
 		org: String,
 		login: String,
 		headers: RequestHeaders
@@ -334,7 +334,7 @@ service account from http {
 	}
 
 	@rateLimit(AccountLimit, key: clientIp)
-	on DELETE("/account/orgs/:org/members/:id") (org: String, id: String, headers: RequestHeaders)
+	on DELETE("/_/account/orgs/:org/members/:id") (org: String, id: String, headers: RequestHeaders)
 		-> Effect[HttpResult[Acknowledged]]
 		by v: Visitor
 		given Accounts
@@ -359,11 +359,11 @@ service account from http {
 	Mint a publish token for the organisation: shown once, in the answer.
 	---
 	@rateLimit(AccountLimit, key: clientIp)
-	on POST("/account/orgs/:org/tokens") (org: String, body: TokenRequest, headers: RequestHeaders)
-		-> Effect[HttpResult[Minted]]
-		by v: Visitor
-		given Accounts
-	{
+	on POST("/_/account/orgs/:org/tokens") (
+		org: String,
+		body: TokenRequest,
+		headers: RequestHeaders
+	) -> Effect[HttpResult[Minted]] by v: Visitor given Accounts {
 		let who <- Accounts.principal(headers.bearer())
 		match who {
 			None => signInFirst[Minted](),
@@ -398,7 +398,7 @@ service account from http {
 	}
 
 	@rateLimit(AccountLimit, key: clientIp)
-	on DELETE("/account/orgs/:org/tokens/:id") (org: String, id: String, headers: RequestHeaders)
+	on DELETE("/_/account/orgs/:org/tokens/:id") (org: String, id: String, headers: RequestHeaders)
 		-> Effect[HttpResult[Acknowledged]]
 		by v: Visitor
 		given Accounts

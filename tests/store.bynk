@@ -17,9 +17,9 @@ suite registry.store {
 	}
 
 	case "an archive is served as a bynk tree, tagged with its digest" {
-		stub Store.get("dl/sha256/9f2c0a1b9f2c0a1b9f2c0a1b9f2c0a1b9f2c0a1b9f2c0a1b9f2c0a1b9f2c0a1b") returns Some(Bytes.fromUtf8("bynk-tree-v1\n"))
+		stub Store.get("_/dl/sha256/9f2c0a1b9f2c0a1b9f2c0a1b9f2c0a1b9f2c0a1b9f2c0a1b9f2c0a1b9f2c0a1b") returns Some(Bytes.fromUtf8("bynk-tree-v1\n"))
 		let r <- files.GET(
-			"/dl/sha256/:hex",
+			"/_/dl/sha256/:hex",
 			"9f2c0a1b9f2c0a1b9f2c0a1b9f2c0a1b9f2c0a1b9f2c0a1b9f2c0a1b9f2c0a1b"
 		) by Visitor
 		expect r is RawTagged(_, ct, etag)
@@ -36,7 +36,7 @@ suite registry.store {
 	case "a malformed name is not found, and the bucket is never asked" {
 		let r <- files.GET("/:org/:package", "Acme", "money") by Visitor
 		expect r is NotFound
-		let a <- files.GET("/dl/sha256/:hex", "not-hex") by Visitor
+		let a <- files.GET("/_/dl/sha256/:hex", "not-hex") by Visitor
 		expect a is NotFound
 		expect Store.get called 0 times
 	}

@@ -8,6 +8,16 @@
 # revokes, a token exchanged before the upgrade isn't exchanged again after
 # it, and the publisher still exchanges.
 #
+# The older tree may predate the `/_/` routes (#49). Each tree is driven on the
+# routes it declares (`$route`: empty before, `/_` after), and when the older
+# tree is the old layout, the check also states and proves what an upgrade does
+# to the archives it stored under `dl/`: nothing. The upgrade doesn't move them,
+# so this tree doesn't serve them, at `dl/` or at `_/dl/`. They stay in the
+# bucket, orphaned, until an operator moves them to `_/dl/` (README, "Moving an
+# existing registry": `go-live.sh` adds a probe package to production, so
+# production has one if it has run). There is no migration on purpose; the
+# check keeps that honest, and fails if it ever changes silently.
+#
 #   BYNK=<path to bynk> scripts/check-upgrade.sh [<git ref of the older tree>]
 #
 # Needs the admission module (scripts/admission-module.sh), git, curl, node
@@ -62,7 +72,8 @@ python3 - "$work/reg/config.json" <<'PY'
 import json, sys
 p = sys.argv[1]
 c = json.load(open(p))
-c["api"] = "api"
+c["dl"] = "_/dl"
+c["api"] = "_/api"
 open(p, "w").write(json.dumps(c, indent=2) + "\n")
 PY
 # An operator token that can `operate`, for the people's index rebuild.
@@ -85,6 +96,8 @@ serve() {
     --var "REGISTRY_OIDC_TRUST:{\"issuer\":\"$issuer\",\"jwks\":\"$issuer/jwks\",\"audience\":\"bynk-registry\"}" \
     >"$work/dev.log" 2>&1 &
   dev_pid=$!
+  # The routes this tree declares: `/_/account` and so on, or the old root.
+  if grep -q '"/_/account/login"' "$1/src/registry/store/accounts.bynk"; then route=/_; else route=; fi
   for _ in $(seq 1 120); do
     [[ -s "$work/ready.json" ]] && break
     kill -0 "$dev_pid" 2>/dev/null || { cat "$work/dev.log" >&2; exit 1; }
@@ -121,10 +134,10 @@ expect() { # expect <status> <method> <path> <token> [json]
 }
 sign_in() {
   local started poll answer
-  started="$(expect 200 POST /account/login -)"
+  started="$(expect 200 POST $route/account/login -)"
   poll="$(field "$started" poll)"
-  expect 400 POST /account/login/poll - "{\"poll\":\"$poll\"}" >/dev/null
-  answer="$(expect 200 POST /account/login/poll - "{\"poll\":\"$poll\"}")"
+  expect 400 POST $route/account/login/poll - "{\"poll\":\"$poll\"}" >/dev/null
+  answer="$(expect 200 POST $route/account/login/poll - "{\"poll\":\"$poll\"}")"
   field "$answer" token
 }
 # A GitHub Actions token from the fake issuer for the fixture's workflow.
@@ -135,27 +148,46 @@ oidc() { # oidc <jti>
 }
 publishes() { # publishes <token>: the status of a junk upload with it
   curl -s -o /dev/null -w '%{http_code}' -X PUT -H "authorization: Bearer $1" \
-    -H 'content-type: application/vnd.bynk.tree-v1' --data-binary x "$url/api/$org/probe/0.0.1"
+    -H 'content-type: application/vnd.bynk.tree-v1' --data-binary x "$url$route/api/$org/probe/0.0.1"
 }
+
+# A real archive for `$org/probe` 0.1.0, packed in a scratch registry.
+mkdir -p "$work/probe/src"
+printf '[package]\nname = "%s/probe"\nversion = "0.1.0"\n' "$org" >"$work/probe/bynk.toml"
+printf 'commons probe\n\nfn value() -> String {\n  "upgrade"\n}\n' >"$work/probe/src/probe.bynk"
+"$bynk" registry init "$work/pack" --id scratch --key-out "$work/pack.key" >/dev/null 2>&1
+"$bynk" registry add "$work/pack" "$work/probe" --key "$work/pack.key" >/dev/null 2>&1 || fail "couldn't pack $org/probe"
+archive="$(find "$work/pack" -path '*/sha256/*' -type f | head -1)"
+hex="$(basename "$archive")"
+code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
 
 # 3. The older tree writes the state.
 serve "$work/old"
 ann="$(sign_in)"
 bob="$(sign_in)"
-expect 201 POST "/account/orgs/$org" "$ann" '{"block":false}' >/dev/null
-expect 200 PUT "/account/orgs/$org/members/bob" "$ann" >/dev/null
-kept="$(field "$(expect 201 POST "/account/orgs/$org/tokens" "$bob" '{"can":["publish"],"days":7,"note":"kept"}')" token)"
-gone="$(field "$(expect 201 POST "/account/orgs/$org/tokens" "$ann" '{"can":["publish"],"days":7,"note":"gone"}')" token)"
-expect 201 POST "/account/orgs/$org/trusted" "$ann" \
+expect 201 POST "$route/account/orgs/$org" "$ann" '{"block":false}' >/dev/null
+expect 200 PUT "$route/account/orgs/$org/members/bob" "$ann" >/dev/null
+kept="$(field "$(expect 201 POST "$route/account/orgs/$org/tokens" "$bob" '{"can":["publish"],"days":7,"note":"kept"}')" token)"
+gone="$(field "$(expect 201 POST "$route/account/orgs/$org/tokens" "$ann" '{"can":["publish"],"days":7,"note":"gone"}')" token)"
+expect 201 POST "$route/account/orgs/$org/trusted" "$ann" \
   '{"repository":"conformance-fixture/widgets","workflow":".github/workflows/release.yml","environment":"release","can":["publish"]}' >/dev/null
-expect 201 POST /account/trusted/exchange "$(oidc upgrade-j1)" "{\"org\":\"$org\"}" >/dev/null
-before="$(expect 200 GET "/account/orgs/$org" "$ann")"
+expect 201 POST $route/account/trusted/exchange "$(oidc upgrade-j1)" "{\"org\":\"$org\"}" >/dev/null
+before="$(expect 200 GET "$route/account/orgs/$org" "$ann")"
+# ... and an archive, stored where that tree keeps archives.
+[[ "$(curl -s -o "$work/body" -w '%{http_code}' -X PUT -H "authorization: Bearer $kept" -H 'content-type: application/vnd.bynk.tree-v1' --data-binary "@$archive" "$url$route/api/$org/probe/0.1.0")" == 201 ]] ||
+  fail "$base didn't take the archive: $(cat "$work/body")"
+old_route="$route"
+if [[ -z "$old_route" ]]; then
+  [[ "$(code "$url/dl/sha256/$hex")" == 200 ]] || fail "$base doesn't serve its own archive at /dl/sha256/<hex>"
+else
+  [[ "$(code "$url/_/dl/sha256/$hex")" == 200 ]] || fail "$base doesn't serve its own archive at /_/dl/sha256/<hex>"
+fi
 stop
 echo "check-upgrade: $base wrote a session, an organisation, tokens and a trusted publisher, and exchanged through it"
 
 # 4. This tree reads it.
 serve "$here"
-after="$(expect 200 GET "/account/orgs/$org" "$ann")"
+after="$(expect 200 GET "$route/account/orgs/$org" "$ann")"
 python3 - "$before" "$after" <<'PY' || fail "the organisation changed across the upgrade: $before -> $after"
 import json, sys
 b, a = (json.loads(x) for x in sys.argv[1:3])
@@ -166,19 +198,19 @@ assert key(b) == key(a), (key(b), key(a))
 PY
 [[ "$(publishes "$kept")" == 400 ]] || fail "a token minted before the upgrade isn't accepted after it"
 gone_id="$(python3 -c 'import json,sys; print([t["id"] for t in json.loads(sys.argv[1])["tokens"] if t["note"] == "gone"][0])' "$after")"
-expect 200 DELETE "/account/orgs/$org/tokens/$gone_id" "$ann" >/dev/null
+expect 200 DELETE "$route/account/orgs/$org/tokens/$gone_id" "$ann" >/dev/null
 [[ "$(publishes "$gone")" == 401 ]] || fail "a token revoked after the upgrade still publishes"
-expect 403 POST /account/trusted/exchange "$(oidc upgrade-j1)" "{\"org\":\"$org\"}" >/dev/null
-expect 201 POST /account/trusted/exchange "$(oidc upgrade-j2)" "{\"org\":\"$org\"}" >/dev/null
+expect 403 POST $route/account/trusted/exchange "$(oidc upgrade-j1)" "{\"org\":\"$org\"}" >/dev/null
+expect 201 POST $route/account/trusted/exchange "$(oidc upgrade-j2)" "{\"org\":\"$org\"}" >/dev/null
 echo "check-upgrade: this tree reads it all: the session, the organisation, a live token, a revoke, the publisher, a spent token"
 
 # 5. The people's index (#34). A tree from before it has no index: this one
 # starts empty, the rebuild fills it, and a repeat changes nothing. A tree that
 # already keeps it (the base branch, once it has landed) wrote it as it went, so
 # the same rebuild leaves it as it was.
-rebuild_path=/_operator/memberships/rebuild
-listing() { # listing <token>: `name:role,…` of `GET /account/orgs`
-  python3 -c 'import json,sys; print(",".join("%s:%s" % (o["name"], o["role"]) for o in json.loads(sys.argv[1])))' "$(expect 200 GET /account/orgs "$1")"
+rebuild_path=/_/operator/memberships/rebuild
+listing() { # listing <token>: `name:role,…` of `GET /_/account/orgs`
+  python3 -c 'import json,sys; print(",".join("%s:%s" % (o["name"], o["role"]) for o in json.loads(sys.argv[1])))' "$(expect 200 GET $route/account/orgs "$1")"
 }
 rebuild() { # rebuild: every batch, from the first; prints the entries written
   local offset=0 total=0 answer
@@ -222,3 +254,16 @@ lists
   fail "a repeat of the rebuild changed the lists: ann $anns, bob $bobs"
 unset CALL_IP
 echo "check-upgrade: the people's index was $indexed across the upgrade; the rebuild fills it, and repeating it changes nothing"
+
+# 6. Archives. An upgrade from the old layout doesn't move what the older tree
+# stored under `dl/`: it is not served at the old path (the root is for
+# organisations) and not at the new one (nothing copied it). From a tree that
+# already has `_/dl/`, nothing changes.
+if [[ -z "$old_route" ]]; then
+  [[ "$(code "$url/dl/sha256/$hex")" == 404 ]] || fail "an archive stored under dl/ is still served at /dl/sha256/<hex>"
+  [[ "$(code "$url/_/dl/sha256/$hex")" == 404 ]] || fail "an archive stored under dl/ is served at /_/dl/sha256/<hex>: the upgrade migrated it, so say so (README, #49)"
+  echo "check-upgrade: archives stored under dl/ by $base are left in the bucket, served at neither dl/ nor _/dl/: the upgrade doesn't migrate them"
+else
+  [[ "$(code "$url/_/dl/sha256/$hex")" == 200 ]] || fail "an archive stored under _/dl/ isn't served after the upgrade"
+  echo "check-upgrade: an archive stored under _/dl/ by $base is served after the upgrade"
+fi

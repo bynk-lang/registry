@@ -9,7 +9,7 @@ suite registry.store {
 	case "a token over its write limit is 429 rate_limited, before it is checked" {
 		stub PublishLimit.allow(_) returns false
 		let r <- api.PUT(
-			"/api/:org/:package/:version",
+			"/_/api/:org/:package/:version",
 			"acme",
 			"money",
 			"1.0.0",
@@ -19,7 +19,7 @@ suite registry.store {
 		expect r is RawError(429, body, "application/json")
 			&& body == problem("rate_limited", "too many requests; try again within a minute")
 		let yank <- api.POST(
-			"/api/:org/:package/:version/yank",
+			"/_/api/:org/:package/:version/yank",
 			"acme",
 			"money",
 			"1.0.0",
@@ -31,7 +31,7 @@ suite registry.store {
 	case "a flooding IP is 429; a request without one isn't IP-limited" {
 		stub FloodLimit.allow(_) returns false
 		let flooded <- api.PUT(
-			"/api/:org/:package/:version",
+			"/_/api/:org/:package/:version",
 			"acme",
 			"money",
 			"1.0.0",
@@ -40,7 +40,7 @@ suite registry.store {
 		) by Visitor
 		expect flooded is RawError(429, _, _)
 		let offEdge <- api.PUT(
-			"/api/:org/:package/:version",
+			"/_/api/:org/:package/:version",
 			"acme",
 			"money",
 			"1.0.0",
@@ -58,7 +58,7 @@ suite registry.store {
 	case "a token with no repository_id is refused before it shares a limit" {
 		stub ExchangeLimit.allow(_) returns false
 		let r <- trusted.POST(
-			"/account/trusted/exchange",
+			"/_/account/trusted/exchange",
 			ExchangeRequest { org: "acme" }
 		) by Workload("repo:acme/money:ref:refs/heads/main", TokenClaims.of(["repository: acme/money", "jti: j"]))
 		expect r is RawError(403, body, _)
@@ -68,7 +68,7 @@ suite registry.store {
 	case "the exchange is limited by repository" {
 		stub ExchangeLimit.allow(_) returns false
 		let r <- trusted.POST(
-			"/account/trusted/exchange",
+			"/_/account/trusted/exchange",
 			ExchangeRequest { org: "acme" }
 		) by Workload("repo:acme/money:ref:refs/heads/main", TokenClaims.of(["repository: acme/money", "repository_id: 4242", "job_workflow_ref: acme/money/.github/workflows/release.yml@refs/heads/main", "jti: j"]))
 		expect r is RawError(429, _, _)
@@ -87,7 +87,7 @@ suite registry.store {
 		match minted {
 			Ok(m) => {
 				let r <- api.PUT(
-					"/api/:org/:package/:version",
+					"/_/api/:org/:package/:version",
 					"acme",
 					"money",
 					"1.0.0",
@@ -126,7 +126,7 @@ suite registry.store {
 		match minted {
 			Ok(m) => {
 				let r <- api.PUT(
-					"/api/:org/:package/:version",
+					"/_/api/:org/:package/:version",
 					"acme",
 					"money",
 					"1.0.0",
@@ -135,7 +135,7 @@ suite registry.store {
 				) by Visitor
 				expect r is RawError(409, _, _)
 				let stored <- Store.head(
-					"dl/sha256/0000000000000000000000000000000000000000000000000000000000000000"
+					"_/dl/sha256/0000000000000000000000000000000000000000000000000000000000000000"
 				)
 				expect stored == None
 				let used <- OrgUsage("acme").used()

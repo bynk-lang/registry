@@ -118,7 +118,7 @@ agent PublishToken {
 }
 
 ---
-A live session as `GET /account/me` shows it: the person, and when the
+A live session as `GET /_/account/me` shows it: the person, and when the
 session lapses (epoch milliseconds, as `SignedIn.expiresAt`).
 ---
 type SessionNow = {
@@ -129,7 +129,7 @@ type SessionNow = {
 ---
 The one lapse rule: a session is live while it has a person and `now` is
 before its expiry. `Session.who` and `Session.current` both use it, so
-`Accounts.principal` and `GET /account/me` can't disagree.
+`Accounts.principal` and `GET /_/account/me` can't disagree.
 ---
 fn liveSession(user: Option[GitHubUser], expiresAt: Option[Instant], now: Instant)
 	-> Option[SessionNow]

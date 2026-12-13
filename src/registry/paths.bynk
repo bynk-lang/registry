@@ -1,6 +1,9 @@
 // The object keys the registry's bucket uses. They mirror a static registry
 // directory exactly (`bynk registry init`/`add`), so a seed is a copy of one and
-// the protocol's paths map one-to-one onto keys.
+// the protocol's paths map one-to-one onto keys. The root belongs to
+// organisations (`<org>/<package>`) and `config.json`; every key and route the
+// service adds lives under `_/`, which no organisation name can be (it must
+// start with a letter), so no routing name is ever reserved.
 commons registry.paths
 
 ---
@@ -48,7 +51,7 @@ fn indexKey(org: String, package: String) -> Option[String] {
 The key of an archive, `None` for a malformed digest.
 ---
 fn archiveKey(hex: String) -> Option[String] {
-	if isHex(hex) { Some("dl/sha256/\(hex)") } else { None }
+	if isHex(hex) { Some("_/dl/sha256/\(hex)") } else { None }
 }
 
 ---

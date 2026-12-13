@@ -39,7 +39,8 @@ python3 - "$work/reg/config.json" <<'PY'
 import json, sys
 p = sys.argv[1]
 c = json.load(open(p))
-c["api"] = "api"
+c["dl"] = "_/dl"
+c["api"] = "_/api"
 open(p, "w").write(json.dumps(c, indent=2) + "\n")
 PY
 full="$("$bynk" registry token "$work/tokens.toml" --org "$org" 2>/dev/null | tail -1)"
@@ -85,7 +86,7 @@ backup_has() { # backup_has <key>: whether the backup bucket holds it
 export_pass() { # tick the export until a pass finishes
   for _ in $(seq 1 10); do
     curl -s -o /dev/null "$url/__scheduled?cron=17+*+*+*+*"
-    if curl -s "$url/_status/export" | python3 -c 'import json,sys; s=json.load(sys.stdin); sys.exit(0 if s["phase"] == "idle" and s["last"].get("value") else 1)'; then
+    if curl -s "$url/_/status/export" | python3 -c 'import json,sys; s=json.load(sys.stdin); sys.exit(0 if s["phase"] == "idle" and s["last"].get("value") else 1)'; then
       return 0
     fi
   done
@@ -121,12 +122,12 @@ for l in sys.stdin:
 # The backup holds the archive before the takedown.
 export_pass
 stop_dev
-backup_has "dl/sha256/$hex" || fail "the export didn't copy 0.1.0's archive"
+backup_has "_/dl/sha256/$hex" || fail "the export didn't copy 0.1.0's archive"
 start_dev
 
 # 3. Only a `withdraw` token takes a version down.
 withdraw() { # withdraw <token> <version> <reason>: the status, body in $work/withdraw.json
-  curl -s -o "$work/withdraw.json" -w '%{http_code}' -X POST "$url/_operator/withdraw/$org/greeting/$2" \
+  curl -s -o "$work/withdraw.json" -w '%{http_code}' -X POST "$url/_/operator/withdraw/$org/greeting/$2" \
     -H "authorization: Bearer $1" -H 'content-type: application/json' \
     -d "$(python3 -c 'import json,sys; print(json.dumps({"reason": sys.argv[1]}))' "$3")"
 }
@@ -157,7 +158,7 @@ assert down["yanked"] is True and down["withdrawn"] == sys.argv[1], down
 live = [l for l in lines if l["version"] == "0.2.0"][0]
 assert live["yanked"] is False and "withdrawn" not in live, live
 PY
-[[ "$(curl -s -o /dev/null -w '%{http_code}' "$url/dl/sha256/$hex")" == 404 ]] || fail "the withdrawn archive is still served"
+[[ "$(curl -s -o /dev/null -w '%{http_code}' "$url/_/dl/sha256/$hex")" == 404 ]] || fail "the withdrawn archive is still served"
 "$bynk" registry conformance "$url" --read-only --package "$org/greeting" --key "$root" >"$work/conformance.out" 2>&1 ||
   { cat "$work/conformance.out" >&2; fail "the read checks failed after the takedown"; }
 grep -q "read.withdrawn" "$work/conformance.out" || fail "the read checks didn't run read.withdrawn"
@@ -178,12 +179,12 @@ grep -q "withdrawn" "$work/republish.out" || { cat "$work/republish.out" >&2; fa
 (cd "$pkg" && "$bynk" yank --undo "$org/greeting" 0.1.0) >"$work/unyank.out" 2>&1 &&
   fail "the withdrawn version was un-yanked"
 grep -q "withdrawn" "$work/unyank.out" || { cat "$work/unyank.out" >&2; fail "the un-yank wasn't refused as withdrawn"; }
-[[ "$(curl -s -o /dev/null -w '%{http_code}' "$url/dl/sha256/$hex")" == 404 ]] || fail "the republish put the archive back"
+[[ "$(curl -s -o /dev/null -w '%{http_code}' "$url/_/dl/sha256/$hex")" == 404 ]] || fail "the republish put the archive back"
 
 # 7. The log, for `withdraw` tokens only.
-[[ "$(curl -s -o /dev/null -w '%{http_code}' "$url/_operator/takedowns" -H "authorization: Bearer $operator")" == 403 ]] ||
+[[ "$(curl -s -o /dev/null -w '%{http_code}' "$url/_/operator/takedowns" -H "authorization: Bearer $operator")" == 403 ]] ||
   fail "an operate token read the takedown log"
-curl -s "$url/_operator/takedowns" -H "authorization: Bearer $withdrawer" | python3 -c '
+curl -s "$url/_/operator/takedowns" -H "authorization: Bearer $withdrawer" | python3 -c '
 import hashlib, json, sys
 log = json.load(sys.stdin)["takedowns"]
 assert len(log) == 1, log
@@ -196,7 +197,7 @@ assert t["tokenId"] == hashlib.sha256(sys.argv[2].encode()).hexdigest(), t
 # 8. The takedown deleted the backup's copy too. (The end-of-pass sweep that
 # catches an export tick racing a takedown is a unit test.)
 stop_dev
-backup_has "dl/sha256/$hex" && fail "the backup still holds the withdrawn archive"
+backup_has "_/dl/sha256/$hex" && fail "the backup still holds the withdrawn archive"
 echo "check-withdraw: the backup's copy is gone"
 
 # 9. Restore an organisation from an export, as an operator: restore one into
@@ -206,7 +207,7 @@ persist="$work/orgs"
 (cd "$work" && "$here/seed/seed.sh" "$work/reg" --bucket registry-store-store --local --persist-to "$persist") >/dev/null
 start_dev
 restore() { # restore <token> <org> <curl data argument>: the status
-  curl -s -o "$work/restore.json" -w '%{http_code}' -X PUT "$url/_operator/orgs/$2" \
+  curl -s -o "$work/restore.json" -w '%{http_code}' -X PUT "$url/_/operator/orgs/$2" \
     -H "authorization: Bearer $1" -H 'content-type: application/json' --data-binary "$3"
 }
 state='{"name":"restored-org","owner":{"id":1,"login":"ann"},"members":[{"id":1,"login":"ann"},{"id":2,"login":"bob"}],"blocked":false,"trusted":[{"id":"p1","repository":"ann/money","repositoryId":"4242","workflow":".github/workflows/release.yml","environment":"release","can":["publish"]}]}'
@@ -225,7 +226,7 @@ persist="$work/orgs-again"
 start_dev
 status="$(restore "$operator" restored-org "@$work/restored-org.json")"
 [[ "$status" == 201 ]] || fail "restoring the export's bytes answered $status: $(cat "$work/restore.json")"
-curl -s "$url/account/orgs/restored-org" -H "authorization: Bearer $operator" | python3 -c '
+curl -s "$url/_/account/orgs/restored-org" -H "authorization: Bearer $operator" | python3 -c '
 import json, sys
 v = json.load(sys.stdin)
 assert v["owner"]["login"] == "ann" and [m["login"] for m in v["members"]] == ["ann", "bob"], v

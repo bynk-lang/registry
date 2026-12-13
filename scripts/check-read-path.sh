@@ -18,6 +18,15 @@ export BYNK_HOME="$work/home"
 
 # 1. A signed registry, built offline.
 "$bynk" registry init "$work/reg" --id bynk-fixture --key-out "$work/root.key" >/dev/null
+# The archives live under `_/dl`, as the production `config.json` says (#49):
+# set before the first `add`, which writes where `config.json` points.
+python3 - "$work/reg/config.json" <<'PY'
+import json, sys
+p = sys.argv[1]
+c = json.load(open(p))
+c["dl"] = "_/dl"
+open(p, "w").write(json.dumps(c, indent=2) + "\n")
+PY
 "$bynk" registry delegate "$work/reg" --key "$work/root.key" --delegate-out "$work/online.key" 2>/dev/null
 for v in 1.0.0 1.1.0; do
   pkg="$work/pkgs/hello-$v"
@@ -68,22 +77,30 @@ done
 hex="$(curl -s "$url/conformance-fixture/hello" | python3 -c '
 import base64, json, sys
 print(base64.b64decode(json.loads(sys.stdin.readline())["checksum"][7:]).hex())')"
-cc="$(header cache-control "$url/dl/sha256/$hex")"
+cc="$(header cache-control "$url/_/dl/sha256/$hex")"
 [[ "$cc" == "public, max-age=31536000, immutable" ]] || fail "the archive is sent \`cache-control: $cc\`, not \`public, max-age=31536000, immutable\`"
-[[ "$(header etag "$url/dl/sha256/$hex")" == "\"$hex\"" ]] || fail "the archive's etag isn't its digest"
-[[ "$(status "$url/dl/sha256/$hex" -H "if-none-match: \"$hex\"")" == 304 ]] || fail "the archive doesn't answer 304 to its digest"
-missing="$url/dl/sha256/$(printf '0%.0s' $(seq 1 64))"
+[[ "$(header etag "$url/_/dl/sha256/$hex")" == "\"$hex\"" ]] || fail "the archive's etag isn't its digest"
+[[ "$(status "$url/_/dl/sha256/$hex" -H "if-none-match: \"$hex\"")" == 304 ]] || fail "the archive doesn't answer 304 to its digest"
+missing="$url/_/dl/sha256/$(printf '0%.0s' $(seq 1 64))"
 [[ "$(status "$missing")" == 404 ]] || fail "a missing archive isn't 404"
 [[ "$(header cache-control "$missing")" == no-store ]] || fail "a missing archive's 404 can be stored"
 [[ "$(header cache-control "$url/nobody/nothing")" == no-store ]] || fail "a missing index file's 404 can be stored"
-[[ "$(header cache-control "$url/_status/export")" == no-store ]] || fail "/_status/export can be stored"
+# The root belongs to organisations (#49): the old archive path is refused, and
+# an archive is not served from anywhere but under `_/dl`.
+[[ "$(status "$url/dl/sha256/$hex")" == 404 ]] || fail "the old archive path /dl/sha256/<hex> is still served"
+[[ "$(header cache-control "$url/dl/sha256/$hex")" == no-store ]] || fail "the old archive path's refusal can be stored"
+for old in _status/export _operator/takedowns api/conformance-fixture/hello account/me _/nothing; do
+  [[ "$(status "$url/$old")" == 404 ]] || fail "/$old isn't the files service's 404"
+  [[ "$(header cache-control "$url/$old")" == no-store ]] || fail "/$old's 404 can be stored"
+done
+[[ "$(header cache-control "$url/_/status/export")" == no-store ]] || fail "/_/status/export can be stored"
 echo "check-read-path: config.json and the index files are cached for 60s, archives for good, and nothing else"
 
 # CORS (#29): any page may read the public paths. The grant is the literal `*`,
 # never an echoed origin, and carries no `Vary: Origin`, so the edge cache
 # (keyed by URL alone) can't serve one site's grant to another.
 page="https://any-page.example"
-for path in config.json conformance-fixture/hello "dl/sha256/$hex"; do
+for path in config.json conformance-fixture/hello "_/dl/sha256/$hex"; do
   [[ "$(header access-control-allow-origin -H "origin: $page" "$url/$path")" == "*" ]] ||
     fail "/$path doesn't grant \`*\` to a cross-origin read"
   [[ -z "$(header access-control-allow-credentials -H "origin: $page" "$url/$path")" ]] ||
@@ -94,7 +111,7 @@ done
 # The edge keys by URL alone and the CLI sends no `Origin`, so a copy cached
 # from a CLI fetch must carry the grant too, or browsers would be refused until
 # it expired (a year, for an archive).
-for path in config.json conformance-fixture/hello "dl/sha256/$hex"; do
+for path in config.json conformance-fixture/hello "_/dl/sha256/$hex"; do
   [[ "$(header access-control-allow-origin "$url/$path")" == "*" ]] ||
     fail "/$path, fetched with no Origin (as the CLI does), carries no \`*\` grant for the edge to cache"
 done

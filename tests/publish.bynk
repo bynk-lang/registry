@@ -176,7 +176,7 @@ suite registry.store {
 			sig: "c2ln",
 		})
 		let yanked <- api.POST(
-			"/api/:org/:package/:version/yank",
+			"/_/api/:org/:package/:version/yank",
 			"acme",
 			"money",
 			"1.0.0",
@@ -185,7 +185,7 @@ suite registry.store {
 		expect yanked is Ok(y) && y.ok
 		expect Edge.purge called once with prefixes == ["/acme/money"]
 		let unyanked <- api.POST(
-			"/api/:org/:package/:version/unyank",
+			"/_/api/:org/:package/:version/unyank",
 			"acme",
 			"money",
 			"1.0.0",
@@ -193,7 +193,7 @@ suite registry.store {
 		) by Visitor
 		expect unyanked is Ok(_)
 		let missing <- api.POST(
-			"/api/:org/:package/:version/yank",
+			"/_/api/:org/:package/:version/yank",
 			"acme",
 			"money",
 			"9.9.9",
@@ -219,7 +219,7 @@ suite registry.store {
 			sig: "c2ln",
 		})
 		let yanked <- api.POST(
-			"/api/:org/:package/:version/yank",
+			"/_/api/:org/:package/:version/yank",
 			"acme",
 			"money",
 			"1.0.0",
@@ -251,7 +251,7 @@ suite registry.store {
 	case "a token table that can't be read is the operator's 500, not a 401" {
 		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("not json"))
 		let r <- api.PUT(
-			"/api/:org/:package/:version",
+			"/_/api/:org/:package/:version",
 			"acme",
 			"money",
 			"1.0.0",
@@ -264,7 +264,7 @@ suite registry.store {
 
 	case "a publish with no token is 401 unauthorised" {
 		let r <- api.PUT(
-			"/api/:org/:package/:version",
+			"/_/api/:org/:package/:version",
 			"acme",
 			"money",
 			"1.0.0",
@@ -279,7 +279,7 @@ suite registry.store {
 		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[\"globex\"],\"can\":[\"publish\"]}]"))
 		stub Crypto.digest(_, _) returns Bytes.fromUtf8("e")
 		let unknown <- api.PUT(
-			"/api/:org/:package/:version",
+			"/_/api/:org/:package/:version",
 			"acme",
 			"money",
 			"1.0.0",
@@ -293,7 +293,7 @@ suite registry.store {
 		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[\"globex\"],\"can\":[\"publish\"]}]"))
 		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
 		let r <- api.PUT(
-			"/api/:org/:package/:version",
+			"/_/api/:org/:package/:version",
 			"acme",
 			"money",
 			"1.0.0",
@@ -309,7 +309,7 @@ suite registry.store {
 		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
 		stub Admit.admit(_, _, _) returns Err(Refusal { code: "invalid_package", message: "not an archive" })
 		let r <- api.PUT(
-			"/api/:org/:package/:version",
+			"/_/api/:org/:package/:version",
 			"acme",
 			"money",
 			"1.0.0",

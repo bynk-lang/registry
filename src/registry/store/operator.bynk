@@ -1,6 +1,6 @@
 // The operator routes (first-party registry R5a.2, #2397): the takedown
 // tombstone (track D8), its audit log, and restoring an organisation from the
-// export. They are this service's own surface, outside the protocol's `/api/`:
+// export. They are this service's own surface, outside the protocol's `/_/api/`:
 // a withdrawal has no protocol endpoint (ADR 0593 F).
 context registry.store
 
@@ -416,7 +416,7 @@ service operator from http {
 	purges it.
 	---
 	@rateLimit(AccountLimit, key: clientIp)
-	on POST("/_operator/withdraw/:org/:package/:version") (
+	on POST("/_/operator/withdraw/:org/:package/:version") (
 		org: String,
 		package: String,
 		version: String,
@@ -471,7 +471,7 @@ service operator from http {
 	The takedown log, newest first: needs `withdraw`.
 	---
 	@rateLimit(AccountLimit, key: clientIp)
-	on GET("/_operator/takedowns") (headers: RequestHeaders)
+	on GET("/_/operator/takedowns") (headers: RequestHeaders)
 		-> Effect[HttpResult[TakedownList]]
 		by v: Visitor
 		given Operators
@@ -492,7 +492,7 @@ service operator from http {
 	exported, so members mint new ones.
 	---
 	@rateLimit(AccountLimit, key: clientIp)
-	on PUT("/_operator/orgs/:org") (org: String, body: OrgExport, headers: RequestHeaders)
+	on PUT("/_/operator/orgs/:org") (org: String, body: OrgExport, headers: RequestHeaders)
 		-> Effect[HttpResult[Acknowledged]]
 		by v: Visitor
 		given Operators
@@ -569,7 +569,7 @@ service operator from http {
 	stays where it was. An organisation claimed meanwhile indexes itself.
 	---
 	@rateLimit(AccountLimit, key: clientIp)
-	on POST("/_operator/memberships/rebuild") (body: RebuildRequest, headers: RequestHeaders)
+	on POST("/_/operator/memberships/rebuild") (body: RebuildRequest, headers: RequestHeaders)
 		-> Effect[HttpResult[RebuildAnswer]]
 		by v: Visitor
 		given Operators

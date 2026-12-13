@@ -388,7 +388,7 @@ service trusted from http {
 	to GitHub's numeric id, which is what an exchange matches.
 	---
 	@rateLimit(AccountLimit, key: clientIp)
-	on POST("/account/orgs/:org/trusted") (
+	on POST("/_/account/orgs/:org/trusted") (
 		org: String,
 		body: TrustedRequest,
 		headers: RequestHeaders
@@ -413,7 +413,7 @@ service trusted from http {
 	}
 
 	@rateLimit(AccountLimit, key: clientIp)
-	on DELETE("/account/orgs/:org/trusted/:id") (org: String, id: String, headers: RequestHeaders)
+	on DELETE("/_/account/orgs/:org/trusted/:id") (org: String, id: String, headers: RequestHeaders)
 		-> Effect[HttpResult[Acknowledged]]
 		by v: Visitor
 		given Accounts, TrustedPublishing
@@ -440,7 +440,7 @@ service trusted from http {
 	15-minute publish token, when a trusted publisher of `org` matches its
 	repository id, workflow file and environment.
 	---
-	on POST("/account/trusted/exchange") (body: ExchangeRequest)
+	on POST("/_/account/trusted/exchange") (body: ExchangeRequest)
 		-> Effect[HttpResult[Minted]]
 		by w: Workload
 		given TrustedPublishing, Limits
