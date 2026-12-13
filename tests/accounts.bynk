@@ -315,6 +315,250 @@ suite registry.store {
 		expect me is RawError(401, _, _)
 	}
 
+	case "the index lists a name once, and drops it when told" {
+		let _ <- Memberships(1).add("acme")
+		let _ <- Memberships(1).add("acme")
+		let _ <- Memberships(1).add("zed")
+		let both <- Memberships(1).list()
+		expect both == ["acme", "zed"]
+		let _ <- Memberships(1).remove("acme")
+		let _ <- Memberships(1).remove("acme")
+		let one <- Memberships(1).list()
+		expect one == ["zed"]
+		let nobody <- Memberships(2).list()
+		expect nobody == []
+	}
+
+	case "roleOf says owner or member, and nothing to a stranger, a removed member or an unclaimed name" {
+		let ann = GitHubUser {
+			id: 1,
+			login: "ann",
+		}
+		let bob = GitHubUser {
+			id: 2,
+			login: "bob",
+		}
+		let _ <- Organisation("acme").claim(ann, false)
+		let _ <- Organisation("acme").addMember(Person(ann), bob)
+		let owner <- Organisation("acme").roleOf(1)
+		expect owner == Some(OrgSummary { name: "acme", role: "owner", blocked: false })
+		let member <- Organisation("acme").roleOf(2)
+		expect member == Some(OrgSummary { name: "acme", role: "member", blocked: false })
+		let stranger <- Organisation("acme").roleOf(3)
+		expect stranger is None
+		let _ <- Organisation("acme").removeMember(Person(ann), 2)
+		let removed <- Organisation("acme").roleOf(2)
+		expect removed is None
+		let unclaimed <- Organisation("nobody").roleOf(1)
+		expect unclaimed is None
+		let _ <- Organisation("acme").setBlocked(Person(ann), true)
+		let blocked <- Organisation("acme").roleOf(1)
+		expect blocked == Some(OrgSummary { name: "acme", role: "owner", blocked: true })
+		let hidden <- Organisation("acme").roleOf(3)
+		expect hidden is None
+	}
+
+	case "GET /account/orgs lists a person's organisations through claims, adds and removals" {
+		stub Secrets.get(_) returns None
+		stub Fetch.send(_) returns Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":2,\"login\":\"bob\"}" })
+		let ann = GitHubUser {
+			id: 1,
+			login: "ann",
+		}
+		let bob = GitHubUser {
+			id: 2,
+			login: "bob",
+		}
+		let annIn <- Accounts.signIn(ann)
+		let bobIn <- Accounts.signIn(bob)
+		let annHeaders = RequestHeaders.of(["Authorization: Bearer ".concat(annIn.token)])
+		let bobHeaders = RequestHeaders.of(["Authorization: Bearer ".concat(bobIn.token)])
+		let nothing <- account.GET("/account/orgs", annHeaders) by Visitor
+		expect nothing == Ok([])
+		let claimed <- account.POST(
+			"/account/orgs/:org",
+			"acme",
+			ClaimRequest {
+				block: false,
+				owner: None,
+			},
+			annHeaders
+		) by Visitor
+		expect claimed is Created(_)
+		let _ <- account.POST(
+			"/account/orgs/:org",
+			"held",
+			ClaimRequest {
+				block: true,
+				owner: None,
+			},
+			annHeaders
+		) by Visitor
+		let mine <- account.GET("/account/orgs", annHeaders) by Visitor
+		expect mine == Ok([
+			OrgSummary {
+				name: "acme",
+				role: "owner",
+				blocked: false,
+			},
+			OrgSummary {
+				name: "held",
+				role: "owner",
+				blocked: true,
+			},
+		])
+		// Bob's claim of a taken name is refused and indexes nothing for him.
+		let taken <- account.POST(
+			"/account/orgs/:org",
+			"acme",
+			ClaimRequest {
+				block: false,
+				owner: None,
+			},
+			bobHeaders
+		) by Visitor
+		expect taken is RawError(409, _, _)
+		let bobsIndex <- Memberships(2).list()
+		expect bobsIndex == []
+		// Bob can't add himself: the refused add plants no entry in his index.
+		let refused <- account.PUT(
+			"/account/orgs/:org/members/:login",
+			"acme",
+			"bob",
+			bobHeaders
+		) by Visitor
+		expect refused is RawError(403, _, _)
+		let stillNone <- Memberships(2).list()
+		expect stillNone == []
+		let added <- account.PUT(
+			"/account/orgs/:org/members/:login",
+			"acme",
+			"bob",
+			annHeaders
+		) by Visitor
+		expect added is Ok(_)
+		let bobs <- account.GET("/account/orgs", bobHeaders) by Visitor
+		expect bobs == Ok([OrgSummary { name: "acme", role: "member", blocked: false }])
+		// A blocked organisation is flagged to its members.
+		let _ <- Organisation("acme").setBlocked(Person(ann), true)
+		let flagged <- account.GET("/account/orgs", bobHeaders) by Visitor
+		expect flagged == Ok([OrgSummary { name: "acme", role: "member", blocked: true }])
+		// Removing bob unlists it, and a stale entry left behind shows nothing.
+		let removed <- account.DELETE(
+			"/account/orgs/:org/members/:id",
+			"acme",
+			"2",
+			annHeaders
+		) by Visitor
+		expect removed is Ok(_)
+		let gone <- account.GET("/account/orgs", bobHeaders) by Visitor
+		expect gone == Ok([])
+		let _ <- Memberships(2).add("acme")
+		let _ <- Memberships(2).add("held")
+		let _ <- Memberships(2).add("no-such-org")
+		let stale <- account.GET("/account/orgs", bobHeaders) by Visitor
+		expect stale == Ok([])
+		// `/account/orgs/<org>` keeps its meaning beside `/account/orgs`.
+		let one <- account.GET("/account/orgs/:org", "acme", annHeaders) by Visitor
+		expect one is Ok(v) && v.name == "acme"
+		let notMine <- account.GET("/account/orgs/:org", "acme", bobHeaders) by Visitor
+		expect notMine is RawError(404, _, _)
+	}
+
+	case "a failed removal leaves the entry, and a refused one leaves membership and entry alone" {
+		stub Secrets.get(_) returns None
+		let ann = GitHubUser {
+			id: 1,
+			login: "ann",
+		}
+		let bob = GitHubUser {
+			id: 2,
+			login: "bob",
+		}
+		let annIn <- Accounts.signIn(ann)
+		let bobIn <- Accounts.signIn(bob)
+		let annHeaders = RequestHeaders.of(["Authorization: Bearer ".concat(annIn.token)])
+		let bobHeaders = RequestHeaders.of(["Authorization: Bearer ".concat(bobIn.token)])
+		let _ <- Organisation("acme").claim(ann, false)
+		let _ <- Memberships(1).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann), bob)
+		let _ <- Memberships(2).add("acme")
+		// A member can't remove the owner; nothing changes.
+		let refused <- account.DELETE(
+			"/account/orgs/:org/members/:id",
+			"acme",
+			"1",
+			bobHeaders
+		) by Visitor
+		expect refused is RawError(403, _, _)
+		let still <- Memberships(1).list()
+		expect still == ["acme"]
+		// The owner can't be removed even by themselves.
+		let stays <- account.DELETE(
+			"/account/orgs/:org/members/:id",
+			"acme",
+			"1",
+			annHeaders
+		) by Visitor
+		expect stays is RawError(_, _, _)
+		let owner <- Organisation("acme").roleOf(1)
+		expect owner is Some(_)
+		let kept <- Memberships(1).list()
+		expect kept == ["acme"]
+	}
+
+	case "an operator's claim for an owner indexes the owner, not the operator" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"bf044edd3bd826f36317a968e1a05c711df05d28cd49f31bd3583068fdc0c6ea\",\"organisations\":[],\"can\":[\"operate\"]}]"))
+		stub Secrets.get(_) returns None
+		stub Fetch.send(_) returns Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":3,\"login\":\"cy\"}" })
+		let operatorHeaders = RequestHeaders.of(["Authorization: Bearer bynk_operator-test"])
+		let claimed <- account.POST(
+			"/account/orgs/:org",
+			"npm",
+			ClaimRequest {
+				block: true,
+				owner: Some("cy"),
+			},
+			operatorHeaders
+		) by Visitor
+		expect claimed is Created(c) && c.owner == "cy"
+		let cys <- Memberships(3).list()
+		expect cys == ["npm"]
+		let cy <- Accounts.signIn(GitHubUser { id: 3, login: "cy" })
+		let listed <- account.GET(
+			"/account/orgs",
+			RequestHeaders.of(["Authorization: Bearer ".concat(cy.token)])
+		) by Visitor
+		expect listed == Ok([OrgSummary { name: "npm", role: "owner", blocked: true }])
+		// The operator isn't a person: no list, as no token.
+		let refused <- account.GET("/account/orgs", operatorHeaders) by Visitor
+		let nobody <- account.GET("/account/orgs", RequestHeaders.empty()) by Visitor
+		expect refused == nobody
+		expect refused is RawError(401, body, _)
+			&& body == problem("unauthorised", "sign in first: POST /account/login")
+	}
+
+	case "GET /account/orgs is 401 for no token, a malformed or unknown one, a publish token and a signed-out session" {
+		stub Secrets.get(_) returns None
+		let none <- account.GET("/account/orgs", RequestHeaders.empty()) by Visitor
+		expect none is RawError(401, _, _)
+		let malformed <- account.GET(
+			"/account/orgs",
+			RequestHeaders.of(["Authorization: Bearer bynka_"])
+		) by Visitor
+		expect malformed is RawError(401, _, _)
+		let publish <- account.GET(
+			"/account/orgs",
+			RequestHeaders.of(["Authorization: Bearer bynk_00ff"])
+		) by Visitor
+		expect publish is RawError(401, _, _)
+		let session <- Accounts.signIn(GitHubUser { id: 1, login: "ann" })
+		let bearer = RequestHeaders.of(["Authorization: Bearer ".concat(session.token)])
+		let _ <- account.DELETE("/account/session", bearer) by Visitor
+		let out <- account.GET("/account/orgs", bearer) by Visitor
+		expect out is RawError(401, _, _)
+	}
+
 	case "the account API needs a session" {
 		let r <- account.GET("/account/orgs/:org", "acme", RequestHeaders.empty()) by Visitor
 		expect r is RawError(401, _, _)

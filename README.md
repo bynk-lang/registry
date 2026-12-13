@@ -287,6 +287,7 @@ curl -X POST https://<registry>/account/orgs/acme/tokens -H "authorization: Bear
 | `DELETE /account/session` | the session | sign out |
 | `GET /account/me` | the session | who is signed in: `{"id", "login", "expiresAt"}` (`expiresAt` in epoch milliseconds, as at sign-in). `401` for no token, a malformed or unknown one, a lapsed or signed-out session and an operator token: it is about people, and doesn't say what kind of token it was given. Never echoes the token; `no-store` |
 | `POST /account/orgs/<org>` `{"block", "owner"?}` | a person; an operator for someone (`owner`) | claim a free name; `block: true` holds it without publishing |
+| `GET /account/orgs` | the session | the organisations the person owns or belongs to: `[{"name", "role": "owner" \| "member", "blocked"}]`, by name. An operator token, as no token, is `401` |
 | `GET /account/orgs/<org>` | members | the owner, members, whether it is blocked, and its tokens (never the tokens themselves) |
 | `PUT /account/orgs/<org>/blocked` `{"blocked"}` | the owner | block or unblock |
 | `PUT /account/orgs/<org>/members/<login>` | the owner | add a member (stored by GitHub's numeric id) |
@@ -313,6 +314,20 @@ the build-time variable `APP_ORIGINS` in `bynk.toml`: production allows
 refuses with credentials. A preflight is answered before the account limit, so
 it doesn't use up the 60 a minute. The publish API and the operator routes
 stay same-origin.
+
+**A person's organisations.** `GET /account/orgs` reads a per-person index (the
+`Memberships` agent, keyed by GitHub id), because agents can't be listed. It is
+derived from the organisations, so it isn't exported; a restore rebuilds the
+restored organisation's entries. Each entry is written *before* the membership
+it announces (a claim, an added member) and removed *after* the membership it
+retracts (a removed member), so a failure part-way leaves an extra entry, never
+a missing one. The list asks each organisation for the person's role, so an
+extra entry shows nothing: a removed member, or a name the person never held,
+isn't listed. A **blocked** organisation is listed, flagged `"blocked": true`,
+to its members only, the rule `GET /account/orgs/<org>` follows. Only the
+owner's request indexes a member, and a claim of a name someone else holds
+indexes nothing. Backfilling the index for organisations that predate it is a
+separate step (#34).
 
 **Names.** An organisation follows the manifest rule. A short list is reserved
 (`bynk` and `bynk-*`, `cloudflare`, `workers`, `npm`, `node`, `deno` and
@@ -526,8 +541,10 @@ curl -X PUT https://<registry>/_operator/orgs/acme -H "authorization: Bearer $OP
 #   409 claimed — the name is held otherwise, and a restore never overwrites
 ```
 
-It restores the owner, members, block and trusted publishers, and lists the
-name for the next export. Members mint new publish tokens: none were exported.
+It restores the owner, members, block and trusted publishers, lists the
+name for the next export, and rebuilds the owner's and members' entries in the
+list of their organisations (below). Members mint new publish tokens: none were
+exported.
 
 **The backup is never pruned.** An object deleted from the store stays in the
 backup, and a restore brings back everything the backup has ever held.

@@ -455,6 +455,14 @@ service operator from http {
 							}
 						))
 						let _ <- Directory(DirectoryKey).add(org)
+						// The people's index is derived, so it isn't exported: a
+						// restore rebuilds this organisation's entries, owner and
+						// members, and repeating it finishes an interrupted one.
+						let _ <- match body.owner {
+							Some(o) => Memberships(o.id).add(org),
+							None => Effect.pure(()),
+						}
+						let _ <- body.members.forEach((m) => Memberships(m.id).add(org))
 						if restored == RestoredNow {
 							Created(Acknowledged { ok: true })
 						} else {

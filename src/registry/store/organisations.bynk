@@ -46,6 +46,16 @@ type OrgView = {
 }
 
 ---
+One organisation in a person's list (`GET /account/orgs`): its name, their
+role in it, and whether its name is blocked.
+---
+type OrgSummary = {
+	name: String,
+	role: String,
+	blocked: Bool,
+}
+
+---
 An organisation, as the export (R5.2) keeps it.
 ---
 type OrgExport = {
@@ -166,6 +176,15 @@ agent Organisation {
 		}
 		blocked := block
 		Done
+	}
+
+	---
+	Whether `who` may manage the organisation (its owner, or an operator),
+	without changing anything: checked before a member is indexed, so a
+	refused `addMember` plants nothing in anyone's list.
+	---
+	on call mayManage(who: Principal) -> Effect[Changed] {
+		ownerCheck(owner, who)
 	}
 
 	on call addMember(who: Principal, member: GitHubUser) -> Effect[Changed] {
@@ -292,6 +311,42 @@ agent Organisation {
 		trusted.keys.collect()
 	}
 
+	---
+	The listing of this organisation for the person with GitHub id `id`
+	(name, their role, whether it is blocked): as little as the list of
+	their organisations needs (`view` also loads every token and trusted
+	publisher). `None` unless `view` would show them the organisation, so a
+	removed member, a stranger and an unclaimed name all read the same. A
+	blocked organisation is shown to its members, as `view` shows it, and to
+	no one else.
+	---
+	on call roleOf(id: Int) -> Effect[Option[OrgSummary]] {
+		let isMember <- members.contains(id)
+		let Some(o) = owner else { None }
+		if !isMember {
+			None
+		} else {
+			Some(OrgSummary {
+				name: self.name,
+				role: if o.id == id { "owner" } else { "member" },
+				blocked: blocked,
+			})
+		}
+	}
+
+	---
+	Whether the name is claimed, and not by `id` nor with `id` as a member:
+	a claim by `id` is certain to be refused (claims are permanent), so it
+	needs no index entry.
+	---
+	on call heldByOthers(id: Int) -> Effect[Bool] {
+		let isMember <- members.contains(id)
+		match owner {
+			Some(o) => Effect.pure(o.id != id && !isMember),
+			None => Effect.pure(false),
+		}
+	}
+
 	on call view(who: Principal) -> Effect[Option[OrgView]] {
 		let isMember <- match who {
 			Person(u) => members.contains(u.id),
@@ -366,5 +421,36 @@ fn memberCheck(owner: Option[GitHubUser], isMember: Bool, who: Principal) -> Cha
 			Operator => Done,
 			Person(_) => if isMember { Done } else { NotMember },
 		},
+	}
+}
+
+---
+The organisations a person owns or belongs to, by GitHub id: an index derived
+from the organisations, never exported, rebuilt by a restore. An entry is
+written before the membership it announces and removed after the membership it
+retracts, so a failure leaves an extra entry, never a missing one; the list
+route asks each organisation (`roleOf`), so an extra entry shows nothing.
+---
+agent Memberships {
+	key user: Int
+
+	store orgs: Cell[List[String]] = []
+
+	on call add(org: String) -> Effect[()] {
+		let _ <- orgs.update((ns: List[String]) => if ns.any((n) => n == org) {
+			ns
+		} else {
+			ns.append(org)
+		})
+		Effect.pure(())
+	}
+
+	on call remove(org: String) -> Effect[()] {
+		let _ <- orgs.update((ns: List[String]) => ns.filter((n) => n != org))
+		Effect.pure(())
+	}
+
+	on call list() -> Effect[List[String]] {
+		orgs
 	}
 }
