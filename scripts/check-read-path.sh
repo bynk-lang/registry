@@ -91,6 +91,13 @@ for path in config.json conformance-fixture/hello "dl/sha256/$hex"; do
   vary="$(header vary -H "origin: $page" "$url/$path")"
   [[ "${vary,,}" != *origin* ]] || fail "/$path varies on origin ($vary), which the edge cache can't key on"
 done
+# The edge keys by URL alone and the CLI sends no `Origin`, so a copy cached
+# from a CLI fetch must carry the grant too, or browsers would be refused until
+# it expired (a year, for an archive).
+for path in config.json conformance-fixture/hello "dl/sha256/$hex"; do
+  [[ "$(header access-control-allow-origin "$url/$path")" == "*" ]] ||
+    fail "/$path, fetched with no Origin (as the CLI does), carries no \`*\` grant for the edge to cache"
+done
 [[ "$(status -X OPTIONS -H "origin: $page" -H 'access-control-request-method: GET' "$url/config.json")" == 204 ]] ||
   fail "a preflight for config.json isn't 204"
 [[ "$(header access-control-allow-origin -X OPTIONS -H "origin: $page" -H 'access-control-request-method: GET' "$url/config.json")" == "*" ]] ||
