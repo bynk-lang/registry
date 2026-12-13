@@ -1377,10 +1377,11 @@ provides Claimants = GitHubClaimants given GitHub {
 
 ---
 A `502` for a lookup GitHub couldn't answer: GitHub's fault, not the
-request's, so a client may try again.
+request's, so a client may try again. The same `github` code as a sign-in
+GitHub fails.
 ---
 fn githubUnavailable[T](why: String) -> HttpResult[T] {
-	RawError(BadGateway, problem("github_unavailable", why), "application/json")
+	RawError(BadGateway, problem("github", why), "application/json")
 }
 
 fn signInFirst[T]() -> HttpResult[T] {

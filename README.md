@@ -111,7 +111,8 @@ the Worker:
 |---|---|---|
 | `GET /config.json`, `GET /<org>/<package>` | `public, max-age=60` | a weak `ETag`; a matching `If-None-Match` is `304` |
 | `GET /dl/sha256/<hex>` | `public, max-age=31536000, immutable` | the strong `ETag` `"<hex>"`, whatever the archive's size |
-| anything else (every `404`, a fault, `/_status/export`, the account API) | `no-store` | — |
+| any other `GET` (every `404`, a fault, `/_status/export`, the account API) | `no-store` | — |
+| any other method (`PUT`, `POST`, `DELETE`) | none: such an answer is never cached | — |
 
 - **60 seconds is the bound on a stale read.** `config.json` and the index
   files change in place: a delegation or a revocation, a yank, a withdrawal.
@@ -205,7 +206,7 @@ on the first call; a line there that doesn't parse is refused, never dropped.
 | `GITHUB_CLIENT_ID` | The registry's GitHub OAuth app (see "Accounts") |
 | `GITHUB_BASE`, `GITHUB_API_BASE` | GitHub's sign-in and API origins; default `https://github.com` and `https://api.github.com` (tests point them at a fake) |
 | `REGISTRY_OIDC_TRUST` | Optional, never in production: another OIDC issuer for the `Workload` actor (see "Trusted publishing") |
-| `GITHUB_API_TOKEN` | A GitHub token for looking users and repositories up (a fine-grained token with no permissions is enough). Optional for `bynk dev`; needed in a deployment, where GitHub refuses anonymous lookups from Cloudflare's shared addresses, which breaks an operator's claim and registering a trusted publisher |
+| `GITHUB_API_TOKEN` | A GitHub token for looking users and repositories up (a fine-grained token with no permissions is enough). Optional for `bynk dev`; needed in a deployment, where GitHub refuses anonymous lookups from Cloudflare's shared addresses. A missing or bad token shows as `502 github` on adding a member, an operator's claim and registering a trusted publisher, not as a missing name |
 | `REGISTRY_QUOTAS` | Optional: raised storage quotas, as JSON `[{"org", "bytes"}]`; an organisation not listed has 1 GiB (see "Limits") |
 
 **The root key never reaches the service.** Before every signature the service
@@ -279,6 +280,14 @@ curl -X POST https://<registry>/account/orgs/acme/tokens -H "authorization: Bear
 | `POST /account/orgs/<org>/tokens` `{"can", "days", "note"}` | members | mint a publish token for 1 to 365 days |
 | `DELETE /account/orgs/<org>/tokens/<id>` | the owner; the member who minted it | revoke it |
 
+**When GitHub fails.** Adding a member, an operator's claim with `owner` and
+registering a trusted publisher ask GitHub who or what a name is. Only GitHub's
+`404` means there's no such name: `404 not_found` for a member, `400
+bad_request` for a claim or a publisher. If GitHub can't be reached, answers
+any other status (a `5xx`, a rate limit, a bad `GITHUB_API_TOKEN`) or answers
+something unreadable, the request is `502 github`, as a sign-in GitHub fails
+is. Nothing is added, claimed or registered, so it is safe to retry.
+
 **Names.** An organisation follows the manifest rule. A short list is reserved
 (`bynk` and `bynk-*`, `cloudflare`, `workers`, `npm`, `node`, `deno` and
 impersonations of them; `registry.paths.isReserved`); ask the operators for
@@ -317,7 +326,8 @@ curl -X POST https://<registry>/account/orgs/acme/trusted -H "authorization: Bea
 
 The repository is stored by **GitHub's numeric id**, which is what an exchange
 matches, so a repository renamed, deleted and recreated, or transferred, doesn't
-inherit the trust. `DELETE /account/orgs/<org>/trusted/<id>` removes one (the
+inherit the trust. A repository GitHub doesn't have is `400`; GitHub failing
+to answer is `502 github`, and nothing is registered (see "When GitHub fails"). `DELETE /account/orgs/<org>/trusted/<id>` removes one (the
 publish tokens it already minted run out within 15 minutes); the organisation's
 view lists them. When several publishers match a job, one bound to its
 environment is used before one that takes any. Each OIDC token is exchanged

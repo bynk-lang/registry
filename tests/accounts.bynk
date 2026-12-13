@@ -399,7 +399,7 @@ suite registry.store {
 			bearer
 		) by Visitor
 		expect failed is RawError(502, body, _)
-			&& body == problem("github_unavailable", "GitHub couldn't look up `bob` (500)")
+			&& body == problem("github", "GitHub couldn't look up `bob` (500)")
 		let limited <- account.PUT(
 			"/account/orgs/:org/members/:login",
 			"acme",

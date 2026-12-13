@@ -699,7 +699,7 @@ suite registry.store {
 		let operatorToken = RequestHeaders.of(["Authorization: Bearer op"])
 		let down <- account.POST("/account/orgs/:org", "npm", claim, operatorToken) by Visitor
 		expect down is RawError(502, body, _)
-			&& body == problem("github_unavailable", "GitHub couldn't look up `cy` (500)")
+			&& body == problem("github", "GitHub couldn't look up `cy` (500)")
 		let nobody <- account.POST("/account/orgs/:org", "npm", claim, operatorToken) by Visitor
 		expect nobody is RawError(400, _, _)
 		let held <- Organisation("npm").view(Operator)

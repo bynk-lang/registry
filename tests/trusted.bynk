@@ -276,7 +276,7 @@ suite registry.store {
 		}
 		let down <- trusted.POST("/account/orgs/:org/trusted", "acme", request, bearer) by Visitor
 		expect down is RawError(502, body, _)
-			&& body == problem("github_unavailable", "GitHub couldn't look up `acme/money` (503)")
+			&& body == problem("github", "GitHub couldn't look up `acme/money` (503)")
 		let missing <- trusted.POST(
 			"/account/orgs/:org/trusted",
 			"acme",
@@ -285,7 +285,7 @@ suite registry.store {
 		) by Visitor
 		expect missing is RawError(400, body, _)
 			&& body == problem("bad_request", "GitHub has no repository `acme/money`")
-		let indexed <- TrustedRepository("4242").list()
-		expect indexed == []
+		let seen <- Organisation("acme").view(Person(ann))
+		expect seen is Some(view) && view.trusted == []
 	}
 }
