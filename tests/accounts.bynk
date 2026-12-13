@@ -108,7 +108,7 @@ suite registry.store {
 			revoked: false,
 		})
 		let ok <- PublishToken("d1").check("acme", "publish", Instant.fromEpochMillis(500))
-		expect ok is Allowed
+		expect ok is Allowed(_)
 		let yank <- PublishToken("d1").check("acme", "yank", Instant.fromEpochMillis(500))
 		expect yank is CantDo
 		let other <- PublishToken("d1").check("globex", "publish", Instant.fromEpochMillis(500))
@@ -726,7 +726,7 @@ suite registry.store {
 			login: "ann",
 		}
 		let _ <- Organisation("acme").claim(ann, false, None)
-		let minted <- Accounts.mint(Person(ann), "acme", ["publish"], 30.days, "ci")
+		let minted <- Accounts.mint(Person(ann), "acme", ["publish"], 30.days, "ci", None)
 		match minted {
 			Ok(m) => {
 				let bearer = RequestHeaders.of(["Authorization: Bearer ".concat(m.token)])
@@ -772,7 +772,7 @@ suite registry.store {
 			login: "ann",
 		}
 		let _ <- Organisation("held").claim(ann, true, None)
-		let minted <- Accounts.mint(Person(ann), "held", ["publish"], 30.days, "")
+		let minted <- Accounts.mint(Person(ann), "held", ["publish"], 30.days, "", None)
 		match minted {
 			Ok(m) => {
 				let r <- api.PUT(
@@ -803,7 +803,7 @@ suite registry.store {
 			login: "bob",
 		}
 		let _ <- Organisation("acme").claim(ann, false, None)
-		let minted <- Accounts.mint(Person(bob), "acme", ["publish"], 30.days, "")
+		let minted <- Accounts.mint(Person(bob), "acme", ["publish"], 30.days, "", None)
 		expect minted is Err(NotMember)
 	}
 
@@ -819,7 +819,7 @@ suite registry.store {
 		}
 		let _ <- Organisation("acme").claim(ann, false, None)
 		let _ <- Organisation("acme").addMember(Person(ann), bob)
-		let minted <- Accounts.mint(Person(bob), "acme", ["publish"], 30.days, "")
+		let minted <- Accounts.mint(Person(bob), "acme", ["publish"], 30.days, "", None)
 		match minted {
 			Ok(m) => {
 				let bearer = RequestHeaders.of(["Authorization: Bearer ".concat(m.token)])

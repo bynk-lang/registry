@@ -299,7 +299,8 @@ provides TrustedPublishing = AgentTrustedPublishing given GitHub, Accounts, Rand
 										org,
 										entry.can,
 										ExchangedLasts,
-										"trusted: \(claims.repository)@\(claims.ref)"
+										"trusted: \(claims.repository)@\(claims.ref)",
+										Some(claims.repository)
 									)
 									Effect.pure(match minted {
 										Ok(m) => Issued(m),

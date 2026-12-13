@@ -476,8 +476,24 @@ python3 - "$(curl -s "$meta")" "$meta_doc" <<'PY' || fail "a publish after the u
 import json, sys
 now, before = json.loads(sys.argv[1])["versions"], json.loads(sys.argv[2])["versions"]
 assert now["0.3.0"]["approximate"] is False and isinstance(now["0.3.0"]["at"], int), now
+# The token that published it was minted by a member before the upgrade: its grant
+# has no publisher, and the version records none (design, decision 7).
+assert now["0.3.0"]["by"] is None, now["0.3.0"]
 for version, v in before.items():
     assert now[version] == v, (version, now[version], v)
+PY
+# A token minted after the upgrade carries its publisher: a member of the
+# organisation, from the grant, and nothing that identifies the person. The one
+# minted before it still records none.
+fresh="$(field "$(expect 201 POST "$route/account/orgs/$org/tokens" "$bob" '{"can":["publish"],"days":7,"note":"trusted publisher: evil/repo"}')" token)"
+put_version "$fresh" "$org" 0.3.1
+python3 - "$(curl -s "$meta")" "$fresh" "$org" <<'PY' || fail "a publish after the upgrade by a new token isn't attributed to a member, or the old grant's now is: $(curl -s "$meta")"
+import hashlib, json, sys
+text, token, org = sys.argv[1], sys.argv[2], sys.argv[3]
+v = json.loads(text)["versions"]
+assert v["0.3.1"]["by"] == {"kind": "member", "org": org}, v["0.3.1"]
+assert v["0.3.0"]["by"] is None and v["0.2.0"]["by"] is None, v
+assert "evil" not in text and token not in text and hashlib.sha256(token.encode()).hexdigest() not in text, text
 PY
 # A repeat of the takedown the older tree logged is still 409 with the catalogue
 # served: its record says `none`, which is done.

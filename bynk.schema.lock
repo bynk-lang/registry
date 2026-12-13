@@ -923,7 +923,7 @@ path = "published[].yankedAt?"
 type = "Int"
 
 [agents."registry.store.PublishToken"]
-version = 2
+version = 3
 floor = 1
 
 [[agents."registry.store.PublishToken".shapes]]
@@ -981,6 +981,69 @@ type = "Option"
 [[agents."registry.store.PublishToken".shapes.fields.paths]]
 path = "grant?"
 type = "{}"
+
+[[agents."registry.store.PublishToken".shapes.fields.paths]]
+path = "grant?.can"
+type = "List"
+
+[[agents."registry.store.PublishToken".shapes.fields.paths]]
+path = "grant?.can[]"
+type = "String"
+
+[[agents."registry.store.PublishToken".shapes.fields.paths]]
+path = "grant?.expiresAt"
+type = "Instant"
+
+[[agents."registry.store.PublishToken".shapes.fields.paths]]
+path = "grant?.org"
+type = "String"
+
+[[agents."registry.store.PublishToken".shapes.fields.paths]]
+path = "grant?.revoked"
+type = "Bool"
+
+[[agents."registry.store.PublishToken".shapes]]
+version = 3
+additive = true
+
+[[agents."registry.store.PublishToken".shapes.fields]]
+name = "grant"
+kind = "Cell"
+type = "Option[{by: Option[|Member|OperatorToken|Trusted(repository: String)], can: List[String], expiresAt: Instant, org: String, revoked: Bool}]"
+refinement = "Option[{by: Option[|Member|OperatorToken|Trusted(repository: String)], can: List[String], expiresAt: Instant, org: String, revoked: Bool}]"
+
+[[agents."registry.store.PublishToken".shapes.fields.paths]]
+path = "grant"
+type = "Option"
+
+[[agents."registry.store.PublishToken".shapes.fields.paths]]
+path = "grant?"
+type = "{}"
+
+[[agents."registry.store.PublishToken".shapes.fields.paths]]
+path = "grant?.by"
+type = "Option"
+default = true
+
+[[agents."registry.store.PublishToken".shapes.fields.paths]]
+path = "grant?.by?"
+type = "|"
+
+[[agents."registry.store.PublishToken".shapes.fields.paths]]
+path = "grant?.by?|Member"
+type = "variant"
+
+[[agents."registry.store.PublishToken".shapes.fields.paths]]
+path = "grant?.by?|OperatorToken"
+type = "variant"
+
+[[agents."registry.store.PublishToken".shapes.fields.paths]]
+path = "grant?.by?|Trusted"
+type = "variant"
+
+[[agents."registry.store.PublishToken".shapes.fields.paths]]
+path = "grant?.by?|Trusted.repository"
+type = "String"
 
 [[agents."registry.store.PublishToken".shapes.fields.paths]]
 path = "grant?.can"

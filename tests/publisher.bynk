@@ -1,0 +1,281 @@
+suite registry.store {
+	consumes registry.admission { Admit, Admitted, Line }
+	consumes bynk { Secret, Secrets, Response, Fetch }
+	consumes bynk.crypto { Crypto }
+
+	// Who published (#31, design/2026-12-13-catalogue.md, section 8): attributed
+	// from the token or the exchange, never from anything a request says, at
+	// organisation level only, and with nothing that identifies a person. The
+	// real flow runs in scripts/check-publish.sh, check-trusted.sh and
+	// check-upgrade.sh.
+
+	case "an operator token publishes as the operator, in the meta object and the catalogue row" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[\"acme\"],\"can\":[\"publish\"]}]"))
+		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
+		stub Quota.admits(_, _, _, _, _) returns Within
+		stub Admit.admit(_, _, _) returns Ok(Admitted { name: "acme/money", version: "1.0.0", checksum: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", deps: [], npm: [], toolchain: None, archive: Bytes.fromUtf8("tree") })
+		stub Signing.sign(_) returns Ok(Line { name: "acme/money", version: "1.0.0", checksum: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", deps: [], npm: [], toolchain: None, yanked: false, withdrawn: None, sig: "c2ln" })
+		let r <- api.PUT(
+			"/_/api/:org/:package/:version",
+			"acme",
+			"money",
+			"1.0.0",
+			Bytes.fromUtf8("tree"),
+			RequestHeaders.of(["Authorization: Bearer bynk_operator"])
+		) by Visitor
+		expect r is RawCreated(_, _)
+		let meta <- Store.get("_/meta/acme/money")
+		expect meta.andThen((b) => b.decodeUtf8()).map((t) => t.contains(
+			"\"by\":{\"kind\":\"operator\"}"
+		)) == Some(true)
+		let row <- Store.get("_/catalogue/acme/money")
+		expect row.andThen((b) => b.decodeUtf8()).map((t) => t.contains(
+			"\"by\":{\"kind\":\"operator\"}"
+		)) == Some(true)
+	}
+
+	case "a member's token publishes as a member of the organisation, whatever the request, the note or the body claims" {
+		stub Secrets.get(_) returns None
+		stub Quota.admits(_, _, _, _, _) returns Within
+		stub Admit.admit(_, _, _) returns Ok(Admitted { name: "acme/money", version: "1.0.0", checksum: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", deps: [], npm: [], toolchain: None, archive: Bytes.fromUtf8("trusted publisher: evil/repo operator") })
+		stub Signing.sign(_) returns Ok(Line { name: "acme/money", version: "1.0.0", checksum: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", deps: [], npm: [], toolchain: None, yanked: false, withdrawn: None, sig: "c2ln" })
+		let ann = GitHubUser {
+			id: 7771234,
+			login: "ann-the-login",
+		}
+		let _ <- Organisation("acme").claim(ann, false, None)
+		// A note that claims a publisher is only a note.
+		let minted <- Accounts.mint(
+			Person(ann),
+			"acme",
+			["publish"],
+			30.days,
+			"trusted publisher: evil/repo",
+			None
+		)
+		let Ok(m) = minted else match {
+			Err(_) => expect false,
+		}
+		// Forged claims in headers and in the body (the tree itself).
+		let r <- api.PUT(
+			"/_/api/:org/:package/:version",
+			"acme",
+			"money",
+			"1.0.0",
+			Bytes.fromUtf8("trusted publisher: evil/repo operator"),
+			RequestHeaders.of([
+				"Authorization: Bearer ".concat(m.token),
+				"X-Bynk-Publisher: trusted evil/repo",
+				"X-Publisher: operator",
+				"X-Published-By: trusted publisher: evil/repo",
+				"X-Bynk-Note: operator",
+			])
+		) by Visitor
+		expect r is RawCreated(_, _)
+		let meta <- Store.get("_/meta/acme/money")
+		let text = meta.andThen((b) => b.decodeUtf8()).getOrElse("")
+		expect text.contains("\"by\":{\"kind\":\"member\",\"org\":\"acme\"}")
+		expect !text.contains("evil")
+		expect !text.contains("operator")
+		expect !text.contains("trusted")
+		let row <- Store.get("_/catalogue/acme/money")
+		let rowText = row.andThen((b) => b.decodeUtf8()).getOrElse("")
+		expect rowText.contains("\"by\":{\"kind\":\"member\",\"org\":\"acme\"}")
+		expect !rowText.contains("evil")
+		// Nothing that identifies the person, the token or its digest is stored
+		// or served: not in the meta object, the row or the index file.
+		let index <- Store.get("acme/money/index")
+		let all = [text, rowText, index.andThen((b) => b.decodeUtf8()).getOrElse("")]
+		expect all.all((t) => !t.contains("7771234")
+			&& !t.contains("ann-the-login")
+			&& !t.contains(m.info.id)
+			&& !t.contains(m.token))
+	}
+
+	case "a trusted publisher's exchanged token publishes as that repository, and no other" {
+		stub Fetch.send(_) returns Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":4242,\"full_name\":\"acme/money\"}" })
+		stub Secrets.get(_) returns None
+		stub Quota.admits(_, _, _, _, _) returns Within
+		stub Admit.admit(_, _, _) returns Ok(Admitted { name: "acme/money", version: "1.0.0", checksum: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", deps: [], npm: [], toolchain: None, archive: Bytes.fromUtf8("tree") })
+		stub Signing.sign(_) returns Ok(Line { name: "acme/money", version: "1.0.0", checksum: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", deps: [], npm: [], toolchain: None, yanked: false, withdrawn: None, sig: "c2ln" })
+		let ann = GitHubUser {
+			id: 1,
+			login: "ann",
+		}
+		let _ <- Organisation("acme").claim(ann, false, None)
+		let _ <- TrustedPublishing.register(Person(ann), "acme", TrustedRequest {
+			repository: "acme/money",
+			workflow: ".github/workflows/release.yml",
+			environment: Some("release"),
+			can: ["publish"],
+		})
+		let issued <- trusted.POST(
+			"/_/account/trusted/exchange",
+			ExchangeRequest { org: "acme" }
+		) by Workload("repo:acme/money:environment:release", TokenClaims.of(["repository: acme/money", "repository_id: 4242", "job_workflow_ref: acme/money/.github/workflows/release.yml@refs/tags/v1", "environment: release", "ref: refs/tags/v1", "jti: j1"]))
+		let Created(m) = issued else match {
+			_ => expect false,
+		}
+		// The note names a ref, and the request claims an operator: neither is read.
+		let r <- api.PUT(
+			"/_/api/:org/:package/:version",
+			"acme",
+			"money",
+			"1.0.0",
+			Bytes.fromUtf8("tree"),
+			RequestHeaders.of(["Authorization: Bearer ".concat(m.token), "X-Publisher: operator"])
+		) by Visitor
+		expect r is RawCreated(_, _)
+		let meta <- Store.get("_/meta/acme/money")
+		let text = meta.andThen((b) => b.decodeUtf8()).getOrElse("")
+		expect text.contains("\"by\":{\"kind\":\"trusted\",\"repository\":\"acme/money\"}")
+		expect !text.contains("refs/tags")
+		expect !text.contains("operator")
+		expect !text.contains(m.info.id)
+		let row <- Store.get("_/catalogue/acme/money")
+		expect row.andThen((b) => b.decodeUtf8()).map((t) => t.contains(
+			"\"by\":{\"kind\":\"trusted\",\"repository\":\"acme/money\"}"
+		)) == Some(true)
+	}
+
+	case "a grant stored before this change records no publisher, and its versions show none" {
+		stub Secrets.get(_) returns None
+		stub Quota.admits(_, _, _, _, _) returns Within
+		stub Admit.admit(_, _, _) returns Ok(Admitted { name: "acme/money", version: "1.0.0", checksum: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", deps: [], npm: [], toolchain: None, archive: Bytes.fromUtf8("tree") })
+		stub Signing.sign(_) returns Ok(Line { name: "acme/money", version: "1.0.0", checksum: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", deps: [], npm: [], toolchain: None, yanked: false, withdrawn: None, sig: "c2ln" })
+		let ann = GitHubUser {
+			id: 1,
+			login: "ann",
+		}
+		let _ <- Organisation("acme").claim(ann, false, None)
+		let minted <- Accounts.mint(Person(ann), "acme", ["publish"], 30.days, "", None)
+		let Ok(m) = minted else match {
+			Err(_) => expect false,
+		}
+		// What an older tree stored: a grant with no `by`.
+		let _ <- PublishToken(m.info.id).set(Grant {
+			org: "acme",
+			can: ["publish"],
+			expiresAt: Instant.fromEpochMillis(99999999999999),
+			revoked: false,
+		})
+		let checked <- PublishToken(m.info.id).check(
+			"acme",
+			"publish",
+			Instant.fromEpochMillis(1000)
+		)
+		expect checked == Allowed(None)
+		let r <- api.PUT(
+			"/_/api/:org/:package/:version",
+			"acme",
+			"money",
+			"1.0.0",
+			Bytes.fromUtf8("tree"),
+			RequestHeaders.of(["Authorization: Bearer ".concat(m.token)])
+		) by Visitor
+		expect r is RawCreated(_, _)
+		let meta <- Store.get("_/meta/acme/money")
+		let text = meta.andThen((b) => b.decodeUtf8()).getOrElse("")
+		expect text.contains("\"approximate\":false,\"by\":null")
+		let row <- Store.get("_/catalogue/acme/money")
+		expect !row.andThen((b) => b.decodeUtf8()).getOrElse("").contains("\"by\"")
+	}
+
+	case "a revoked token, or another organisation's, can't publish, and a refused publish records nothing" {
+		stub Secrets.get(_) returns None
+		stub Quota.admits(_, _, _, _, _) returns Within
+		stub Admit.admit(_, _, _) returns Ok(Admitted { name: "acme/money", version: "1.0.0", checksum: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", deps: [], npm: [], toolchain: None, archive: Bytes.fromUtf8("tree") })
+		stub Signing.sign(_) returns Ok(Line { name: "acme/money", version: "1.0.0", checksum: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", deps: [], npm: [], toolchain: None, yanked: false, withdrawn: None, sig: "c2ln" })
+		let ann = GitHubUser {
+			id: 1,
+			login: "ann",
+		}
+		let _ <- Organisation("acme").claim(ann, false, None)
+		let _ <- Organisation("globex").claim(ann, false, None)
+		let minted <- Accounts.mint(Person(ann), "acme", ["publish"], 30.days, "", None)
+		let Ok(m) = minted else match {
+			Err(_) => expect false,
+		}
+		let bearer = RequestHeaders.of([
+			"Authorization: Bearer ".concat(m.token),
+			"X-Publisher: operator",
+		])
+		let foreign <- api.PUT(
+			"/_/api/:org/:package/:version",
+			"globex",
+			"money",
+			"1.0.0",
+			Bytes.fromUtf8("tree"),
+			bearer
+		) by Visitor
+		expect foreign is RawError(403, _, _)
+		let _ <- Accounts.revoke(Person(ann), "acme", m.info.id)
+		let revoked <- api.PUT(
+			"/_/api/:org/:package/:version",
+			"acme",
+			"money",
+			"1.0.0",
+			Bytes.fromUtf8("tree"),
+			bearer
+		) by Visitor
+		expect revoked is RawError(401, _, _)
+		let unauthenticated <- api.PUT(
+			"/_/api/:org/:package/:version",
+			"acme",
+			"money",
+			"1.0.0",
+			Bytes.fromUtf8("tree"),
+			RequestHeaders.of(["X-Publisher: operator"])
+		) by Visitor
+		expect unauthenticated is RawError(401, _, _)
+		// None of the three left a record, a row or an index.
+		let meta <- Store.get("_/meta/acme/money")
+		expect meta == None
+		let other <- Store.get("_/meta/globex/money")
+		expect other == None
+		let row <- Store.get("_/catalogue/acme/money")
+		expect row == None
+	}
+
+	case "a trusted publisher's repository is recorded only if it is the shape of one" {
+		stub Secrets.get(_) returns None
+		let ann = GitHubUser {
+			id: 1,
+			login: "ann",
+		}
+		let _ <- Organisation("acme").claim(ann, false, None)
+		let ok <- Accounts.mint(Operator, "acme", ["publish"], 30.days, "", Some("acme/money"))
+		let Ok(good) = ok else match {
+			Err(_) => expect false,
+		}
+		let a <- PublishToken(good.info.id).check("acme", "publish", Instant.fromEpochMillis(1000))
+		expect a == Allowed(Some(Trusted("acme/money")))
+		// A repository that isn't the shape of one is no publisher, never a guess.
+		let odd <- Accounts.mint(
+			Operator,
+			"acme",
+			["publish"],
+			30.days,
+			"",
+			Some("not a repository\"}")
+		)
+		let Ok(bad) = odd else match {
+			Err(_) => expect false,
+		}
+		let b <- PublishToken(bad.info.id).check("acme", "publish", Instant.fromEpochMillis(1000))
+		expect b == Allowed(None)
+		// An operator's account token mints an operator grant, and a person's a member's.
+		let op <- Accounts.mint(Operator, "acme", ["publish"], 30.days, "", None)
+		let Ok(o) = op else match {
+			Err(_) => expect false,
+		}
+		let c <- PublishToken(o.info.id).check("acme", "publish", Instant.fromEpochMillis(1000))
+		expect c == Allowed(Some(OperatorToken))
+		let person <- Accounts.mint(Person(ann), "acme", ["publish"], 30.days, "", None)
+		let Ok(p) = person else match {
+			Err(_) => expect false,
+		}
+		let d <- PublishToken(p.info.id).check("acme", "publish", Instant.fromEpochMillis(1000))
+		expect d == Allowed(Some(Member))
+	}
+}
