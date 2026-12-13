@@ -534,6 +534,7 @@ suite registry.store {
 			members: [cal, ann],
 			blocked: false,
 			trusted: [publisher("zz", "1"), publisher("aa", "2")],
+			github: None,
 		}
 		let r <- operator.PUT(
 			"/_/operator/orgs/:org",
@@ -562,9 +563,9 @@ suite registry.store {
 			id: 2,
 			login: "bob",
 		}
-		let _ <- Organisation("acme").claim(ann, false)
+		let _ <- Organisation("acme").claim(ann, false, None)
 		let _ <- Organisation("acme").addMember(Person(ann), bob)
-		let _ <- Organisation("zed").claim(bob, true)
+		let _ <- Organisation("zed").claim(bob, true, None)
 		let _ <- Directory(DirectoryKey).add("acme")
 		let _ <- Directory(DirectoryKey).add("zed")
 		// An organisation that predates the index: nobody is listed.
@@ -637,7 +638,7 @@ suite registry.store {
 			"o19",
 			"o20",
 		]
-		let _ <- names.traverse((n) => Organisation(n).claim(ann, false))
+		let _ <- names.traverse((n) => Organisation(n).claim(ann, false, None))
 		let _ <- names.traverse((n) => Directory(DirectoryKey).add(n))
 		let headers = RequestHeaders.of(["Authorization: Bearer op"])
 		let first <- operator.POST(
@@ -680,10 +681,10 @@ suite registry.store {
 		}
 		let people = List.range(1, 250).map((n) => GitHubUser { id: n, login: "u\(n)" })
 		// `big` has 249 people (over the budget of 200 on its own); the next two have one each.
-		let _ <- Organisation("big").claim(owner, false)
+		let _ <- Organisation("big").claim(owner, false, None)
 		let _ <- people.traverse((u) => Organisation("big").addMember(Person(owner), u))
-		let _ <- Organisation("small-a").claim(owner, false)
-		let _ <- Organisation("small-b").claim(owner, false)
+		let _ <- Organisation("small-a").claim(owner, false, None)
+		let _ <- Organisation("small-b").claim(owner, false, None)
 		let _ <- ["big", "small-a", "small-b"].traverse((n) => Directory(DirectoryKey).add(n))
 		let headers = RequestHeaders.of(["Authorization: Bearer op"])
 		// The first call takes the big organisation alone, though it is over budget.
@@ -713,7 +714,7 @@ suite registry.store {
 			id: 1,
 			login: "ann",
 		}
-		let _ <- Organisation("acme").claim(ann, false)
+		let _ <- Organisation("acme").claim(ann, false, None)
 		let _ <- Directory(DirectoryKey).add("acme")
 		let none <- operator.POST(
 			"/_/operator/memberships/rebuild",
@@ -756,6 +757,7 @@ suite registry.store {
 			members: [ann, bob],
 			blocked: false,
 			trusted: [publisher],
+			github: None,
 		}
 		let r <- operator.PUT(
 			"/_/operator/orgs/:org",
@@ -794,6 +796,7 @@ suite registry.store {
 				members: [ann],
 				blocked: true,
 				trusted: [],
+				github: None,
 			},
 			RequestHeaders.of(["Authorization: Bearer op"])
 		) by Visitor
@@ -817,6 +820,7 @@ suite registry.store {
 				members: [],
 				blocked: false,
 				trusted: [],
+				github: None,
 			},
 			RequestHeaders.of(["Authorization: Bearer op"])
 		) by Visitor
@@ -835,6 +839,7 @@ suite registry.store {
 				members: [],
 				blocked: false,
 				trusted: [],
+				github: None,
 			},
 			RequestHeaders.of(["Authorization: Bearer op"])
 		) by Visitor

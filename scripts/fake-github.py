@@ -6,6 +6,19 @@ answers an access token for that user. Looking up the user `outage` or the
 repository `conformance-fixture/outage` answers 500, as GitHub does when it is
 down, so the checks can tell an outage from a name GitHub doesn't have.
 
+`GET /user/{id}` answers an account by its numeric id, as GitHub does, with
+its login as it is now. A script bends it through `POST /_fake/<what>` with a
+JSON body naming the account's `id`:
+
+  next      the next device authorisation signs this account in (one of
+            EXTRA, or any), whoever is next in the cycle of three
+  rename    `login`: the account's login from then on, for this endpoint and
+            for later sign-ins; a session already made keeps the login it was
+            made with, which is how a login goes stale
+  outage    `on`: answer 500
+  gone      `on`: answer 404, as for a deleted account
+  mismatch  `as`: answer about that other id
+
     fake-github.py <port-file>
 
 It listens on a free localhost port and writes it to <port-file>.
@@ -20,11 +33,28 @@ USERS = [
     {"id": 102, "login": "bob"},
     {"id": 103, "login": "cy"},
 ]
+# Accounts a script signs in by name with `POST /_fake/next` ({"id": ...}: the
+# next device authorisation signs this one in), without moving the cycle above.
+EXTRA = [
+    {"id": 104, "login": "Dee"},
+    {"id": 105, "login": "7zip"},
+    {"id": 106, "login": "npm"},
+    {"id": 107, "login": "eve"},
+    {"id": 108, "login": "fay"},
+    {"id": 109, "login": "gus"},
+    {"id": 110, "login": "hal"},
+    {"id": 111, "login": "ivy"},
+    {"id": 112, "login": "jay"},
+]
+EVERYONE = USERS + EXTRA
+queued = []  # ids the next device authorisations sign in, first to last
+cycled = [0]  # device authorisations that took the next of USERS
 codes = {}  # device_code -> {"user": ..., "polled": int}
 REPOSITORIES = {
     "conformance-fixture/widgets": 777,
     "conformance-fixture/gadgets": 888,
 }
+faults = {}  # id -> {"outage": bool, "gone": bool, "as": int}
 OUTAGE_USER = "outage"
 OUTAGE_REPOSITORY = "conformance-fixture/outage"
 
@@ -45,14 +75,40 @@ class Fake(BaseHTTPRequestHandler):
         length = int(self.headers.get("content-length") or 0)
         return {k: v[0] for k, v in parse_qs(self.rfile.read(length).decode()).items()}
 
+    def control(self, what):
+        length = int(self.headers.get("content-length") or 0)
+        body = json.loads(self.rfile.read(length) or b"{}")
+        user = next((u for u in EVERYONE if u["id"] == body.get("id")), None)
+        if user is None:
+            return self.answer(404, {"message": "no such fake user"})
+        if what == "next":
+            queued.append(user["id"])
+        elif what == "rename":
+            user["login"] = body["login"]
+        elif what in ("outage", "gone"):
+            faults.setdefault(user["id"], {})[what] = bool(body.get("on"))
+        elif what == "mismatch":
+            faults.setdefault(user["id"], {})["as"] = body.get("as")
+        else:
+            return self.answer(404, {"message": "no such control"})
+        self.answer(200, {"ok": True})
+
     def do_POST(self):
+        if self.path.startswith("/_fake/"):
+            return self.control(self.path.removeprefix("/_fake/"))
         form = self.form()
         if self.path == "/login/device/code":
             if not form.get("client_id"):
                 return self.answer(400, {"error": "unauthorized_client"})
             n = len(codes)
             code = f"dc{n}"
-            codes[code] = {"user": USERS[n % len(USERS)], "polled": 0}
+            if queued:
+                wanted = queued.pop(0)
+                user = next(u for u in EVERYONE if u["id"] == wanted)
+            else:
+                user = USERS[cycled[0] % len(USERS)]
+                cycled[0] += 1
+            codes[code] = {"user": dict(user), "polled": 0}
             return self.answer(200, {
                 "device_code": code,
                 "user_code": f"FAKE-{n:04d}",
@@ -77,6 +133,19 @@ class Fake(BaseHTTPRequestHandler):
             if entry is None:
                 return self.answer(401, {"message": "Bad credentials"})
             return self.answer(200, entry["user"])
+        if self.path.startswith("/user/"):
+            wanted = self.path.removeprefix("/user/")
+            user = next((u for u in EVERYONE if str(u["id"]) == wanted), None)
+            if user is None:
+                return self.answer(404, {"message": "Not Found"})
+            fault = faults.get(user["id"], {})
+            if fault.get("outage"):
+                return self.answer(500, {"message": "Server Error"})
+            if fault.get("gone"):
+                return self.answer(404, {"message": "Not Found"})
+            if fault.get("as") is not None:
+                return self.answer(200, {"id": fault["as"], "login": user["login"]})
+            return self.answer(200, user)
         if self.path.startswith("/repos/"):
             name = self.path.removeprefix("/repos/")
             if name == OUTAGE_REPOSITORY:

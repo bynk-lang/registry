@@ -6,7 +6,11 @@
 # steps read all of it: the session still signs in, the organisation lists the
 # same members, tokens and publisher, a token still publishes, a revoke still
 # revokes, a token exchanged before the upgrade isn't exchanged again after
-# it, and the publisher still exchanges.
+# it, and the publisher still exchanges. Bound claims (design
+# 2026-12-13-github-claims.md, S1) arrive here: the older tree's organisations
+# (claimed, blocked, with members and tokens) read as unbound and still
+# publish, a person's claim of their own login then works, and an export the
+# older tree wrote restores.
 #
 # The older tree may predate the `/_/` routes (#49). Each tree is driven on the
 # routes it declares (`$route`: empty before, `/_` after), and when the older
@@ -43,7 +47,9 @@ cleanup() {
 }
 trap cleanup EXIT
 export BYNK_HOME="$work/home"
+read -r -a wrangler <<< "${WRANGLER:-wrangler}"
 org=upgrade-fixture
+held_org=upgrade-held
 
 [[ -f "$here/src/registry/bynk_registry_core.wasm" ]] || {
   echo "the admission module isn't built: run scripts/admission-module.sh" >&2
@@ -196,6 +202,11 @@ expect 201 POST "$route/account/orgs/$org/trusted" "$ann" \
   '{"repository":"conformance-fixture/widgets","workflow":".github/workflows/release.yml","environment":"release","can":["publish"]}' >/dev/null
 expect 201 POST $route/account/trusted/exchange "$(oidc upgrade-j1)" "{\"org\":\"$org\"}" >/dev/null
 before="$(expect 200 GET "$route/account/orgs/$org" "$ann")"
+# A blocked organisation too, with a member and a token of their own.
+expect 201 POST "$route/account/orgs/$held_org" "$operator" '{"block":true,"owner":"ann"}' >/dev/null
+expect 200 PUT "$route/account/orgs/$held_org/members/bob" "$ann" >/dev/null
+held_token="$(field "$(expect 201 POST "$route/account/orgs/$held_org/tokens" "$bob" '{"can":["publish"],"days":7,"note":"held"}')" token)"
+held_before="$(expect 200 GET "$route/account/orgs/$held_org" "$ann")"
 # ... and an archive, stored where that tree keeps archives.
 [[ "$(curl -s -o "$work/body" -w '%{http_code}' -X PUT -H "authorization: Bearer $kept" -H 'content-type: application/vnd.bynk.tree-v1' --data-binary "@$archive" "$url$route/api/$org/probe/0.1.0")" == 201 ]] ||
   fail "$base didn't take the archive: $(cat "$work/body")"
@@ -223,8 +234,19 @@ expect 200 POST "$route/operator/withdraw/$org/probe/0.1.5" "$operator" '{"reaso
 expect 409 POST "$route/operator/withdraw/$org/probe/0.1.5" "$operator" '{"reason":"upgrade check takedown"}' >/dev/null
 # The organisation, as the older tree now holds it (the tokens above are part of it).
 before="$(expect 200 GET "$route/account/orgs/$org" "$ann")"
+# ... and its export, as it writes one: tick the daily pass until it finishes.
+for _ in $(seq 1 12); do
+  curl -s -o /dev/null "$url/__scheduled?cron=17+*+*+*+*"
+  status="$(curl -s "$url/_/status/export")"
+  [[ "$(python3 -c 'import json,sys; s=json.loads(sys.argv[1]); print(s["phase"] == "idle" and s["last"].get("kind") != "None")' "$status")" == True ]] && break
+done
+[[ "$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["phase"])' "$status")" == idle ]] || fail "$base's export didn't finish: $status"
+for name in "$org" "$held_org"; do
+  "${wrangler[@]}" r2 object get "registry-store-backup/agents/orgs/$name.json" --local --persist-to "$persist" \
+    --file "$work/export-$name.json" >/dev/null 2>&1 || fail "$base's export has no state for $name"
+done
 stop
-echo "check-upgrade: $base wrote a session, an organisation, tokens and a trusted publisher, and exchanged through it"
+echo "check-upgrade: $base wrote a session, organisations (one blocked), tokens and a trusted publisher, exchanged through it, and exported them"
 
 # 4. This tree reads it.
 serve "$here"
@@ -288,7 +310,7 @@ lists() { # lists: ann's and bob's lists, into `anns` and `bobs`
 }
 lists
 if git -C "$work/old" grep -q 'agent Memberships' -- src; then
-  [[ "$anns" == "$borg:owner,$org:owner" && "$bobs" == "$org:member" ]] ||
+  [[ "$anns" == "$borg:owner,$org:owner,$held_org:owner" && "$bobs" == "$org:member,$held_org:member" ]] ||
     fail "the base keeps the index, but it isn't there after the upgrade: ann $anns, bob $bobs"
   indexed=kept
 else
@@ -300,16 +322,67 @@ expect 401 POST "$rebuild_path" - '{"offset":0}' >/dev/null
 expect 401 POST "$rebuild_path" "$ann" '{"offset":0}' >/dev/null
 expect 400 POST "$rebuild_path" "$operator" '{"offset":-1}' >/dev/null
 written="$(rebuild)"
-[[ "$written" == 3 ]] || fail "the rebuild wrote $written entries, not the organisations' three"
+[[ "$written" == 5 ]] || fail "the rebuild wrote $written entries, not the organisations' five"
 lists
-[[ "$anns" == "$borg:owner,$org:owner" && "$bobs" == "$org:member" ]] ||
+[[ "$anns" == "$borg:owner,$org:owner,$held_org:owner" && "$bobs" == "$org:member,$held_org:member" ]] ||
   fail "after the rebuild: ann $anns, bob $bobs"
-[[ "$(rebuild)" == 3 ]] || fail "a repeat of the rebuild wasn't the same"
+[[ "$(rebuild)" == 5 ]] || fail "a repeat of the rebuild wasn't the same"
 lists
-[[ "$anns" == "$borg:owner,$org:owner" && "$bobs" == "$org:member" ]] ||
+[[ "$anns" == "$borg:owner,$org:owner,$held_org:owner" && "$bobs" == "$org:member,$held_org:member" ]] ||
   fail "a repeat of the rebuild changed the lists: ann $anns, bob $bobs"
 unset CALL_IP
 echo "check-upgrade: the people's index was $indexed across the upgrade; the rebuild fills it, and repeating it changes nothing"
+
+# 4b. Bound claims (S1). Every organisation the older tree made is unbound:
+# claimed or blocked, members and tokens kept, and it still publishes (the
+# blocked one refuses, as it did).
+unbound() { # unbound <view>: the view's `github` is the absence of one
+  python3 -c 'import json,sys; g=json.loads(sys.argv[1])["github"]; assert g == {"kind": "None"}, g' "$1"
+}
+unbound "$after"
+held_after="$(expect 200 GET "$route/account/orgs/$held_org" "$ann")"
+unbound "$held_after"
+python3 - "$held_before" "$held_after" <<'PY' || fail "the blocked organisation changed across the upgrade: $held_before -> $held_after"
+import json, sys
+b, a = (json.loads(x) for x in sys.argv[1:3])
+key = lambda v: (v["owner"], v["members"], v["blocked"], sorted((t["id"], t["note"]) for t in v["tokens"]))
+assert key(b) == key(a) and a["blocked"] is True and len(a["members"]) == 2 and len(a["tokens"]) == 1, (key(b), key(a))
+PY
+[[ "$(publishes "$kept")" == 400 ]] || fail "an unbound organisation's token no longer publishes"
+[[ "$(publishes "$held_token")" == 403 ]] || fail "a blocked, unbound organisation's token wasn't refused as blocked"
+echo "check-upgrade: the older tree's organisations (claimed, blocked, with members and tokens) read as unbound, and publish as before"
+# A person claims their own login, now (cy, the third of the fake's people).
+export CALL_IP=10.7.7.7
+cy="$(sign_in)"
+[[ "$(field "$(expect 403 POST "$route/account/orgs/$org-two" "$cy" '{"block":false}')" error)" == claims_closed ]] ||
+  fail "a person's claim of another name wasn't claims_closed after the upgrade"
+claimed="$(expect 201 POST "$route/account/orgs/cy" "$cy" '{"block":false}')"
+python3 - "$claimed" <<'PY' || fail "cy's claim after the upgrade answered wrongly: $claimed"
+import json, sys
+v = json.loads(sys.argv[1])
+assert v["github"] == {"kind": "Some", "value": {"kind": "user", "id": 103, "login": "cy"}}, v
+PY
+python3 -c 'import json,sys; g=json.loads(sys.argv[1])["github"]["value"]; assert g["id"] == 103 and g["state"] == "current", g' "$(expect 200 GET "$route/account/orgs/cy" "$cy")"
+unbound "$(expect 200 GET "$route/account/orgs/$org" "$ann")"
+unset CALL_IP
+echo "check-upgrade: a person's claim of their own login works on the upgraded state, bound; the older organisations stay unbound"
+# An export the older tree wrote restores: onto its own organisation (the very
+# state: a repeat), and under a new name (a new organisation, unbound).
+restore() { # restore <name> <file>: the status of restoring the file as <name>
+  python3 -c 'import json,sys; d=json.load(open(sys.argv[2])); d["name"]=sys.argv[1]; print(json.dumps(d))' "$1" "$2" >"$work/restore-body.json"
+  curl -s -o "$work/restore-answer.json" -w '%{http_code}' -X PUT -H "authorization: Bearer $operator" \
+    -H 'content-type: application/json' --data "@$work/restore-body.json" "$url$route/operator/orgs/$1"
+}
+[[ "$(restore "$held_org" "$work/export-$held_org.json")" == 200 ]] ||
+  fail "restoring $base's export of $held_org onto itself wasn't the very state: $(cat "$work/restore-answer.json")"
+[[ "$(restore "$org" "$work/export-$org.json")" == 200 ]] ||
+  fail "restoring $base's export of $org onto itself wasn't the very state: $(cat "$work/restore-answer.json")"
+[[ "$(restore "$held_org-copy" "$work/export-$held_org.json")" == 201 ]] ||
+  fail "restoring $base's export under a new name failed: $(cat "$work/restore-answer.json")"
+copy="$(expect 200 GET "$route/account/orgs/$held_org-copy" "$ann")"
+unbound "$copy"
+python3 -c 'import json,sys; v=json.loads(sys.argv[1]); assert v["blocked"] is True and [m["login"] for m in v["members"]] == ["ann","bob"], v' "$copy"
+echo "check-upgrade: an export written by $base restores, as unbound"
 
 # 6. Archives. An upgrade from the old layout doesn't move what the older tree
 # stored under `dl/`: it is not served at the old path (the root is for

@@ -1,0 +1,826 @@
+suite registry.store {
+	consumes bynk { Response, Secret, Secrets, Fetch }
+	consumes bynk.crypto { Crypto }
+
+	// Claims bound to GitHub, slice S1 (design 2026-12-13-github-claims.md):
+	// the name a login maps to, a person's claim of their own login, `block`
+	// under the same proof, the reservation of one name per GitHub account,
+	// unbound grandfathering, and export and restore of a binding. GitHub is
+	// stubbed; scripts/check-accounts.sh runs the same against a fake one.
+	// Every refusal asserts that nothing changed: no owner, no index entry, no
+	// directory entry and no reservation.
+
+	fn errorOf(body: Bytes) -> String {
+		match body.decodeUtf8() {
+			Some(text) => match Json.decode[Problem](text) {
+				Ok(p) => p.error,
+				Err(_) => "",
+			},
+			None => "",
+		}
+	}
+
+	case "every refusal that needs no GitHub answer is made without asking it" {
+		// `Fetch.send` is deliberately not stubbed: a test never reaches the
+		// network, so any GitHub request here fails the case.
+		stub Secrets.get(_) returns None
+		let _ <- Organisation("held").claim(GitHubUser { id: 9, login: "z" }, false, None)
+		let session <- Accounts.signIn(GitHubUser { id: 7, login: "ann" })
+		let bearer = RequestHeaders.of(["Authorization: Bearer ".concat(session.token)])
+		let named <- account.POST(
+			"/_/account/orgs/:org",
+			"ann",
+			ClaimRequest {
+				block: false,
+				owner: Some("ann"),
+			},
+			bearer
+		) by Visitor
+		expect named is RawError(403, body, _) && body == claimsClosed("ann")
+		let digit <- account.POST(
+			"/_/account/orgs/:org",
+			"7zip",
+			ClaimRequest {
+				block: false,
+				owner: None,
+			},
+			bearer
+		) by Visitor
+		expect digit is RawError(400, body, _) && errorOf(body) == "unmappable"
+		let cased <- account.POST(
+			"/_/account/orgs/:org",
+			"Ann",
+			ClaimRequest {
+				block: true,
+				owner: None,
+			},
+			bearer
+		) by Visitor
+		expect cased is RawError(400, body, _) && errorOf(body) == "unmappable"
+		let long <- account.POST(
+			"/_/account/orgs/:org",
+			"a".repeat(40),
+			ClaimRequest {
+				block: false,
+				owner: None,
+			},
+			bearer
+		) by Visitor
+		expect long is RawError(400, body, _) && errorOf(body) == "unmappable"
+		let reserved <- account.POST(
+			"/_/account/orgs/:org",
+			"npm",
+			ClaimRequest {
+				block: false,
+				owner: None,
+			},
+			bearer
+		) by Visitor
+		expect reserved is RawError(403, body, _) && errorOf(body) == "reserved"
+		let taken <- account.POST(
+			"/_/account/orgs/:org",
+			"held",
+			ClaimRequest {
+				block: true,
+				owner: None,
+			},
+			bearer
+		) by Visitor
+		expect taken is RawError(409, body, _) && errorOf(body) == "taken"
+		let none <- account.POST(
+			"/_/account/orgs/:org",
+			"ann",
+			ClaimRequest {
+				block: false,
+				owner: None,
+			},
+			RequestHeaders.empty()
+		) by Visitor
+		expect none is RawError(401, _, _)
+		let held <- GitHubBindings(7).held()
+		expect held == None
+		let index <- Memberships(7).list()
+		expect index == []
+		let directory <- Directory(DirectoryKey).list()
+		expect directory == []
+	}
+
+	case "a login maps to its lower-cased name, and only to a name the manifest admits" {
+		expect nameForLogin("ann") == Some("ann")
+		expect nameForLogin("Ann") == Some("ann")
+		expect nameForLogin("ANN-Smith") == Some("ann-smith")
+		expect nameForLogin("a") == Some("a")
+		expect nameForLogin("a1-b2-c3") == Some("a1-b2-c3")
+		// A login starting with a digit has no name: an operator claims it.
+		expect nameForLogin("1ann") == None
+		expect nameForLogin("007") == None
+		// Nor does anything that isn't a GitHub login.
+		expect nameForLogin("") == None
+		expect nameForLogin("-ann") == None
+		expect nameForLogin("ann_smith") == None
+		expect nameForLogin("ann.smith") == None
+		expect nameForLogin("ann/smith") == None
+		expect nameForLogin("ann smith") == None
+		// A login is at most 39 characters; a name at most 64.
+		expect nameForLogin("a".repeat(39)) == Some("a".repeat(39))
+		expect nameForLogin("a".repeat(40)) == None
+	}
+
+	case "a person claims their own login, bound to their GitHub account by id" {
+		stub Secrets.get(_) returns None
+		stub Fetch.send(_) returns Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":7,\"login\":\"Ann\"}" })
+		let session <- Accounts.signIn(GitHubUser { id: 7, login: "Ann" })
+		let bearer = RequestHeaders.of(["Authorization: Bearer ".concat(session.token)])
+		let claimed <- account.POST(
+			"/_/account/orgs/:org",
+			"ann",
+			ClaimRequest {
+				block: false,
+				owner: None,
+			},
+			bearer
+		) by Visitor
+		expect claimed is Created(c)
+			&& c.org == "ann"
+			&& c.owner == "Ann"
+			&& c.blocked == false
+			&& c.github == Some(GitHubRef { kind: "user", id: 7, login: "Ann" })
+		let view <- account.GET("/_/account/orgs/:org", "ann", bearer) by Visitor
+		expect view is Ok(v)
+			&& v.owner == GitHubUser { id: 7, login: "Ann" }
+			&& v.members == [GitHubUser { id: 7, login: "Ann" }]
+			&& v.github.map((g) => g.kind == "user"
+				&& g.id == 7
+				&& g.login == "Ann"
+				&& g.state == "current") == Some(true)
+		let held <- GitHubBindings(7).held()
+		expect held == Some("ann")
+		let mine <- Memberships(7).list()
+		expect mine == ["ann"]
+		let directory <- Directory(DirectoryKey).list()
+		expect directory == ["ann"]
+		let bound <- Organisation("ann").boundTo(7)
+		expect bound
+		let others <- Organisation("ann").boundTo(8)
+		expect others == false
+		// Repeating it is the same answer, not a second claim.
+		let again <- account.POST(
+			"/_/account/orgs/:org",
+			"ann",
+			ClaimRequest {
+				block: false,
+				owner: None,
+			},
+			bearer
+		) by Visitor
+		expect again is Ok(c)
+			&& c.org == "ann"
+			&& c.github == Some(GitHubRef { kind: "user", id: 7, login: "Ann" })
+		let still <- Directory(DirectoryKey).list()
+		expect still == ["ann"]
+	}
+
+	case "a person's blocking claim of their own login holds the name, bound" {
+		stub Secrets.get(_) returns None
+		stub Fetch.send(_) returns Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":7,\"login\":\"ann\"}" })
+		let session <- Accounts.signIn(GitHubUser { id: 7, login: "ann" })
+		let bearer = RequestHeaders.of(["Authorization: Bearer ".concat(session.token)])
+		let claimed <- account.POST(
+			"/_/account/orgs/:org",
+			"ann",
+			ClaimRequest {
+				block: true,
+				owner: None,
+			},
+			bearer
+		) by Visitor
+		expect claimed is Created(c) && c.blocked && c.github.map((g) => g.id) == Some(7)
+		let status <- Organisation("ann").status(None)
+		expect status.claimed && status.blocked
+		let held <- GitHubBindings(7).held()
+		expect held == Some("ann")
+	}
+
+	case "a person's claim of any other name is claims_closed, with or without block, and changes nothing" {
+		stub Secrets.get(_) returns None
+		stub Fetch.send(_) returns Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":7,\"login\":\"ann\"}" })
+		let session <- Accounts.signIn(GitHubUser { id: 7, login: "ann" })
+		let bearer = RequestHeaders.of(["Authorization: Bearer ".concat(session.token)])
+		let acme <- account.POST(
+			"/_/account/orgs/:org",
+			"acme",
+			ClaimRequest {
+				block: false,
+				owner: None,
+			},
+			bearer
+		) by Visitor
+		expect acme is RawError(403, body, _) && body == claimsClosed("acme")
+		// `block` needs the same proof as a claim: someone else's name can't be held.
+		let blocking <- account.POST(
+			"/_/account/orgs/:org",
+			"acme-held",
+			ClaimRequest {
+				block: true,
+				owner: None,
+			},
+			bearer
+		) by Visitor
+		expect blocking is RawError(403, body, _) && body == claimsClosed("acme-held")
+		// A name that differs only by suffix isn't the login; one that no login
+		// maps to (upper case here) is refused before GitHub is asked.
+		let suffixed <- account.POST(
+			"/_/account/orgs/:org",
+			"ann-sdk",
+			ClaimRequest {
+				block: false,
+				owner: None,
+			},
+			bearer
+		) by Visitor
+		expect suffixed is RawError(403, body, _) && body == claimsClosed("ann-sdk")
+		let cased <- account.POST(
+			"/_/account/orgs/:org",
+			"Ann",
+			ClaimRequest {
+				block: false,
+				owner: None,
+			},
+			bearer
+		) by Visitor
+		expect cased is RawError(400, body, _) && errorOf(body) == "unmappable"
+		// Naming an owner is an operator's act, even if it names yourself.
+		let named <- account.POST(
+			"/_/account/orgs/:org",
+			"ann",
+			ClaimRequest {
+				block: false,
+				owner: Some("ann"),
+			},
+			bearer
+		) by Visitor
+		expect named is RawError(403, body, _) && body == claimsClosed("ann")
+		let owner <- Organisation("acme").roleOf(7)
+		expect owner is None
+		let status <- Organisation("ann").status(None)
+		expect status.claimed == false
+		let held <- GitHubBindings(7).held()
+		expect held == None
+		let index <- Memberships(7).list()
+		expect index == []
+		let directory <- Directory(DirectoryKey).list()
+		expect directory == []
+	}
+
+	case "a login that can't be a name is refused as unmappable, and changes nothing" {
+		stub Secrets.get(_) returns None
+		let session <- Accounts.signIn(GitHubUser { id: 7, login: "7zip" })
+		let bearer = RequestHeaders.of(["Authorization: Bearer ".concat(session.token)])
+		let claimed <- account.POST(
+			"/_/account/orgs/:org",
+			"7zip",
+			ClaimRequest {
+				block: false,
+				owner: None,
+			},
+			bearer
+		) by Visitor
+		expect claimed is RawError(400, body, _) && errorOf(body) == "unmappable"
+		let status <- Organisation("7zip").status(None)
+		expect status.claimed == false
+		let held <- GitHubBindings(7).held()
+		expect held == None
+		let index <- Memberships(7).list()
+		expect index == []
+		let directory <- Directory(DirectoryKey).list()
+		expect directory == []
+	}
+
+	case "a login that maps to a reserved name is refused, and an operator claims it instead" {
+		stub Secrets.get(_) returns None
+		let session <- Accounts.signIn(GitHubUser { id: 7, login: "Cloudflare" })
+		let bearer = RequestHeaders.of(["Authorization: Bearer ".concat(session.token)])
+		let claimed <- account.POST(
+			"/_/account/orgs/:org",
+			"cloudflare",
+			ClaimRequest {
+				block: false,
+				owner: None,
+			},
+			bearer
+		) by Visitor
+		expect claimed is RawError(403, body, _) && errorOf(body) == "reserved"
+		let status <- Organisation("cloudflare").status(None)
+		expect status.claimed == false
+		let held <- GitHubBindings(7).held()
+		expect held == None
+		let index <- Memberships(7).list()
+		expect index == []
+		let directory <- Directory(DirectoryKey).list()
+		expect directory == []
+	}
+
+	case "a name someone else holds is 409 taken, and reserves nothing" {
+		stub Secrets.get(_) returns None
+		let _ <- Organisation("ann").claim(GitHubUser { id: 9, login: "someone" }, false, None)
+		let session <- Accounts.signIn(GitHubUser { id: 7, login: "ann" })
+		let bearer = RequestHeaders.of(["Authorization: Bearer ".concat(session.token)])
+		let claimed <- account.POST(
+			"/_/account/orgs/:org",
+			"ann",
+			ClaimRequest {
+				block: false,
+				owner: None,
+			},
+			bearer
+		) by Visitor
+		expect claimed is RawError(409, body, _)
+			&& body == problem("taken", "`ann` is already claimed")
+		let held <- GitHubBindings(7).held()
+		expect held == None
+		let index <- Memberships(7).list()
+		expect index == []
+		let owner <- Organisation("ann").view(Operator)
+		expect owner.map((v) => v.owner.id) == Some(9)
+		expect owner.map((v) => v.github) == Some(None)
+	}
+
+	case "one GitHub account holds one name: a second is 409 already_bound, and a stale entry is replaced" {
+		stub Secrets.get(_) returns None
+		// ann claims `ann`; then, renamed to `bar` on GitHub, claims that too.
+		stub Fetch.send(_) returns each [Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":7,\"login\":\"ann\"}" }), Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":7,\"login\":\"bar\"}" })]
+		let session <- Accounts.signIn(GitHubUser { id: 7, login: "ann" })
+		let bearer = RequestHeaders.of(["Authorization: Bearer ".concat(session.token)])
+		let first <- account.POST(
+			"/_/account/orgs/:org",
+			"ann",
+			ClaimRequest {
+				block: false,
+				owner: None,
+			},
+			bearer
+		) by Visitor
+		expect first is Created(_)
+		let second <- account.POST(
+			"/_/account/orgs/:org",
+			"bar",
+			ClaimRequest {
+				block: false,
+				owner: None,
+			},
+			bearer
+		) by Visitor
+		expect second is RawError(409, body, _) && errorOf(body) == "already_bound"
+		let status <- Organisation("bar").status(None)
+		expect status.claimed == false
+		let held <- GitHubBindings(7).held()
+		expect held == Some("ann")
+		let index <- Memberships(7).list()
+		expect index == ["ann"]
+		let directory <- Directory(DirectoryKey).list()
+		expect directory == ["ann"]
+	}
+
+	case "a reservation whose organisation isn't bound to the account is stale, and is replaced" {
+		stub Secrets.get(_) returns None
+		stub Fetch.send(_) returns Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":7,\"login\":\"ann\"}" })
+		// An earlier, interrupted claim left `ghost` reserved; it never took hold.
+		let r <- NameBindings.reserve(7, "ghost")
+		expect r == Reserved
+		let session <- Accounts.signIn(GitHubUser { id: 7, login: "ann" })
+		let bearer = RequestHeaders.of(["Authorization: Bearer ".concat(session.token)])
+		let claimed <- account.POST(
+			"/_/account/orgs/:org",
+			"ann",
+			ClaimRequest {
+				block: false,
+				owner: None,
+			},
+			bearer
+		) by Visitor
+		expect claimed is Created(_)
+		let held <- GitHubBindings(7).held()
+		expect held == Some("ann")
+	}
+
+	case "a reservation is idempotent, and is never released from under a bound name" {
+		let ann = GitHubUser {
+			id: 7,
+			login: "ann",
+		}
+		let bound = Binding {
+			kind: User,
+			id: 7,
+			login: "ann",
+			installationId: None,
+			verifiedAt: 1,
+			app: Installed,
+			account: Present,
+			appMissingSince: None,
+		}
+		let a <- NameBindings.reserve(7, "ann")
+		expect a == Reserved
+		let again <- NameBindings.reserve(7, "ann")
+		expect again == Reserved
+		let _ <- Organisation("ann").claim(ann, false, Some(bound))
+		// The loser of a race gives back what it reserved, and finds the name
+		// bound to the account: the winner's entry stays.
+		let _ <- NameBindings.releaseUnlessBound(7, "ann")
+		let held <- GitHubBindings(7).held()
+		expect held == Some("ann")
+		// Another name for the same account is refused while this one is bound.
+		let other <- NameBindings.reserve(7, "other")
+		expect other == HeldFor("ann")
+		// A reservation for an organisation that isn't bound to the account is released.
+		let _ <- Organisation("loose").claim(GitHubUser { id: 8, login: "loose" }, false, None)
+		let b <- NameBindings.reserve(8, "loose")
+		expect b == Reserved
+		let _ <- NameBindings.releaseUnlessBound(8, "loose")
+		let freed <- GitHubBindings(8).held()
+		expect freed == None
+		// Releasing another name than the one held leaves it alone.
+		let _ <- GitHubBindings(7).release("other")
+		let kept <- GitHubBindings(7).held()
+		expect kept == Some("ann")
+	}
+
+	case "an operator's unbound claim for the same person isn't bound by their own claim, and gives the reservation back" {
+		stub Secrets.get(_) returns None
+		stub Fetch.send(_) returns Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":7,\"login\":\"ann\"}" })
+		let _ <- Organisation("ann").claim(GitHubUser { id: 7, login: "ann" }, false, None)
+		let session <- Accounts.signIn(GitHubUser { id: 7, login: "ann" })
+		let bearer = RequestHeaders.of(["Authorization: Bearer ".concat(session.token)])
+		let claimed <- account.POST(
+			"/_/account/orgs/:org",
+			"ann",
+			ClaimRequest {
+				block: false,
+				owner: None,
+			},
+			bearer
+		) by Visitor
+		expect claimed is Ok(c) && c.github == None
+		let bound <- Organisation("ann").boundTo(7)
+		expect bound == false
+		let held <- GitHubBindings(7).held()
+		expect held == None
+		let view <- Organisation("ann").view(Person(GitHubUser { id: 7, login: "ann" }))
+		expect view.map((v) => v.github) == Some(None)
+	}
+
+	case "a stale session login claims nothing: the login is fetched by id" {
+		stub Secrets.get(_) returns None
+		// The session still says `foo`; GitHub says the account is `bar` now, so
+		// `foo` is no longer theirs (it may be someone else's on GitHub).
+		stub Fetch.send(_) returns Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":7,\"login\":\"bar\"}" })
+		let session <- Accounts.signIn(GitHubUser { id: 7, login: "foo" })
+		let bearer = RequestHeaders.of(["Authorization: Bearer ".concat(session.token)])
+		let stale <- account.POST(
+			"/_/account/orgs/:org",
+			"foo",
+			ClaimRequest {
+				block: false,
+				owner: None,
+			},
+			bearer
+		) by Visitor
+		expect stale is RawError(403, body, _) && body == claimsClosed("foo")
+		let blocking <- account.POST(
+			"/_/account/orgs/:org",
+			"foo",
+			ClaimRequest {
+				block: true,
+				owner: None,
+			},
+			bearer
+		) by Visitor
+		expect blocking is RawError(403, body, _) && body == claimsClosed("foo")
+		let theirs <- Organisation("foo").status(None)
+		expect theirs.claimed == false
+		let held <- GitHubBindings(7).held()
+		expect held == None
+		let index <- Memberships(7).list()
+		expect index == []
+		// Its current login, though, is claimable, and is the owner's name.
+		let current <- account.POST(
+			"/_/account/orgs/:org",
+			"bar",
+			ClaimRequest {
+				block: false,
+				owner: None,
+			},
+			bearer
+		) by Visitor
+		expect current is Created(c)
+			&& c.owner == "bar"
+			&& c.github.map((g) => g.login) == Some("bar")
+		let view <- Organisation("bar").view(Operator)
+		expect view.map((v) => v.owner.login) == Some("bar")
+	}
+
+	case "GitHub failing, or answering about another account, is 502 and changes nothing" {
+		stub Secrets.get(_) returns None
+		stub Fetch.send(_) returns each [Ok(Response { status: 500, headers: Map.empty(), body: "{}" }), Ok(Response { status: 403, headers: Map.empty(), body: "{\"message\":\"rate limit\"}" }), Ok(Response { status: 429, headers: Map.empty(), body: "{}" }), Ok(Response { status: 200, headers: Map.empty(), body: "not json" }), Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":8,\"login\":\"ann\"}" }), Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":7,\"login\":\"ann smith\"}" })]
+		let session <- Accounts.signIn(GitHubUser { id: 7, login: "ann" })
+		let bearer = RequestHeaders.of(["Authorization: Bearer ".concat(session.token)])
+		let one <- account.POST(
+			"/_/account/orgs/:org",
+			"ann",
+			ClaimRequest {
+				block: false,
+				owner: None,
+			},
+			bearer
+		) by Visitor
+		expect one is RawError(502, _, _)
+		let two <- account.POST(
+			"/_/account/orgs/:org",
+			"ann",
+			ClaimRequest {
+				block: true,
+				owner: None,
+			},
+			bearer
+		) by Visitor
+		expect two is RawError(502, _, _)
+		let three <- account.POST(
+			"/_/account/orgs/:org",
+			"ann",
+			ClaimRequest {
+				block: false,
+				owner: None,
+			},
+			bearer
+		) by Visitor
+		expect three is RawError(502, _, _)
+		let four <- account.POST(
+			"/_/account/orgs/:org",
+			"ann",
+			ClaimRequest {
+				block: false,
+				owner: None,
+			},
+			bearer
+		) by Visitor
+		expect four is RawError(502, _, _)
+		let five <- account.POST(
+			"/_/account/orgs/:org",
+			"ann",
+			ClaimRequest {
+				block: false,
+				owner: None,
+			},
+			bearer
+		) by Visitor
+		expect five is RawError(502, _, _)
+		let six <- account.POST(
+			"/_/account/orgs/:org",
+			"ann",
+			ClaimRequest {
+				block: false,
+				owner: None,
+			},
+			bearer
+		) by Visitor
+		expect six is RawError(502, _, _)
+		let status <- Organisation("ann").status(None)
+		expect status.claimed == false
+		let held <- GitHubBindings(7).held()
+		expect held == None
+		let index <- Memberships(7).list()
+		expect index == []
+		let directory <- Directory(DirectoryKey).list()
+		expect directory == []
+	}
+
+	case "GitHub having no account with the session's id is 409 github_changed, and changes nothing" {
+		stub Secrets.get(_) returns None
+		stub Fetch.send(_) returns Ok(Response { status: 404, headers: Map.empty(), body: "{\"message\":\"Not Found\"}" })
+		let session <- Accounts.signIn(GitHubUser { id: 7, login: "ann" })
+		let bearer = RequestHeaders.of(["Authorization: Bearer ".concat(session.token)])
+		let claimed <- account.POST(
+			"/_/account/orgs/:org",
+			"ann",
+			ClaimRequest {
+				block: false,
+				owner: None,
+			},
+			bearer
+		) by Visitor
+		expect claimed is RawError(409, body, _) && errorOf(body) == "github_changed"
+		let held <- GitHubBindings(7).held()
+		expect held == None
+		let status <- Organisation("ann").status(None)
+		expect status.claimed == false
+	}
+
+	case "an operator's claim stays unbound, and shows no GitHub binding" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"bf044edd3bd826f36317a968e1a05c711df05d28cd49f31bd3583068fdc0c6ea\",\"organisations\":[],\"can\":[\"operate\"]}]"))
+		stub Secrets.get(_) returns None
+		stub Fetch.send(_) returns Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":3,\"login\":\"cy\"}" })
+		let operatorHeaders = RequestHeaders.of(["Authorization: Bearer bynk_operator-test"])
+		let claimed <- account.POST(
+			"/_/account/orgs/:org",
+			"acme",
+			ClaimRequest {
+				block: false,
+				owner: Some("cy"),
+			},
+			operatorHeaders
+		) by Visitor
+		expect claimed is Created(c) && c.github == None
+		let reserved <- account.POST(
+			"/_/account/orgs/:org",
+			"npm",
+			ClaimRequest {
+				block: false,
+				owner: Some("cy"),
+			},
+			operatorHeaders
+		) by Visitor
+		expect reserved is Created(c) && c.github == None
+		let view <- Organisation("acme").view(Operator)
+		expect view.map((v) => v.github) == Some(None)
+		let held <- GitHubBindings(3).held()
+		expect held == None
+	}
+
+	case "a binding is exported, and an organisation restores with it" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"operate\"]}]"))
+		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
+		let ann = GitHubUser {
+			id: 7,
+			login: "ann",
+		}
+		let bound = Binding {
+			kind: User,
+			id: 7,
+			login: "ann",
+			installationId: None,
+			verifiedAt: 1234,
+			app: Installed,
+			account: Present,
+			appMissingSince: None,
+		}
+		let _ <- NameBindings.reserve(7, "ann")
+		let _ <- Organisation("ann").claim(ann, false, Some(bound))
+		let snapshot <- Organisation("ann").snapshot()
+		expect snapshot.github == Some(bound)
+		// An organisation from the export is restored on a fresh name... as the
+		// same state, `verifiedAt` kept.
+		let state = OrgExport {
+			name: "ann2",
+			owner: Some(GitHubUser { id: 8, login: "bob" }),
+			members: [GitHubUser { id: 8, login: "bob" }],
+			blocked: false,
+			trusted: [],
+			github: Some(Binding {
+				kind: User,
+				id: 8,
+				login: "bob",
+				installationId: None,
+				verifiedAt: 99,
+				app: Installed,
+				account: Present,
+				appMissingSince: None,
+			}),
+		}
+		let r <- operator.PUT(
+			"/_/operator/orgs/:org",
+			"ann2",
+			state,
+			RequestHeaders.of(["Authorization: Bearer op"])
+		) by Visitor
+		expect r is Created(a) && a.ok
+		let held <- GitHubBindings(8).held()
+		expect held == Some("ann2")
+		let back <- Organisation("ann2").snapshot()
+		expect back.github == state.github
+		let view <- Organisation("ann2").view(Operator)
+		expect view.map((v) => v.github.map((g) => g.verifiedAt)) == Some(Some(99))
+		// A repeat finishes an interrupted restore, and changes nothing.
+		let again <- operator.PUT(
+			"/_/operator/orgs/:org",
+			"ann2",
+			state,
+			RequestHeaders.of(["Authorization: Bearer op"])
+		) by Visitor
+		expect again is Ok(a) && a.ok
+		let still <- GitHubBindings(8).held()
+		expect still == Some("ann2")
+	}
+
+	case "a restore whose GitHub account holds another bound name is refused, and overwrites nothing" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"operate\"]}]"))
+		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
+		let ann = GitHubUser {
+			id: 7,
+			login: "ann",
+		}
+		let bound = Binding {
+			kind: User,
+			id: 7,
+			login: "ann",
+			installationId: None,
+			verifiedAt: 1,
+			app: Installed,
+			account: Present,
+			appMissingSince: None,
+		}
+		let _ <- NameBindings.reserve(7, "ann")
+		let _ <- Organisation("ann").claim(ann, false, Some(bound))
+		let r <- operator.PUT(
+			"/_/operator/orgs/:org",
+			"other",
+			OrgExport {
+				name: "other",
+				owner: Some(ann),
+				members: [ann],
+				blocked: false,
+				trusted: [],
+				github: Some(bound),
+			},
+			RequestHeaders.of(["Authorization: Bearer op"])
+		) by Visitor
+		expect r is RawError(409, _, _)
+		let status <- Organisation("other").status(None)
+		expect status.claimed == false
+		let held <- GitHubBindings(7).held()
+		expect held == Some("ann")
+		let directory <- Directory(DirectoryKey).list()
+		expect directory == []
+		// Nor is a name claimed otherwise restored over, or its reservation kept.
+		let _ <- Organisation("taken").claim(GitHubUser { id: 9, login: "z" }, false, None)
+		let bob = GitHubUser {
+			id: 8,
+			login: "bob",
+		}
+		let over <- operator.PUT(
+			"/_/operator/orgs/:org",
+			"taken",
+			OrgExport {
+				name: "taken",
+				owner: Some(bob),
+				members: [bob],
+				blocked: false,
+				trusted: [],
+				github: Some(Binding {
+					kind: User,
+					id: 8,
+					login: "bob",
+					installationId: None,
+					verifiedAt: 1,
+					app: Installed,
+					account: Present,
+					appMissingSince: None,
+				}),
+			},
+			RequestHeaders.of(["Authorization: Bearer op"])
+		) by Visitor
+		expect over is RawError(409, _, _)
+		let freed <- GitHubBindings(8).held()
+		expect freed == None
+	}
+
+	case "a restore binding a personal name to someone other than its owner is refused" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"operate\"]}]"))
+		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
+		let ann = GitHubUser {
+			id: 7,
+			login: "ann",
+		}
+		let r <- operator.PUT(
+			"/_/operator/orgs/:org",
+			"ann",
+			OrgExport {
+				name: "ann",
+				owner: Some(ann),
+				members: [ann],
+				blocked: false,
+				trusted: [],
+				github: Some(Binding {
+					kind: User,
+					id: 99,
+					login: "ann",
+					installationId: None,
+					verifiedAt: 1,
+					app: Installed,
+					account: Present,
+					appMissingSince: None,
+				}),
+			},
+			RequestHeaders.of(["Authorization: Bearer op"])
+		) by Visitor
+		expect r is RawError(400, _, _)
+		let status <- Organisation("ann").status(None)
+		expect status.claimed == false
+		let held <- GitHubBindings(99).held()
+		expect held == None
+	}
+
+	case "an export from before bindings decodes, as unbound" {
+		let old = "{\"name\":\"acme\",\"owner\":{\"id\":1,\"login\":\"ann\"},\"members\":[{\"id\":1,\"login\":\"ann\"}],\"blocked\":false,\"trusted\":[]}"
+		let decoded = Json.decode[OrgExport](old)
+		expect decoded is Ok(s) && s.github == None && s.name == "acme"
+	}
+}

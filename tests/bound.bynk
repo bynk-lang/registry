@@ -636,7 +636,7 @@ suite registry.store {
 			id: 1,
 			login: "ann",
 		}
-		let _ <- Organisation("evil").claim(ann, false)
+		let _ <- Organisation("evil").claim(ann, false, None)
 		let sample = (name: String) => Line {
 			name: name,
 			version: "1.0.0",
@@ -695,7 +695,7 @@ suite registry.store {
 			id: 1,
 			login: "ann",
 		}
-		let _ <- Organisation("evil").claim(ann, false)
+		let _ <- Organisation("evil").claim(ann, false, None)
 		let _ <- Organisation("evil").setBlocked(Operator, true)
 		let _ <- Organisation("evil").setBlocked(Operator, false)
 		let a <- Organisation("evil").status(None)
@@ -713,7 +713,7 @@ suite registry.store {
 			id: 1,
 			login: "ann",
 		}
-		let _ <- Organisation("evil").claim(ann, false)
+		let _ <- Organisation("evil").claim(ann, false, None)
 		let first <- Organisation("evil").setBlocked(Operator, true)
 		expect first is BlockFlipped
 		let _ <- Store.delete("_/catalogue/_blocked/evil")
@@ -731,7 +731,7 @@ suite registry.store {
 			id: 1,
 			login: "ann",
 		}
-		let _ <- Organisation("evil").claim(ann, false)
+		let _ <- Organisation("evil").claim(ann, false, None)
 		let blocked <- account.PUT(
 			"/_/account/orgs/:org/blocked",
 			"evil",
@@ -751,7 +751,7 @@ suite registry.store {
 			id: 1,
 			login: "ann",
 		}
-		let _ <- Organisation("evil").claim(ann, true)
+		let _ <- Organisation("evil").claim(ann, true, None)
 		let _ <- Store.delete("_/catalogue/_blocked/evil")
 		let _ <- Organisation("evil").repairMarker()
 		let back <- Store.head("_/catalogue/_blocked/evil")
@@ -772,7 +772,7 @@ suite registry.store {
 			id: 3,
 			login: "cy",
 		}
-		let _ <- Organisation("acme").claim(ann, false)
+		let _ <- Organisation("acme").claim(ann, false, None)
 		let _ <- PackageIndex("acme/money").append(Line {
 			name: "acme/money",
 			version: "1.0.0",
@@ -895,6 +895,7 @@ suite registry.store {
 			members: [GitHubUser { id: 3, login: "cy" }],
 			blocked: true,
 			trusted: [],
+			github: None,
 		}
 		let restored <- operator.PUT(
 			"/_/operator/orgs/:org",
@@ -930,6 +931,7 @@ suite registry.store {
 				members: [GitHubUser { id: 3, login: "cy" }],
 				blocked: false,
 				trusted: [],
+				github: None,
 			},
 			RequestHeaders.of(["Authorization: Bearer op"])
 		) by Visitor
@@ -996,8 +998,8 @@ suite registry.store {
 			id: 1,
 			login: "ann",
 		}
-		let _ <- Organisation("held").claim(ann, true)
-		let _ <- Organisation("open").claim(ann, false)
+		let _ <- Organisation("held").claim(ann, true, None)
+		let _ <- Organisation("open").claim(ann, false, None)
 		let _ <- Directory(DirectoryKey).add("held")
 		let _ <- Directory(DirectoryKey).add("open")
 		// The marker of a blocked organisation is lost, and an unblocked one's is left over.

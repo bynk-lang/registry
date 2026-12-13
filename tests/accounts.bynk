@@ -15,11 +15,11 @@ suite registry.store {
 			id: 2,
 			login: "bob",
 		}
-		let first <- Organisation("acme").claim(ann, false)
+		let first <- Organisation("acme").claim(ann, false, None)
 		expect first is ClaimedNow
-		let second <- Organisation("acme").claim(bob, false)
+		let second <- Organisation("acme").claim(bob, false, None)
 		expect second is Taken
-		let again <- Organisation("acme").claim(ann, false)
+		let again <- Organisation("acme").claim(ann, false, None)
 		expect again is AlreadyYours
 	}
 
@@ -36,7 +36,7 @@ suite registry.store {
 			id: 3,
 			login: "cy",
 		}
-		let _ <- Organisation("acme").claim(ann, false)
+		let _ <- Organisation("acme").claim(ann, false, None)
 		let added <- Organisation("acme").addMember(Person(ann), bob)
 		expect added is Done
 		let byMember <- Organisation("acme").addMember(Person(bob), cy)
@@ -56,7 +56,7 @@ suite registry.store {
 			id: 1,
 			login: "ann",
 		}
-		let _ <- Organisation("acme").claim(ann, false)
+		let _ <- Organisation("acme").claim(ann, false, None)
 		let blocked <- Organisation("acme").setBlocked(Operator, true)
 		expect blocked is BlockFlipped
 		let status <- Organisation("acme").status(None)
@@ -76,7 +76,7 @@ suite registry.store {
 			id: 3,
 			login: "cy",
 		}
-		let _ <- Organisation("acme").claim(ann, false)
+		let _ <- Organisation("acme").claim(ann, false, None)
 		let _ <- Organisation("acme").addMember(Person(ann), bob)
 		let _ <- Organisation("acme").addMember(Person(ann), cy)
 		let _ <- Organisation("acme").issue(
@@ -173,10 +173,10 @@ suite registry.store {
 		expect expired is RawError(410, _, _)
 	}
 
-	case "an approved poll signs the GitHub user in, and the session claims a name" {
+	case "an approved poll signs the GitHub user in; claiming another name is refused" {
 		stub Secrets.get("GITHUB_CLIENT_ID") returns Some(Secret.of("cid"))
 		stub Secrets.get(_) returns None
-		stub Fetch.send(_) returns each [Ok(Response { status: 200, headers: Map.empty(), body: "{\"access_token\":\"gho_x\",\"token_type\":\"bearer\"}" }), Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":42,\"login\":\"ann\",\"name\":\"Ann\"}" })]
+		stub Fetch.send(_) returns each [Ok(Response { status: 200, headers: Map.empty(), body: "{\"access_token\":\"gho_x\",\"token_type\":\"bearer\"}" }), Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":42,\"login\":\"ann\",\"name\":\"Ann\"}" }), Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":42,\"login\":\"ann\"}" })]
 		let r <- account.POST(
 			"/_/account/login/poll",
 			PollRequest { poll: "dc1" },
@@ -338,7 +338,7 @@ suite registry.store {
 			id: 2,
 			login: "bob",
 		}
-		let _ <- Organisation("acme").claim(ann, false)
+		let _ <- Organisation("acme").claim(ann, false, None)
 		let _ <- Organisation("acme").addMember(Person(ann), bob)
 		let owner <- Organisation("acme").roleOf(1)
 		expect owner == Some(OrgSummary { name: "acme", role: "owner", blocked: false })
@@ -411,7 +411,7 @@ suite registry.store {
 				blocked: true,
 			},
 		])
-		// Bob's claim of a taken name is refused (claims are closed to people) and indexes nothing for him.
+		// Bob's claim of a taken name is refused as taken, before GitHub is asked, and indexes nothing for him.
 		let taken <- account.POST(
 			"/_/account/orgs/:org",
 			"acme",
@@ -421,7 +421,7 @@ suite registry.store {
 			},
 			bobHeaders
 		) by Visitor
-		expect taken is RawError(403, _, _)
+		expect taken is RawError(409, _, _)
 		let bobsIndex <- Memberships(2).list()
 		expect bobsIndex == []
 		// Bob can't add himself: the refused add plants no entry in his index.
@@ -483,7 +483,7 @@ suite registry.store {
 		let bobIn <- Accounts.signIn(bob)
 		let annHeaders = RequestHeaders.of(["Authorization: Bearer ".concat(annIn.token)])
 		let bobHeaders = RequestHeaders.of(["Authorization: Bearer ".concat(bobIn.token)])
-		let _ <- Organisation("acme").claim(ann, false)
+		let _ <- Organisation("acme").claim(ann, false, None)
 		let _ <- Memberships(1).add("acme")
 		let _ <- Organisation("acme").addMember(Person(ann), bob)
 		let _ <- Memberships(2).add("acme")
@@ -513,6 +513,7 @@ suite registry.store {
 
 	case "a person's claim of a free name is refused, and leaves no trace" {
 		stub Secrets.get(_) returns None
+		stub Fetch.send(_) returns Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":1,\"login\":\"ann\"}" })
 		let ann = GitHubUser {
 			id: 1,
 			login: "ann",
@@ -554,6 +555,7 @@ suite registry.store {
 
 	case "a person's blocking claim is refused too, and holds nothing" {
 		stub Secrets.get(_) returns None
+		stub Fetch.send(_) returns Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":1,\"login\":\"ann\"}" })
 		let ann = GitHubUser {
 			id: 1,
 			login: "ann",
@@ -580,6 +582,7 @@ suite registry.store {
 
 	case "a person's claim is refused even for an invalid name or a reserved one, and an unauthenticated claim is a 401" {
 		stub Secrets.get(_) returns None
+		stub Fetch.send(_) returns Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":1,\"login\":\"ann\"}" })
 		let session <- Accounts.signIn(GitHubUser { id: 1, login: "ann" })
 		let bearer = RequestHeaders.of(["Authorization: Bearer ".concat(session.token)])
 		let reserved <- account.POST(
@@ -722,7 +725,7 @@ suite registry.store {
 			id: 1,
 			login: "ann",
 		}
-		let _ <- Organisation("acme").claim(ann, false)
+		let _ <- Organisation("acme").claim(ann, false, None)
 		let minted <- Accounts.mint(Person(ann), "acme", ["publish"], 30.days, "ci")
 		match minted {
 			Ok(m) => {
@@ -768,7 +771,7 @@ suite registry.store {
 			id: 1,
 			login: "ann",
 		}
-		let _ <- Organisation("held").claim(ann, true)
+		let _ <- Organisation("held").claim(ann, true, None)
 		let minted <- Accounts.mint(Person(ann), "held", ["publish"], 30.days, "")
 		match minted {
 			Ok(m) => {
@@ -799,7 +802,7 @@ suite registry.store {
 			id: 2,
 			login: "bob",
 		}
-		let _ <- Organisation("acme").claim(ann, false)
+		let _ <- Organisation("acme").claim(ann, false, None)
 		let minted <- Accounts.mint(Person(bob), "acme", ["publish"], 30.days, "")
 		expect minted is Err(NotMember)
 	}
@@ -814,7 +817,7 @@ suite registry.store {
 			id: 2,
 			login: "bob",
 		}
-		let _ <- Organisation("acme").claim(ann, false)
+		let _ <- Organisation("acme").claim(ann, false, None)
 		let _ <- Organisation("acme").addMember(Person(ann), bob)
 		let minted <- Accounts.mint(Person(bob), "acme", ["publish"], 30.days, "")
 		match minted {
@@ -860,7 +863,7 @@ suite registry.store {
 			id: 1,
 			login: "ann",
 		}
-		let _ <- Organisation("held").claim(ann, true)
+		let _ <- Organisation("held").claim(ann, true, None)
 		let r <- api.PUT(
 			"/_/api/:org/:package/:version",
 			"held",
@@ -877,8 +880,8 @@ suite registry.store {
 			id: 1,
 			login: "ann",
 		}
-		let _ <- Organisation("acme").claim(ann, false)
-		let again <- Organisation("acme").claim(ann, true)
+		let _ <- Organisation("acme").claim(ann, false, None)
+		let again <- Organisation("acme").claim(ann, true, None)
 		expect again is AlreadyYours(false)
 	}
 
@@ -889,7 +892,7 @@ suite registry.store {
 			id: 1,
 			login: "ann",
 		}
-		let _ <- Organisation("acme").claim(ann, false)
+		let _ <- Organisation("acme").claim(ann, false, None)
 		let session <- Accounts.signIn(ann)
 		let bearer = RequestHeaders.of(["Authorization: Bearer ".concat(session.token)])
 		let failed <- account.PUT(
