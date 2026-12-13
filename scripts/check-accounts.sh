@@ -110,6 +110,28 @@ ann="$(sign_in)"
 bob="$(sign_in)"
 echo "check-accounts: ann and bob signed in through the device flow"
 
+# 4b. Who am I (#33). `GET /account/me` is two segments, as is the files
+# service's `GET /:org/:package`; the literal route must win, so a refusal here
+# has the account service's body, not the files service's empty 404.
+me="$(expect 200 GET /account/me "$ann")"
+python3 - "$me" "$ann" <<'PY' || fail "/account/me is wrong: $me"
+import json, sys, time
+v = json.loads(sys.argv[1])
+assert sorted(v) == ["expiresAt", "id", "login"], v
+assert v["login"] == "ann" and v["id"] == 101, v
+# 30 days from now, in epoch milliseconds, give or take the run.
+left = v["expiresAt"] / 1000 - time.time()
+assert 29 * 86400 < left <= 30 * 86400, v
+assert sys.argv[2] not in sys.argv[1]
+PY
+[[ "$(curl -s -D - -o /dev/null -H "authorization: Bearer $ann" "$url/account/me" | tr -d '\r' | awk 'tolower($0) ~ /^cache-control:/ { sub(/^[^:]*: */, ""); print; exit }')" == *no-store* ]] ||
+  fail "/account/me isn't no-store"
+for token in - "$operator" bynka_ "bynka_$(printf 'f%.0s' $(seq 64))" "bynk_$(printf 'f%.0s' $(seq 64))"; do
+  refusal="$(expect 401 GET /account/me "$token")"
+  [[ "$(field "$refusal" error)" == unauthorised ]] || fail "/account/me with \`$token\` wasn't the account service's 401: $refusal"
+done
+echo "check-accounts: /account/me names a live session; no token, an operator's, a malformed one and a publish token are 401"
+
 # 5. Organisations: claims are first come; members are added by login; a
 # reserved name is refused, and an operator claims it for someone.
 expect 201 POST "/account/orgs/$org" "$ann" '{"block":false}' >/dev/null
@@ -189,9 +211,11 @@ expect 201 POST /account/orgs/held "$ann" '{"block":true}' >/dev/null
 held="$(field "$(expect 201 POST /account/orgs/held/tokens "$ann" '{"can":["publish"],"days":1,"note":""}')" token)"
 status="$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "authorization: Bearer $held" -H 'content-type: application/vnd.bynk.tree-v1' --data-binary x "$url/api/held/probe/0.0.1")"
 [[ "$status" == 403 ]] || fail "a blocked organisation answered $status, not 403"
+expect 200 GET /account/me "$bob" >/dev/null
 expect 204 DELETE /account/session "$bob" >/dev/null
 expect 401 GET "/account/orgs/$org" "$bob" >/dev/null
-echo "check-accounts: revoked tokens, blocked names and signed-out sessions are refused"
+expect 401 GET /account/me "$bob" >/dev/null
+echo "check-accounts: revoked tokens, blocked names and signed-out sessions (/account/me too) are refused"
 
 # 9. The real client (R3.1, #2378): sign in with `bynk login` (the fake signs
 # in ann again), claim an organisation, add a member, mint a token straight

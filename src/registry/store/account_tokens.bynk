@@ -118,6 +118,15 @@ agent PublishToken {
 }
 
 ---
+A live session as `GET /account/me` shows it: the person, and when the
+session lapses (epoch milliseconds, as `SignedIn.expiresAt`).
+---
+type SessionNow = {
+	user: GitHubUser,
+	expiresAt: Int,
+}
+
+---
 A signed-in session, keyed by the sha256 (hex) of its account token.
 ---
 agent Session {
@@ -148,6 +157,25 @@ agent Session {
 		if until.map((t) => now < t).getOrElse(false) { user } else { None }
 	}
 
+	---
+	The person and the expiry of a session still live at `now`, else `None`
+	(never started, lapsed or signed out).
+	---
+	on call current(now: Instant) -> Effect[Option[SessionNow]] {
+		let until = expiresAt
+		match user {
+			Some(u) => match until {
+				Some(t) => if now < t {
+					Some(SessionNow { user: u, expiresAt: t.toEpochMillis() })
+				} else {
+					None
+				},
+				None => None,
+			},
+			None => None,
+		}
+	}
+
 	on call end() -> Effect[()] {
 		user := None
 		expiresAt := None
@@ -161,6 +189,13 @@ Who an account request comes from: the session its account token
 ---
 capability Accounts {
 	fn principal(token: Option[String]) -> Effect[Option[Principal]]
+	---
+	The live session an account token (`bynka_…`) names: the person and when
+	it lapses. `None` for no token, any other kind of token (an operator's
+	included: it is no person and has no expiry), and a session that is
+	unknown, lapsed or signed out. A web session (#35) extends this.
+	---
+	fn session(token: Option[String]) -> Effect[Option[SessionNow]]
 	---
 	Mint a session for `user`: the account token, shown once.
 	---
@@ -232,6 +267,19 @@ provides Accounts = AgentAccounts given Secrets, Random, Clock, Crypto {
 					Effect.pure(if operate { Some(Operator) } else { None })
 				}
 			},
+		}
+	}
+
+	fn session(token: Option[String]) -> Effect[Option[SessionNow]] {
+		match token {
+			Some(t) => if t.startsWith("bynka_") {
+				let digest <- Crypto.digest(Sha256, Bytes.fromUtf8(t))
+				let now <- Clock.now()
+				Session(digest.toHex()).current(now)
+			} else {
+				Effect.pure(None)
+			},
+			None => Effect.pure(None),
 		}
 	}
 
