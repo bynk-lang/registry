@@ -87,7 +87,10 @@ type LoginSub = String where Matches("[A-Za-z0-9_-]{43}\\.[A-Za-z0-9_-]{43}\\.[A
 A signed-in browser: the GitHub account whose numeric id is the cookie's `sub`.
 24 hours, slid by `POST /_/account/session/renew`, and a server-side record
 for each session (`sessions = true`) so a sign-out, or `revokeAll`, ends it
-before then. Never read by a route that changes state until slice 3 of #35.
+before then. Read by the account routes for people (`GET /_/account/me` and
+`/orgs`, renew, sign-out), and by the state-changing ones (#35, slice 3): claim,
+blocked, members, publish tokens and trusted publishers. Never by the publish
+API, the trusted exchange or an operator route.
 ---
 actor Web {
 	auth = SignedCookie(
@@ -139,8 +142,11 @@ and publish tokens. Every answer is JSON; every refusal is the protocol's
 (`Authorization: Bearer bynka_…`), or an operator token with `operate`. The
 web UI's origins may call it from a browser (`AppOrigins`), and a browser
 the GitHub web flow signed in holds a cookie that `GET /_/account/me`,
-`GET /_/account/orgs`, `POST /_/account/session/renew` and `DELETE
-/_/account/session` accept (#35). No other route reads it.
+`GET /_/account/orgs`, `POST /_/account/session/renew`, `DELETE
+/_/account/session` and `DELETE /_/account/sessions`, and the person routes that
+change state (claim, blocked, members, publish tokens, and trusted publishers in
+`trusted.bynk`), accept (#35). A bearer decides when one is sent. No other route
+reads it: not the publish API, the trusted exchange or an operator route.
 ---
 service account from http {
 	// The token is read from the header by hand, not by a Bearer actor, so
@@ -288,7 +294,7 @@ service account from http {
 	does); with none, a web session's cookie ends this browser's current
 	session and the cookie is deleted. Other sessions of the person, and
 	cookies from before this browser's last renewal, stay until they lapse:
-	`DELETE /_/account/sessions` (slice 3 of #35) is how to end them all. No
+	`DELETE /_/account/sessions` is how to end them all. No
 	credential, or a cookie the CSRF check refused, is `401`. An unsafe method.
 	---
 	@rateLimit(AccountLimit, key: clientIp)
@@ -310,6 +316,46 @@ service account from http {
 				},
 				Visitor => signInFirst[()](),
 			},
+		}
+	}
+
+	---
+	Sign out everywhere (Decision 7 of the design): ends every *web* session of
+	the person the cookie names, this browser's included, and deletes this
+	browser's cookie. Cookie only: any bearer is `401`, as no credential and a
+	cookie the CSRF check refused are. It never ends a device-flow account
+	token (`bynka_…`): those are keyed by digest and can't be listed per person,
+	so `DELETE /_/account/session` with the token (`bynk logout`) is how one
+	ends. The person is the cookie's verified `sub`, never a request value, and
+	only inside the absolute cap. An unsafe method.
+	---
+	@rateLimit(AccountLimit, key: clientIp)
+	@cache(noStore: true)
+	on DELETE("/_/account/sessions") (headers: RequestHeaders)
+		-> Effect[HttpResult[()]]
+		by who: Web | Visitor
+		given Accounts
+	{
+		let web: Option[Int] = match who {
+			Web(w) => Int.parse(w),
+			Visitor => None,
+		}
+		let Some(id) = web else { signInFirst[()]() }
+		if headers.bearer() != None {
+			signInFirst[()]()
+		} else {
+			let seen <- Accounts.principalOrWeb(None, Some(id))
+			match seen {
+				None => signInFirst[()](),
+				Some(_) => match WebId.of(id.toString()) {
+					Ok(sub) => {
+						let _ <- Web.revokeAll(sub)
+						let c <- Web.expire()
+						NoContent.withCookie(c)
+					},
+					Err(_) => problemAt500[()]("the web sessions could not be ended"),
+				},
+			}
 		}
 	}
 
@@ -450,13 +496,18 @@ service account from http {
 	name is claimable by an operator only.
 	---
 	@rateLimit(AccountLimit, key: clientIp)
+	@cache(noStore: true)
 	on POST("/_/account/orgs/:org") (org: String, body: ClaimRequest, headers: RequestHeaders)
 		-> Effect[HttpResult[ClaimAnswer]]
-		by v: Visitor
+		by who: Web | Visitor
 		given Accounts, Claimants, GitHub, NameBindings, Clock, CatalogueSync
 	{
-		let who <- Accounts.principal(headers.bearer())
-		match who {
+		let web: Option[Int] = match who {
+			Web(w) => Int.parse(w),
+			Visitor => None,
+		}
+		let caller <- Accounts.principalOrWeb(headers.bearer(), web)
+		match caller {
 			None => signInFirst[ClaimAnswer](),
 			Some(Person(u)) => if body.owner != None {
 				// Naming an owner is an operator's act.
@@ -674,13 +725,18 @@ service account from http {
 	}
 
 	@rateLimit(AccountLimit, key: clientIp)
+	@cache(noStore: true)
 	on PUT("/_/account/orgs/:org/blocked") (
 		org: String,
 		body: BlockRequest,
 		headers: RequestHeaders
-	) -> Effect[HttpResult[Acknowledged]] by v: Visitor given Accounts, CatalogueSync {
-		let who <- Accounts.principal(headers.bearer())
-		match who {
+	) -> Effect[HttpResult[Acknowledged]] by who: Web | Visitor given Accounts, CatalogueSync {
+		let web: Option[Int] = match who {
+			Web(w) => Int.parse(w),
+			Visitor => None,
+		}
+		let caller <- Accounts.principalOrWeb(headers.bearer(), web)
+		match caller {
 			None => signInFirst[Acknowledged](),
 			Some(p) => {
 				let changed <- Organisation(org).setBlocked(p, body.blocked)
@@ -702,13 +758,18 @@ service account from http {
 	Add a member by GitHub login; they are stored by GitHub's numeric id.
 	---
 	@rateLimit(AccountLimit, key: clientIp)
+	@cache(noStore: true)
 	on PUT("/_/account/orgs/:org/members/:login") (
 		org: String,
 		login: String,
 		headers: RequestHeaders
-	) -> Effect[HttpResult[Acknowledged]] by v: Visitor given Accounts, GitHub {
-		let who <- Accounts.principal(headers.bearer())
-		let Some(p) = who else { signInFirst[Acknowledged]() }
+	) -> Effect[HttpResult[Acknowledged]] by who: Web | Visitor given Accounts, GitHub {
+		let web: Option[Int] = match who {
+			Web(w) => Int.parse(w),
+			Visitor => None,
+		}
+		let caller <- Accounts.principalOrWeb(headers.bearer(), web)
+		let Some(p) = caller else { signInFirst[Acknowledged]() }
 		let found <- GitHub.lookup(login)
 		match found {
 			Err(why) => githubUnavailable[Acknowledged](why),
@@ -740,13 +801,18 @@ service account from http {
 	}
 
 	@rateLimit(AccountLimit, key: clientIp)
+	@cache(noStore: true)
 	on DELETE("/_/account/orgs/:org/members/:id") (org: String, id: String, headers: RequestHeaders)
 		-> Effect[HttpResult[Acknowledged]]
-		by v: Visitor
+		by who: Web | Visitor
 		given Accounts
 	{
-		let who <- Accounts.principal(headers.bearer())
-		let Some(p) = who else { signInFirst[Acknowledged]() }
+		let web: Option[Int] = match who {
+			Web(w) => Int.parse(w),
+			Visitor => None,
+		}
+		let caller <- Accounts.principalOrWeb(headers.bearer(), web)
+		let Some(p) = caller else { signInFirst[Acknowledged]() }
 		let Some(n) = Int.parse(id) else {
 			RawError(
 				NotFound,
@@ -765,13 +831,18 @@ service account from http {
 	Mint a publish token for the organisation: shown once, in the answer.
 	---
 	@rateLimit(AccountLimit, key: clientIp)
+	@cache(noStore: true)
 	on POST("/_/account/orgs/:org/tokens") (
 		org: String,
 		body: TokenRequest,
 		headers: RequestHeaders
-	) -> Effect[HttpResult[Minted]] by v: Visitor given Accounts {
-		let who <- Accounts.principal(headers.bearer())
-		match who {
+	) -> Effect[HttpResult[Minted]] by who: Web | Visitor given Accounts {
+		let web: Option[Int] = match who {
+			Web(w) => Int.parse(w),
+			Visitor => None,
+		}
+		let caller <- Accounts.principalOrWeb(headers.bearer(), web)
+		match caller {
 			None => signInFirst[Minted](),
 			Some(p) => if body.can == [] || !body.can.all((c) => c == "publish" || c == "yank") {
 				RawError(
@@ -805,13 +876,18 @@ service account from http {
 	}
 
 	@rateLimit(AccountLimit, key: clientIp)
+	@cache(noStore: true)
 	on DELETE("/_/account/orgs/:org/tokens/:id") (org: String, id: String, headers: RequestHeaders)
 		-> Effect[HttpResult[Acknowledged]]
-		by v: Visitor
+		by who: Web | Visitor
 		given Accounts
 	{
-		let who <- Accounts.principal(headers.bearer())
-		match who {
+		let web: Option[Int] = match who {
+			Web(w) => Int.parse(w),
+			Visitor => None,
+		}
+		let caller <- Accounts.principalOrWeb(headers.bearer(), web)
+		match caller {
 			None => signInFirst[Acknowledged](),
 			Some(p) => {
 				let changed <- Accounts.revoke(p, org, id)

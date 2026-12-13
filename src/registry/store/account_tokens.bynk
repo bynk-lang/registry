@@ -232,6 +232,14 @@ capability Accounts {
 	---
 	fn sessionOrWeb(token: Option[String], web: Option[Int]) -> Effect[Option[SessionNow]]
 	---
+	Who a state-changing person route acts for (#35, slice 3): what `principal`
+	says of a token when one is sent (a bearer decides: an invalid one is not
+	passed over for a cookie, and an operator token stays an operator), and
+	with none, the person of the web session `web` names, inside its absolute
+	cap. A cookie only ever yields a `Person`, never an `Operator`.
+	---
+	fn principalOrWeb(token: Option[String], web: Option[Int]) -> Effect[Option[Principal]]
+	---
 	Mint a session for `user`: the account token, shown once.
 	---
 	fn signIn(user: GitHubUser) -> Effect[SignedIn]
@@ -282,6 +290,24 @@ A session lasts 30 days.
 ---
 const SessionLasts: Duration = 30.days
 
+---
+Whether the token whose SHA-256 is `hex` is an operator token with `operate` in
+`REGISTRY_TOKENS`: the one place that decides who an operator is. `principal`
+and `principalOrWeb` both call it, so the two can't drift.
+---
+fn operatorPrincipal(hex: String) -> Effect[Option[Principal]] given Secrets {
+	let table <- Secrets.get("REGISTRY_TOKENS")
+	let entries: List[OperatorToken] = match table {
+		Some(text) => match Json.decode[List[OperatorToken]](text.reveal()) {
+			Ok(es) => es,
+			Err(_) => [],
+		},
+		None => [],
+	}
+	let operate = entries.any((e) => e.sha256 == hex && e.can.any((c) => c == "operate"))
+	Effect.pure(if operate { Some(Operator) } else { None })
+}
+
 provides Accounts = AgentAccounts given Secrets, Random, Clock, Crypto {
 	fn principal(token: Option[String]) -> Effect[Option[Principal]] {
 		match token {
@@ -294,17 +320,7 @@ provides Accounts = AgentAccounts given Secrets, Random, Clock, Crypto {
 					let found <- Session(hex).who(now)
 					Effect.pure(found.map((u) => Person(u)))
 				} else {
-					let table <- Secrets.get("REGISTRY_TOKENS")
-					let entries: List[OperatorToken] = match table {
-						Some(text) => match Json.decode[List[OperatorToken]](text.reveal()) {
-							Ok(es) => es,
-							Err(_) => [],
-						},
-						None => [],
-					}
-					let operate = entries.any((e) => e.sha256 == hex
-						&& e.can.any((c) => c == "operate"))
-					Effect.pure(if operate { Some(Operator) } else { None })
+					operatorPrincipal(hex)
 				}
 			},
 		}
@@ -340,6 +356,30 @@ provides Accounts = AgentAccounts given Secrets, Random, Clock, Crypto {
 					Effect.pure(seen.map(
 						(w) => SessionNow { user: w.user, expiresAt: w.capEndsAt }
 					))
+				},
+			},
+		}
+	}
+
+	fn principalOrWeb(token: Option[String], web: Option[Int]) -> Effect[Option[Principal]] {
+		match token {
+			Some(t) => {
+				let digest <- Crypto.digest(Sha256, Bytes.fromUtf8(t))
+				let hex = digest.toHex()
+				if t.startsWith("bynka_") {
+					let now <- Clock.now()
+					let found <- Session(hex).who(now)
+					Effect.pure(found.map((u) => Person(u)))
+				} else {
+					operatorPrincipal(hex)
+				}
+			},
+			None => match web {
+				None => Effect.pure(None),
+				Some(id) => {
+					let now <- Clock.now()
+					let seen <- WebAccount(id).current(now)
+					Effect.pure(seen.map((w) => Person(w.user)))
 				},
 			},
 		}

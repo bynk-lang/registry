@@ -27,7 +27,21 @@
 #      a cookie from before the last renewal that still works, and a key rotation
 #      (`WEB_SESSION_KEY_PREV`). The 24-hour idle and the 30-day cap are held by
 #      tests/web.bynk, which can move the clock.
-#   6. Operator tokens and wrong routes: `401`, nothing changed.
+#   6. Operator tokens and wrong routes: the publish API and its yank, the trusted
+#      exchange, the operator routes and the read of one organisation are `401`
+#      with a cookie, a status route answers as it does without one, and nothing
+#      changed.
+#   6b. The state-changing person routes (slice 3): claim, blocked, members,
+#      token mint and revoke, trusted-publisher register and delete, and `DELETE
+#      /_/account/sessions`. The Origin cases on each (an unlisted origin, a
+#      sibling subdomain, `null`, neither header, fetch metadata none, another
+#      scheme or port): `401`, nothing changed; a listed origin and `same-origin`
+#      act as the person; a claim of another name stays `403 claims_closed`;
+#      another person's cookie is refused as a bearer would be; a bearer decides
+#      (another person's bearer acts, an invalid or publish-token bearer beside a
+#      good cookie is `401`, an operator token stays the operator); and sign out
+#      everywhere ends every web session of the person but no device-flow token
+#      and no other person's session.
 #   7. Keys and the secret: the client secret unset, an empty, blank, short or
 #      malformed `WEB_SESSION_KEY` or `LOGIN_STATE_KEY`, a bad `_PREV`: the login
 #      routes answer `503`, a cookie request faults rather than being accepted,
@@ -439,35 +453,258 @@ token="$(field "$(cat "$work/b")" token)"
 expect 204 "a bearer sign-out from an unlisted origin" DELETE /_/account/session -H "authorization: Bearer $token" -H 'origin: https://evil.example' -H 'sec-fetch-site: cross-site'
 echo "check-web-signin: the device flow and its bearer sign-out are unchanged"
 
-# 9. A cookie reaches no other route: wrong routes are 401 and change nothing.
+# 9. A cookie reaches no route outside the list (#35, slice 3): the publish API,
+# its yank, the trusted exchange, the operator and status routes, and the read of
+# one organisation are `401` and change nothing. (The routes the cookie *does*
+# take are 10 to 13; scripts/check-cookie-routes.sh holds the list in the source.)
 signed_in
 good="$session"
+sub="$(field "$(as_cookie "$good" GET /_/account/me >/dev/null; cat "$work/b")" id)"
+login="$(field "$(as_cookie "$good" GET /_/account/me >/dev/null; cat "$work/b")" login)"
 next_ip
 for line in \
   "PUT /_/api/acme/probe/0.0.1 application/vnd.bynk.tree-v1" \
   "POST /_/api/acme/probe/0.0.1/yank application/json" \
+  "POST /_/api/acme/probe/0.0.1/unyank application/json" \
   "POST /_/account/trusted/exchange application/json {\"org\":\"acme\"}" \
   "POST /_/operator/catalogue/backfill application/json {\"phase\":\"\",\"cursor\":\"\",\"offset\":0,\"failures\":0}" \
-  "POST /_/account/orgs/$my_login application/json" \
-  "PUT /_/account/orgs/$my_login/blocked application/json" \
-  "PUT /_/account/orgs/$my_login/members/bob application/json" \
-  "DELETE /_/account/orgs/$my_login/members/102 application/json" \
-  "POST /_/account/orgs/$my_login/tokens application/json" \
-  "GET /_/account/orgs/$my_login application/json"; do
+  "POST /_/operator/withdraw/acme/probe/0.0.1 application/json {\"reason\":\"x\"}" \
+  "GET /_/operator/takedowns application/json" \
+  "POST /_/operator/memberships/rebuild application/json {\"offset\":0}" \
+  "GET /_/account/orgs/$login application/json"; do
   set -- $line
-  data='{"block":false,"blocked":true,"can":["publish"],"days":1,"note":"x"}'
+  data='{}'
   [[ $# -ge 4 ]] && data="$4"
-  got="$(as_cookie "$good" "$1" "$2" -H "origin: $listed" -H 'sec-fetch-site: same-origin' -H "content-type: $3" --data "$data")"
-  [[ "$got" == 401 ]] || fail "a cookie on $1 $2 answered $got, not 401: $(cat "$work/b")"
-  no_set_cookie "a cookie on $1 $2"
+  for h in "-H origin:$listed" "-H sec-fetch-site:same-origin"; do
+    next_ip
+    got="$(as_cookie "$good" "$1" "$2" $h -H "content-type: $3" --data "$data")"
+    [[ "$got" == 401 ]] || fail "a cookie on $1 $2 ($h) answered $got, not 401: $(cat "$work/b")"
+    no_set_cookie "a cookie on $1 $2"
+  done
 done
-# Nothing was claimed, blocked, minted or published.
-expect 404 "the person's organisation, after the cookie's attempts" GET "/_/account/orgs/$my_login" -H "authorization: Bearer $operator"
+# The status routes are public reads: a cookie changes nothing about their answer.
+for status in /_/status/export /_/status/catalogue; do
+  next_ip; anon="$(req GET "$status")"; anon_body="$(cat "$work/b")"
+  next_ip; got="$(as_cookie "$good" GET "$status" -H "origin: $listed")"
+  [[ "$got" == "$anon" && "$(cat "$work/b")" == "$anon_body" ]] || fail "a cookie changed the answer of $status: $got, not $anon"
+  no_set_cookie "a cookie on $status"
+done
+# Nothing was claimed, blocked, minted, published or withdrawn.
+expect 404 "the person's organisation, after the cookie's attempts" GET "/_/account/orgs/$login" -H "authorization: Bearer $operator"
 expect 200 "the cookie's organisations, still none" GET /_/account/orgs -H "cookie: __Host-session=$good"
 [[ "$(cat "$work/b")" == "[]" ]] || fail "the cookie's attempts left an organisation: $(cat "$work/b")"
-echo "check-web-signin: a cookie on the publish API, trusted exchange, operator and the other account routes is 401, and nothing was claimed"
+echo "check-web-signin: a cookie on the publish API and yank, the trusted exchange, the operator routes and the read of one organisation is 401, a status route answers as it does without one, and nothing changed"
 
-# 10. A rotation: the old key moves to _PREV, a new one signs, and the old cookie still reads.
+# A device-flow account token for a person (`device_token <login>`): the next
+# authorisation signs in the next of three, so ask until it is the one wanted.
+device_token() {
+  local want="$1" started poll t who
+  for _ in 1 2 3 4 5 6; do
+    started="$(req POST /_/account/login >/dev/null; cat "$work/b")"
+    poll="$(field "$started" poll)"
+    req POST /_/account/login/poll -H 'content-type: application/json' --data "{\"poll\":\"$poll\"}" >/dev/null
+    req POST /_/account/login/poll -H 'content-type: application/json' --data "{\"poll\":\"$poll\"}" >/dev/null
+    t="$(field "$(cat "$work/b")" token)"
+    who="$(field "$(req GET /_/account/me -H "authorization: Bearer $t" >/dev/null; cat "$work/b")" login)"
+    [[ "$who" == "$want" ]] && { echo "$t"; return; }
+  done
+  fail "no device-flow sign-in as $want"
+}
+# A web session cookie for a person (`web_cookie <login>`): ditto.
+web_cookie() {
+  local want="$1" who
+  for _ in 1 2 3 4 5 6; do
+    signed_in
+    who="$(field "$(as_cookie "$session" GET /_/account/me >/dev/null; cat "$work/b")" login)"
+    [[ "$who" == "$want" ]] && { echo "$session"; return; }
+  done
+  fail "no web sign-in as $want"
+}
+
+# 10. The state-changing person routes: the setup is the owner's, by bearer; the
+# cookie is a second browser of the same person.
+next_ip
+cookie="$(web_cookie "$login")"
+next_ip
+owner_token="$(device_token "$login")"
+other_login=bob; [[ "$login" == bob ]] && other_login=cy
+next_ip
+other_token="$(device_token "$other_login")"
+other_id="$(field "$(req GET /_/account/me -H "authorization: Bearer $other_token" >/dev/null; cat "$work/b")" id)"
+org="webco-$(python3 -c 'import secrets; print(secrets.token_hex(3))')"
+next_ip
+expect 201 "an operator's claim of the person's organisation" POST "/_/account/orgs/$org" -H "authorization: Bearer $operator" -H 'content-type: application/json' --data "{\"block\":false,\"owner\":\"$login\"}"
+next_ip
+expect 201 "a token minted by the owner's bearer" POST "/_/account/orgs/$org/tokens" -H "authorization: Bearer $owner_token" -H 'content-type: application/json' --data '{"can":["publish"],"days":1,"note":"setup"}'
+tok_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["info"]["id"])' "$work/b")"
+next_ip
+expect 201 "a trusted publisher registered by the owner's bearer" POST "/_/account/orgs/$org/trusted" -H "authorization: Bearer $owner_token" -H 'content-type: application/json' --data '{"repository":"conformance-fixture/widgets","workflow":".github/workflows/release.yml","environment":"release","can":["publish"]}'
+pub_id="$(field "$(cat "$work/b")" id)"
+# What the organisation holds, as the owner sees it: blocked, members, tokens, publishers.
+org_state() {
+  next_ip
+  [[ "$(req GET "/_/account/orgs/$org" -H "authorization: Bearer $owner_token")" == 200 ]] || fail "the organisation's view: $(cat "$work/b")"
+  python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["blocked"], sorted(m["id"] for m in d["members"]), sorted(t["id"] for t in d["tokens"]), sorted(t["id"] for t in d["trusted"]))' "$work/b"
+}
+before="$(org_state)"
+# [method path content-type body]: every state-changing route the cookie takes.
+routes=(
+  "POST /_/account/orgs/other-$org application/json {\"block\":false}"
+  "PUT /_/account/orgs/$org/blocked application/json {\"blocked\":true}"
+  "PUT /_/account/orgs/$org/members/$other_login application/json {}"
+  "DELETE /_/account/orgs/$org/members/$other_id application/json {}"
+  "POST /_/account/orgs/$org/tokens application/json {\"can\":[\"publish\"],\"days\":1,\"note\":\"web\"}"
+  "DELETE /_/account/orgs/$org/tokens/$tok_id application/json {}"
+  "POST /_/account/orgs/$org/trusted application/json {\"repository\":\"conformance-fixture/widgets\",\"workflow\":\".github/workflows/other.yml\",\"environment\":null,\"can\":[\"publish\"]}"
+  "DELETE /_/account/orgs/$org/trusted/$pub_id application/json {}"
+  "DELETE /_/account/sessions application/json {}"
+)
+# 10a. Origin: an unlisted origin, a sibling subdomain, `null`, neither header,
+# fetch metadata none (and more): the cookie arm refuses, nothing changes.
+for r in "${routes[@]}"; do
+  set -- $r
+  m="$1"; p="$2"; ct="$3"; data="$4"
+  while IFS='|' read -r what hdrs; do
+    next_ip
+    IFS=' ' read -r -a extra <<<"$hdrs"
+    args=()
+    for h in "${extra[@]}"; do [[ -n "$h" ]] && args+=(-H "$h"); done
+    got="$(as_cookie "$cookie" "$m" "$p" -H "content-type: $ct" --data "$data" "${args[@]}")"
+    [[ "$got" == 401 ]] || fail "$m $p from $what answered $got, not 401: $(cat "$work/b")"
+    no_set_cookie "$m $p from $what"
+    no_store "$m $p from $what"
+  done <<EOT
+an unlisted origin|origin:https://evil.example sec-fetch-site:cross-site
+a sibling subdomain|origin:https://other.bynk-lang.dev sec-fetch-site:same-site
+a sibling of the UI|origin:https://app.packages.bynk-lang.dev sec-fetch-site:same-site
+the origin null|origin:null sec-fetch-site:cross-site
+neither header|
+fetch metadata none|sec-fetch-site:none
+an unlisted origin and no fetch metadata|origin:https://evil.example
+an http scheme of the listed origin|origin:http://packages.bynk-lang.dev
+the listed origin with a port|origin:https://packages.bynk-lang.dev:8443
+EOT
+done
+[[ "$(org_state)" == "$before" ]] || fail "a refused request changed the organisation: $(org_state) (was $before)"
+next_ip
+expect 200 "the cookie after the refused unsafe requests" GET /_/account/me -H "cookie: __Host-session=$cookie"
+expect 200 "the device-flow token after them" GET /_/account/me -H "authorization: Bearer $owner_token"
+echo "check-web-signin: every state-changing person route, and sign-out-everywhere, from an unlisted origin, a sibling subdomain, null, no headers, fetch metadata none, another scheme or port: 401, nothing changed, nothing set"
+
+# 10b. A bearer admits what the cookie arm refused: it is no ambient credential.
+next_ip
+expect 200 "a bearer from an unlisted origin" PUT "/_/account/orgs/$org/blocked" -H "authorization: Bearer $owner_token" -H 'origin: https://evil.example' -H 'sec-fetch-site: cross-site' -H 'content-type: application/json' --data '{"blocked":false}'
+
+# 10c. From a listed origin, and from the same origin, the cookie acts as its
+# person, exactly as their bearer would.
+cookie_as() { # cookie_as <origin|same> <method> <path> <body> [curl args…]
+  local o="$1" m="$2" p="$3" d="$4"; shift 4
+  next_ip
+  if [[ "$o" == same ]]; then
+    as_cookie "$cookie" "$m" "$p" -H 'sec-fetch-site: same-origin' -H 'content-type: application/json' --data "$d" "$@"
+  else
+    as_cookie "$cookie" "$m" "$p" -H "origin: $listed" -H 'sec-fetch-site: cross-site' -H 'content-type: application/json' --data "$d" "$@"
+  fi
+}
+[[ "$(cookie_as listed PUT "/_/account/orgs/$org/blocked" '{"blocked":true}')" == 200 ]] || fail "the cookie couldn't block: $(cat "$work/b")"
+no_store "a cookie block"
+[[ "$(org_state)" == "True "* ]] || fail "the cookie's block didn't hold: $(org_state)"
+[[ "$(cookie_as same PUT "/_/account/orgs/$org/blocked" '{"blocked":false}')" == 200 ]] || fail "the cookie couldn't unblock"
+[[ "$(org_state)" == "False "* ]] || fail "the cookie's unblock didn't hold"
+[[ "$(cookie_as listed PUT "/_/account/orgs/$org/members/$other_login" '{}')" == 200 ]] || fail "the cookie couldn't add a member: $(cat "$work/b")"
+[[ "$(org_state)" == *"$other_id"* ]] || fail "the member wasn't added"
+[[ "$(cookie_as same DELETE "/_/account/orgs/$org/members/$other_id" '{}')" == 200 ]] || fail "the cookie couldn't remove a member: $(cat "$work/b")"
+[[ "$(org_state)" != *", $other_id]"* && "$(org_state)" != *"[$other_id"* ]] || fail "the member wasn't removed"
+[[ "$(cookie_as listed POST "/_/account/orgs/$org/tokens" '{"can":["publish"],"days":1,"note":"web"}')" == 201 ]] || fail "the cookie couldn't mint a token: $(cat "$work/b")"
+minted="$(field "$(cat "$work/b")" token)"
+[[ "$minted" == bynk_* ]] || fail "the minted token: $(cat "$work/b")"
+minted_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["info"]["id"])' "$work/b")"
+[[ "$(cookie_as same DELETE "/_/account/orgs/$org/tokens/$minted_id" '{}')" == 200 ]] || fail "the cookie couldn't revoke a token: $(cat "$work/b")"
+[[ "$(cookie_as listed POST "/_/account/orgs/$org/trusted" '{"repository":"conformance-fixture/widgets","workflow":".github/workflows/other.yml","environment":null,"can":["publish"]}')" == 201 ]] || fail "the cookie couldn't register a publisher: $(cat "$work/b")"
+reg_id="$(field "$(cat "$work/b")" id)"
+[[ "$(cookie_as same DELETE "/_/account/orgs/$org/trusted/$reg_id" '{}')" == 200 ]] || fail "the cookie couldn't remove a publisher: $(cat "$work/b")"
+[[ "$(org_state)" == "$before" ]] || fail "the cookie's own changes didn't undo: $(org_state) (was $before)"
+echo "check-web-signin: from a listed origin and from the same origin the cookie blocks, adds and removes a member, mints and revokes a token, registers and removes a publisher, as its person"
+
+# 10d. A claim stays what the bearer's is: another person's name is claims_closed
+# (organisation claims are an operator's for now, #61), whatever the credential.
+for cred in "cookie" "bearer"; do
+  if [[ "$cred" == cookie ]]; then
+    got="$(cookie_as listed POST "/_/account/orgs/other-$org" '{"block":false}')"
+  else
+    next_ip; got="$(req POST "/_/account/orgs/other-$org" -H "authorization: Bearer $owner_token" -H 'content-type: application/json' --data '{"block":false}')"
+  fi
+  [[ "$got" == 403 && "$(field "$(cat "$work/b")" error)" == claims_closed ]] || fail "a $cred claim of another name answered $got: $(cat "$work/b")"
+done
+# Naming an owner is an operator's act, which a cookie never is.
+[[ "$(cookie_as listed POST "/_/account/orgs/$login" "{\"block\":false,\"owner\":\"$other_login\"}")" == 403 ]] || fail "a cookie named an owner: $(cat "$work/b")"
+expect 404 "the name the cookie's refused claims would have made" GET "/_/account/orgs/other-$org" -H "authorization: Bearer $operator"
+echo "check-web-signin: a cookie's claim of another name, or of one for someone else, is 403 claims_closed, as a bearer's is, and claims nothing"
+
+# 10e. A person without rights is refused as with a bearer, and nothing changes:
+# another person's organisation, by their cookie.
+other_cookie="$(web_cookie "$other_login")"
+for r in "PUT /_/account/orgs/$org/blocked {\"blocked\":true}" "PUT /_/account/orgs/$org/members/$other_login {}"; do
+  set -- $r
+  next_ip
+  got="$(as_cookie "$other_cookie" "$1" "$2" -H "origin: $listed" -H 'sec-fetch-site: cross-site' -H 'content-type: application/json' --data "$3")"
+  [[ "$got" == 403 ]] || fail "$1 $2 by another person's cookie answered $got, not 403: $(cat "$work/b")"
+done
+[[ "$(org_state)" == "$before" ]] || fail "another person's cookie changed the organisation"
+echo "check-web-signin: a person's cookie on someone else's organisation is refused as a bearer would be, and changes nothing"
+
+# 10f. Precedence: a bearer decides. The owner's cookie with another person's
+# bearer acts as that person (refused); an invalid one, a publish token
+# or a malformed bearer beside a good cookie is 401; and an operator token beside
+# one stays the operator, never the cookie's person.
+next_ip
+got="$(as_cookie "$cookie" PUT "/_/account/orgs/$org/blocked" -H "origin: $listed" -H "authorization: Bearer $other_token" -H 'content-type: application/json' --data '{"blocked":true}')"
+[[ "$got" == 403 ]] || fail "the cookie's person acted under another person's bearer: $got $(cat "$work/b")"
+for bad in "bynka_00ff" "bynk_$(python3 -c 'import secrets; print(secrets.token_hex(32))')" "not-a-token"; do
+  for r in "PUT /_/account/orgs/$org/blocked {\"blocked\":true}" "POST /_/account/orgs/$org/tokens {\"can\":[\"publish\"],\"days\":1,\"note\":\"x\"}" "DELETE /_/account/orgs/$org/tokens/$tok_id {}" "POST /_/account/orgs/$org/trusted {\"repository\":\"conformance-fixture/widgets\",\"workflow\":\"w.yml\",\"environment\":null,\"can\":[\"publish\"]}" "DELETE /_/account/sessions {}"; do
+    set -- $r
+    next_ip
+    got="$(as_cookie "$cookie" "$1" "$2" -H "origin: $listed" -H 'sec-fetch-site: cross-site' -H "authorization: Bearer $bad" -H 'content-type: application/json' --data "$3")"
+    [[ "$got" == 401 ]] || fail "$1 $2 with the bearer '$bad' beside a good cookie answered $got, not 401: $(cat "$work/b")"
+    no_set_cookie "$1 $2 with a bad bearer"
+  done
+done
+next_ip
+got="$(as_cookie "$cookie" POST "/_/account/orgs/other-$org" -H "origin: $listed" -H "authorization: Bearer $operator" -H 'content-type: application/json' --data '{"block":false}')"
+[[ "$got" == 400 ]] || fail "an operator token beside a cookie wasn't the operator (a claim naming no owner is 400): $got $(cat "$work/b")"
+[[ "$(org_state)" == "$before" ]] || fail "a precedence case changed the organisation"
+expect 200 "the cookie, after the precedence cases" GET /_/account/me -H "cookie: __Host-session=$cookie"
+echo "check-web-signin: a bearer decides on the state-changing routes: another person's acts, an invalid one is 401 beside a good cookie, an operator token stays the operator"
+
+# 11. Sign out everywhere: every web session of the person ends; their device-flow
+# account token doesn't; another person's web session doesn't.
+second="$(web_cookie "$login")"
+third="$(web_cookie "$login")"
+expect 200 "the person's three cookies" GET /_/account/me -H "cookie: __Host-session=$second"
+next_ip
+got="$(as_cookie "$cookie" DELETE /_/account/sessions -H "authorization: Bearer $owner_token" -H "origin: $listed")"
+[[ "$got" == 401 ]] || fail "sign out everywhere took a bearer: $got"
+expect 401 "sign out everywhere with nothing" DELETE /_/account/sessions -H "origin: $listed"
+next_ip
+expect 204 "sign out everywhere" DELETE /_/account/sessions -H "cookie: __Host-session=$cookie" -H "origin: $listed" -H 'sec-fetch-site: cross-site'
+no_store "sign out everywhere"
+setcookies | grep '^__Host-session=' | grep -qE 'Max-Age=0|expires=' || fail "sign out everywhere didn't delete the cookie: $(setcookies)"
+for c in "$cookie" "$second" "$third" "$good"; do
+  next_ip
+  expect 401 "a web session of the person after signing out everywhere" GET /_/account/me -H "cookie: __Host-session=$c"
+done
+next_ip
+expect 200 "another person's web session" GET /_/account/me -H "cookie: __Host-session=$other_cookie"
+expect 200 "the device-flow account token of the same person" GET /_/account/me -H "authorization: Bearer $owner_token"
+expect 200 "the owner's token still acts" PUT "/_/account/orgs/$org/blocked" -H "authorization: Bearer $owner_token" -H 'content-type: application/json' --data '{"blocked":false}'
+# A signed-out cookie can do nothing any more.
+[[ "$(cookie_as listed PUT "/_/account/orgs/$org/blocked" '{"blocked":true}')" == 401 ]] || fail "a signed-out cookie still blocked"
+[[ "$(org_state)" == "$before" ]] || fail "a signed-out cookie changed the organisation"
+echo "check-web-signin: sign out everywhere ends every web session of the person and no device-flow token or other person's session, takes no bearer, and a signed-out cookie acts no more"
+
+# 12. A rotation: the old key moves to _PREV, a new one signs, and the old cookie still reads.
+signed_in
+good="$session"
 stop
 serve "WEB_SESSION_KEY=$web_key2" "WEB_SESSION_KEY_PREV=$web_key" "LOGIN_STATE_KEY=$login_key" "GITHUB_CLIENT_SECRET=$client_secret"
 next_ip
