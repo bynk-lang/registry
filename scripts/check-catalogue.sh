@@ -173,7 +173,8 @@ assert isinstance(d["generated"], int), d
 # The entry repeats the latest version's publish time (#31): precise, since the
 # package passed through its agent, and anonymous until the publisher is recorded.
 pub = d["packages"][0].pop("published")
-assert isinstance(pub["at"], int) and pub["at"] > 0 and "approximate" not in pub and "by" not in pub, pub
+# The publish used an operator token from `REGISTRY_TOKENS`: the row says so, and says nothing more.
+assert isinstance(pub["at"], int) and pub["at"] > 0 and "approximate" not in pub and pub["by"] == {"kind": "operator"}, pub
 assert d["packages"] == [{"name": "conformance-fixture/greeting", "latest": "0.1.0", "versions": 1,
                           "yanked": 0, "withdrawn": 0, "allYanked": False}], d
 PY
@@ -193,7 +194,8 @@ echo "check-catalogue: public, max-age=60, a revalidating tag, the same bytes wi
 
 # 5b. The publish records (#31): `/_/meta/<org>/<package>` is cached the same
 # way, the same bytes for everyone, any origin may read it, and nothing else
-# under `_/meta/` is served. It carries the version's time and no publisher yet.
+# under `_/meta/` is served. It carries the version's time and its publisher: an
+# operator token's, from the token, and never a digest of it.
 meta="/_/meta/$org/greeting"
 [[ "$(status "$url$meta")" == 200 ]] || fail "$meta isn't served"
 [[ "$(header cache-control "$url$meta")" == "public, max-age=60" ]] || fail "$meta isn't public, max-age=60"
@@ -208,7 +210,7 @@ text = sys.argv[1]
 m = json.loads(text)
 assert m["v"] == 1 and list(m["versions"]) == ["0.1.0"], m
 v = m["versions"]["0.1.0"]
-assert isinstance(v["at"], int) and v["at"] > 0 and v["approximate"] is False and v["by"] is None, v
+assert isinstance(v["at"], int) and v["at"] > 0 and v["approximate"] is False and v["by"] == {"kind": "operator"}, v
 assert v["yankedAt"] is None and v["withdrawnAt"] is None, v
 # No token, and no digest of one, is anywhere in what is served.
 for token in sys.argv[2:]:
@@ -218,7 +220,7 @@ for path in _/meta/_/greeting _/meta/Conformance-Fixture/greeting "_/meta/$org/n
   [[ "$(status "$url/$path")" == 404 ]] || fail "/$path is served"
   [[ "$(header cache-control "$url/$path")" == no-store ]] || fail "/$path's 404 can be stored"
 done
-echo "check-catalogue: $meta is public, max-age=60, revalidating, the same for everyone, and holds a time and no token"
+echo "check-catalogue: $meta is public, max-age=60, revalidating, the same for everyone, and holds a time and the operator, and no token"
 
 # 6. Nothing else under the catalogue's prefixes is served, whatever is asked.
 for path in _/catalogue/conformance-fixture/greeting _/catalogue/_ready _/catalogue/_blocked/evil _/served/catalogue.json _/served/catalogue.1.json _/catalogue/ _/served/; do

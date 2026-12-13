@@ -37,9 +37,9 @@ service api from http {
 		if !allowed {
 			rateLimited[Line]()
 		} else {
-			let denied <- Tokens.check(headers.bearer(), org, "publish")
-			let None = denied else match {
-				Some(d) => denial[Line](d),
+			let checked <- Tokens.check(headers.bearer(), org, "publish")
+			let Ok(by) = checked else match {
+				Err(d) => denial[Line](d),
 			}
 			let name = "\(org)/\(package)"
 			let admitted <- Admit.admit(body, name, version)
@@ -100,10 +100,10 @@ service api from http {
 						metadata: Map.empty(),
 						onlyIf: Absent,
 					})
-					// No publisher is recorded yet: who published comes from the
-					// token, and `Tokens.check` returns only a denial (design, S4).
+					// Who published is what the token says (`by`), never a header, a
+					// note or a body field.
 					let now <- Clock.now()
-					let appended <- PackageIndex(name).append(line, now.toEpochMillis(), None)
+					let appended <- PackageIndex(name).append(line, now.toEpochMillis(), by)
 					match appended {
 						Exists => versionExists(name, version),
 						Fresh(l) => {
@@ -135,10 +135,10 @@ service api from http {
 		if !allowed {
 			rateLimited[Yanked]()
 		} else {
-			let denied <- Tokens.check(headers.bearer(), org, "yank")
-			match denied {
-				Some(d) => denial[Yanked](d),
-				None => {
+			let checked <- Tokens.check(headers.bearer(), org, "yank")
+			match checked {
+				Err(d) => denial[Yanked](d),
+				Ok(_) => {
 					let now <- Clock.now()
 					let changed <- PackageIndex("\(org)/\(package)").setYanked(
 						version,
@@ -183,10 +183,10 @@ service api from http {
 		if !allowed {
 			rateLimited[Yanked]()
 		} else {
-			let denied <- Tokens.check(headers.bearer(), org, "yank")
-			match denied {
-				Some(d) => denial[Yanked](d),
-				None => {
+			let checked <- Tokens.check(headers.bearer(), org, "yank")
+			match checked {
+				Err(d) => denial[Yanked](d),
+				Ok(_) => {
 					let now <- Clock.now()
 					let changed <- PackageIndex("\(org)/\(package)").setYanked(
 						version,

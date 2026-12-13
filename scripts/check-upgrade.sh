@@ -460,6 +460,11 @@ else
   echo "check-upgrade: an archive stored under _/dl/ by $base is served after the upgrade"
 fi
 
+# Whether the older tree already keeps publish records (#31, S3 onwards): then
+# what it published has precise times and, as S4 isn't there, no publisher; an
+# older one recorded nothing, and the backfill makes approximate, anonymous ones.
+if [[ -f "$work/old/src/registry/store/publish_records.bynk" ]]; then old_records=yes; else old_records=no; fi
+
 # 7. The package catalogue (#30). The older tree wrote no rows and no document,
 # so this tree has none until an operator backfills; the backfill gives the
 # right document, a repeat gives the same one, and a publish after the upgrade
@@ -482,10 +487,10 @@ expect 401 POST "$backfill_path" "$ann" '{"phase":"packages","cursor":"","offset
 [[ "$(code "$url/_/catalogue.json")" == 404 ]] || fail "a refused backfill made the catalogue servable"
 backfill >/dev/null
 doc="$(curl -s "$url/_/catalogue.json")"
-python3 - "$doc" "$org" "$borg" <<'PY' || fail "the catalogue after the backfill is wrong: $doc"
+python3 - "$doc" "$org" "$borg" "$old_records" <<'PY' || fail "the catalogue after the backfill is wrong: $doc"
 import json, sys
 d = json.loads(sys.argv[1])
-org, borg = sys.argv[2:4]
+org, borg, old_records = sys.argv[2:5]
 names = [p["name"] for p in d["packages"]]
 assert names == [f"{org}/probe"], names  # the blocked organisation's package is left out
 p = d["packages"][0]
@@ -495,7 +500,8 @@ assert d["version"] == 1 and d["count"] == 1 and d["next"] is None, d
 # The entry's publish time is the approximate one the backfill read from the
 # archive (#31): the older tree recorded none, and a backfill invents no publisher.
 pub = p["published"]
-assert isinstance(pub["at"], int) and pub["approximate"] is True and "by" not in pub, pub
+# From a tree that already records, its time is precise, and it recorded no publisher.
+assert isinstance(pub["at"], int) and pub.get("approximate") == (True if old_records == "no" else None) and "by" not in pub, pub
 PY
 # The older tree published with no record of when or by whom. Its lines read
 # here, and the backfill gave each version an approximate, anonymous record: the
@@ -504,17 +510,24 @@ PY
 meta="$url/_/meta/$org/probe"
 [[ "$(code "$meta")" == 200 ]] || fail "this tree doesn't serve the older tree's package's publish records after the backfill"
 meta_doc="$(curl -s "$meta")"
-python3 - "$meta_doc" <<'PY' || fail "the approximate publish records are wrong: $meta_doc"
+python3 - "$meta_doc" "$old_records" <<'PY' || fail "the approximate publish records are wrong: $meta_doc"
 import json, sys
 m = json.loads(sys.argv[1])
+approximate = sys.argv[2] == "no"
 assert m["v"] == 1 and sorted(m["versions"]) == ["0.1.0", "0.1.5", "0.2.0"], m
 for version in ("0.1.0", "0.2.0"):
     v = m["versions"][version]
-    assert isinstance(v["at"], int) and v["at"] > 0 and v["approximate"] is True and v["by"] is None, (version, v)
+    assert isinstance(v["at"], int) and v["at"] > 0 and v["approximate"] is approximate and v["by"] is None, (version, v)
 gone = m["versions"]["0.1.5"]
-assert gone["at"] is None and gone["approximate"] is True and gone["by"] is None, gone
-for v in m["versions"].values():
-    assert v["yankedAt"] is None and v["withdrawnAt"] is None, v  # the older tree kept no times
+if approximate:
+    assert gone["at"] is None and gone["approximate"] is True and gone["by"] is None, gone
+    for v in m["versions"].values():
+        assert v["yankedAt"] is None and v["withdrawnAt"] is None, v  # the older tree kept no times
+else:
+    # What the older tree recorded is kept, and none of it names a publisher (its
+    # grants had none: decision 7).
+    assert isinstance(gone["at"], int) and gone["approximate"] is False and gone["by"] is None, gone
+    assert isinstance(gone["withdrawnAt"], int), gone
 PY
 backfill >/dev/null
 [[ "$(curl -s "$url/_/catalogue.json")" == "$doc" ]] || fail "a second backfill changed the catalogue"
@@ -533,8 +546,24 @@ python3 - "$(curl -s "$meta")" "$meta_doc" <<'PY' || fail "a publish after the u
 import json, sys
 now, before = json.loads(sys.argv[1])["versions"], json.loads(sys.argv[2])["versions"]
 assert now["0.3.0"]["approximate"] is False and isinstance(now["0.3.0"]["at"], int), now
+# The token that published it was minted by a member before the upgrade: its grant
+# has no publisher, and the version records none (design, decision 7).
+assert now["0.3.0"]["by"] is None, now["0.3.0"]
 for version, v in before.items():
     assert now[version] == v, (version, now[version], v)
+PY
+# A token minted after the upgrade carries its publisher: a member of the
+# organisation, from the grant, and nothing that identifies the person. The one
+# minted before it still records none.
+fresh="$(field "$(expect 201 POST "$route/account/orgs/$org/tokens" "$bob" '{"can":["publish"],"days":7,"note":"trusted publisher: evil/repo"}')" token)"
+put_version "$fresh" "$org" 0.3.1
+python3 - "$(curl -s "$meta")" "$fresh" "$org" <<'PY' || fail "a publish after the upgrade by a new token isn't attributed to a member, or the old grant's now is: $(curl -s "$meta")"
+import hashlib, json, sys
+text, token, org = sys.argv[1], sys.argv[2], sys.argv[3]
+v = json.loads(text)["versions"]
+assert v["0.3.1"]["by"] == {"kind": "member", "org": org}, v["0.3.1"]
+assert v["0.3.0"]["by"] is None and v["0.2.0"]["by"] is None, v
+assert "evil" not in text and token not in text and hashlib.sha256(token.encode()).hexdigest() not in text, text
 PY
 # A repeat of the takedown the older tree logged is still 409 with the catalogue
 # served: its record says `none`, which is done.

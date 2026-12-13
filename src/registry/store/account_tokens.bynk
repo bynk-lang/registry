@@ -27,6 +27,13 @@ type Grant = {
 	can: List[String],
 	expiresAt: Instant,
 	revoked: Bool,
+	---
+	Who minted it, at organisation level only (design, section 8): `Member`
+	for a person, `Trusted(repository)` for a trusted publisher's exchange,
+	`OperatorToken` for an operator. `None` for a grant stored before this
+	field (Decision 7): its versions record no publisher.
+	---
+	by: Option[Publisher] = None,
 }
 
 ---
@@ -57,7 +64,13 @@ type SessionV1 = {
 ---
 A publish token checked at publish time.
 ---
-type TokenCheck = enum { Allowed, NotIssued, Lapsed, Revoked, OtherOrg, CantDo }
+type TokenCheck =
+	| Allowed(by: Option[Publisher])
+	| NotIssued
+	| Lapsed
+	| Revoked
+	| OtherOrg
+	| CantDo
 
 ---
 One publish token, keyed by the sha256 (hex) of the token: the one lookup a
@@ -77,6 +90,7 @@ agent PublishToken {
 			can: g.can,
 			expiresAt: Instant.fromEpochMillis(g.expiresAt),
 			revoked: g.revoked,
+			by: None,
 		})
 	}
 
@@ -109,7 +123,7 @@ agent PublishToken {
 					if g.org != org {
 						OtherOrg
 					} else {
-						if !g.can.any((c) => c == can) { CantDo } else { Allowed }
+						if !g.can.any((c) => c == can) { CantDo } else { Allowed(g.by) }
 					}
 				}
 			},
@@ -225,13 +239,18 @@ capability Accounts {
 	---
 	Mint a publish token for `org`, as `who`, lasting `lasts`:
 	the token (shown once) and how it is listed, or why it was refused.
+	`repository` is set only by the trusted exchange, from the verified
+	workload claim: the grant then records `Trusted(repository)` (when it is
+	the shape of one) and never anything else. Otherwise a person records
+	`Member` and an operator `OperatorToken`.
 	---
 	fn mint(
 		who: Principal,
 		org: String,
 		can: List[String],
 		lasts: Duration,
-		note: String
+		note: String,
+		repository: Option[String]
 	) -> Effect[Result[Minted, Changed]]
 	fn revoke(who: Principal, org: String, id: String) -> Effect[Changed]
 }
@@ -351,7 +370,8 @@ provides Accounts = AgentAccounts given Secrets, Random, Clock, Crypto {
 		org: String,
 		can: List[String],
 		lasts: Duration,
-		note: String
+		note: String,
+		repository: Option[String]
 	) -> Effect[Result[Minted, Changed]] {
 		let raw <- Random.bytes(32)
 		let token = "bynk_".concat(raw.toHex())
@@ -362,6 +382,13 @@ provides Accounts = AgentAccounts given Secrets, Random, Clock, Crypto {
 		let minter = match who {
 			Person(u) => u.id,
 			Operator => 0,
+		}
+		let by: Option[Publisher] = match repository {
+			Some(r) => if validRepository(r) { Some(Trusted(r)) } else { None },
+			None => match who {
+				Person(_) => Some(Member),
+				Operator => Some(OperatorToken),
+			},
 		}
 		let info = TokenInfo {
 			id: id,
@@ -378,6 +405,7 @@ provides Accounts = AgentAccounts given Secrets, Random, Clock, Crypto {
 					can: can,
 					expiresAt: until,
 					revoked: false,
+					by: by,
 				})
 				Effect.pure(Ok(Minted { token: token, info: info }))
 			},

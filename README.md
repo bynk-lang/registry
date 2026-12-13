@@ -75,7 +75,7 @@ service is seen there before it is released.
 | `src/registry/paths.bynk` | `commons registry.paths`: the object keys, and the name rules that guard them |
 | `review/` | Dated snapshots written for the maintainer (for example an issue triage). Their line references go stale, and they are not the specification |
 | `design/` | Design documents; Settled ones record what was decided and when |
-| `tests/` | Unit tests: the key rules, and the read paths against a stubbed bucket; `claims.bynk` is the claims bound to GitHub (the name mapping, a person's claim and each refusal, `block`, a stale login, export and restore of a binding); `records.bynk` is the publish records (the first time kept, the yank and withdrawal times, the organisation-level publisher, the route, a restore's adoption and the approximate backfill) |
+| `tests/` | Unit tests: the key rules, and the read paths against a stubbed bucket; `publisher.bynk` is who published (each of the three kinds from its token, a forged claim ignored, an older grant recording none, no person or digest anywhere, and the refusals); `claims.bynk` is the claims bound to GitHub (the name mapping, a person's claim and each refusal, `block`, a stale login, export and restore of a binding); `records.bynk` is the publish records (the first time kept, the yank and withdrawal times, the organisation-level publisher, the route, a restore's adoption and the approximate backfill) |
 | `seed/seed.sh` | Upload a `bynk registry` directory into the bucket, refusing one that holds the service's own objects (see "Seeding") |
 | `scripts/check-read-path.sh` | The read path end to end, and its caching headers, as CI runs it |
 | `scripts/check-publish.sh` | The publish API end to end, as CI runs it |
@@ -330,11 +330,15 @@ malformed name or anything else under `_/meta/`.
   words and escapes the repository. **It names an organisation or a repository
   and nothing else: never a token or its digest, and never a person's id or
   login**, stored or served. The export copies these records into a backup that
-  is never pruned, so nothing in them could be erased on request. Registering a
-  trusted publisher publishes its repository's name. **This release records no
-  publisher yet**: `by` is `null` for every version until the publisher is taken
-  from the token that published (the design's S4); nothing is guessed from a
-  token's note.
+  is never pruned, so nothing in them could be erased on request. **Registering a
+  trusted publisher publishes its repository's name** (`trusted publisher:
+  acme/money`), for every version it publishes, to anyone. The publisher comes
+  from the token that published, and nowhere else: a trusted publisher's exchange
+  (the verified repository), a member's token (`member of acme`) or an operator
+  token (`operator`). A token's note, a header or a field in a request that claims
+  a publisher is ignored. A version published with a token minted before the
+  publisher was recorded shows `null`: "member of" would be a guess a note can't
+  vouch for, so none is made.
 - The records are the agent's, kept beside its lines and never in a line, so the
   signed lines and the index file are unchanged. The object `_/meta/<org>/<package>`
   is their projection, written in the same call as the line. **A publish never
