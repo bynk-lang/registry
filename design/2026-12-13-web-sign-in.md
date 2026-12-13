@@ -91,7 +91,7 @@ capped session still live in `WebSessions` (a stolen one included) stays dead.
 **Sign-out** (`Web.expire()`) ends this browser's *current* session only. Renewals
 don't end the old session (Q4), so a cookie the browser held before its last renewal,
 or one stolen then, stays valid until it lapses, at most 24 hours. That is accepted,
-and pinned by a test; "sign out everywhere" is the answer to a suspected theft.
+and pinned by a test; "sign out everywhere" is the answer to a suspected theft (Q9).
 
 **Redirects and secrets.**
 - `GITHUB_CLIENT_SECRET` is read with `Secrets.get(...).reveal()` only inside the
@@ -102,7 +102,8 @@ and pinned by a test; "sign out everywhere" is the answer to a suspected theft.
   not `//`, no `\`, no control characters, at most 256 bytes) and carried in the
   signed state cookie, not re-read from the callback.
 - Every answer on these routes is `no-store`, including the redirects and the
-  `Set-Cookie`. No `Vary: Cookie` anywhere; none of the account routes is `@cache`.
+  `Set-Cookie`. No `Vary: Cookie` anywhere, and no account route is cacheable: each is
+  `noStore`, and none uses `@cache(scope: public)`.
 
 **Stored shape.** `Session` is **unchanged** (the CLI keeps its agent, so no
 `migrate from 2`). New: `WebAccount` and the generated `WebSessions`, both
@@ -168,6 +169,13 @@ still read and that the new agents start empty.
    (verification only, chosen by the cookie's `kid`), set a new `WEB_SESSION_KEY`, deploy,
    and drop `_PREV` after 24 hours (30 days for a full cap). Both rows join the README's
    Secrets table in slice 1.
+9. **Pre-renewal cookies outliving sign-out.** (a) Accept: sign-out ends the current
+   session; older ones lapse within 24 hours. (b) Sign-out calls `Web.revokeAll(id)`, which
+   also signs out every other device. (c) Renewal ends the old session (`Web.expire()`),
+   so a parallel request still carrying it is refused and a tab can be logged out.
+   **Recommend (a)**, with "sign out everywhere" for a suspected theft. (b) is the cheap
+   way to close the window if the maintainer prefers it, at the price of surprising
+   people with several devices. Either way a replay test pins the choice.
 
 ## Operator steps (outside git)
 
