@@ -114,7 +114,7 @@ suite registry.store {
 	}
 
 	case "a publish through the route is recorded with its time and no publisher, and the token appears nowhere" {
-		stub Tokens.check(_, _, _) returns None
+		stub Tokens.check(_, _, _) returns Ok(None)
 		stub Quota.admits(_, _, _, _, _) returns Within
 		stub Admit.admit(_, _, _) returns Ok(Admitted { name: "acme/money", version: "1.0.0", checksum: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", deps: [], npm: [], toolchain: None, archive: Bytes.fromUtf8("tree") })
 		stub Signing.sign(_) returns Ok(Line { name: "acme/money", version: "1.0.0", checksum: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", deps: [], npm: [], toolchain: None, yanked: false, withdrawn: None, sig: "c2ln" })
