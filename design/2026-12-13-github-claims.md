@@ -1,0 +1,244 @@
+# Organisation claims bound to GitHub (refs #34)
+
+**Status: Draft** · 13 December 2026 · Lane G1 · Refs #34 · Design only: no service code.
+
+Today any signed-in person can claim any free organisation name, first come. The maintainer's concern is squatting, and their proposal is that a claim must be made against a GitHub organisation (or a person's own GitHub login) that the claimant really controls, since identity here is already GitHub. This document works out how to prove that control, what it changes for members, renames, operators and the web sign-in, and in what slices to build it. It ends with numbered open questions for the maintainer; nothing here is decided until they are answered.
+
+**Read first:** the README (the specification), `design/2026-12-13-catalogue.md` and `design/2026-12-13-web-sign-in.md` (Settled). This document follows their conventions and changes neither.
+
+## 1. What the code shows
+
+- **A claim is a name and a first-come check.** `POST /_/account/orgs/<org>` (`accounts.bynk`, about line 179) checks `isOrg`, asks `Claimants.claimantOf` who the claim is for (the signed-in person, or for an operator the GitHub user named in `owner`), refuses `isReserved(org)` unless an operator is claiming, then calls `Organisation(org).claim(user, block)`, which sets `owner` if there is none and answers `Taken` otherwise. Nothing relates the name to the claimant. `block: true` holds a name "without publishing" and needs nothing more, so it is the cheapest squat there is.
+- **An organisation stores a person, not a GitHub account.** `Organisation` holds `owner: Option[GitHubUser]` (`{id, login}`), a `members` map keyed by GitHub id, `blocked`, `tokens` and `trusted`. A `Memberships(user id)` agent lists a person's organisation names (#34); the `Directory` lists every organisation for the export.
+- **Sign-in asks GitHub for nothing.** `github.bynk` runs the device flow with `GITHUB_CLIENT_ID` and no scopes, uses the access token once, on `GET /user`, to learn `{id, login}`, and drops it (README "Accounts": "no GitHub credential kept"). Web sign-in (Settled) keeps that: OAuth app, no scopes, now with a client secret for the redirect flow.
+- **The server already calls GitHub as itself.** `GITHUB_API_TOKEN` (a fine-grained token with no permissions) backs `lookup(login)` and `repository(fullName)`. Only a `404` means "no such name"; anything else is `502 github` and nothing changes (README "When GitHub fails"). That rule is the model for every new call here.
+- **Ids, not names, are what the registry already trusts.** Members and trusted publishers are stored by GitHub's numeric id, because a login "can be renamed and reused, an id can't" (`organisations.bynk`; README "Trusted publishing").
+- **Operators.** A token with `operate` acts as any organisation's owner through the account API, claims a reserved name for its rightful owner, and so settles disputes (README "Accounts" and "Names"). There is no transfer operation.
+- **The two organisations that exist.** Production has the maintainer's account and the operator-claimed `bynk-probe` (package `bynk-probe/hello`; it starts with `bynk-`, so `isReserved` holds it for operators).
+- **A cron exists.** `export.bynk` has an hourly `on schedule`, and the catalogue design adds a one-minute tick, so a background re-check is not a new kind of thing.
+
+## 2. What the rule fixes, and what it can't
+
+Squatting now needs the squatter to hold the same name on GitHub. That removes the cheap attack (claim a thousand names with one account) and leaves two others, which no registry design can remove, because GitHub, not the registry, decides who owns a name:
+
+- **Brand impersonation.** Anyone can create a GitHub organisation called `official` or `cloudflare-workers` if GitHub has it free. So `isReserved` must stay exactly as it is: owning a GitHub name doesn't make someone the brand. (Section 4, D7.)
+- **Squatting GitHub itself.** Someone who registered the GitHub name first can claim the matching registry name first. The registry's remedy is the operators' dispute route, as today.
+
+The rule also needs a cost bound, because GitHub organisations are free to create: a per-person cap on claims (Q9).
+
+## 3. Prior art
+
+**crates.io** (read from `rust-lang/crates.io` `main` on 13 December 2026): crate names are global, with no namespaces, but a crate can be owned by a GitHub team, written `github:<org>:<team>`.
+
+- It asks for the **`read:org` scope at sign-in** (`src/controllers/session.rs`, `Scope::new("read:org")`) and **keeps each user's GitHub token, encrypted** (`gh_encrypted_token`).
+- Adding a team requires the adder to be an active member of that team or an **active organisation owner** (`membership.state == "active" && role == "admin"`, via `/organizations/{org_id}/memberships/{login}`), and the team is stored by GitHub's **numeric team id and organisation id**, not its name.
+- Having a token for each user means it can ask GitHub again later. I did not trace crates.io's per-publish team check, so I don't claim how often it asks. The lessons: owner-only for adding, ids for storage, and the cost of the token (which this registry's README promises never to keep).
+
+**Maven Central**: `io.github.<user>` namespaces are verified by proving control of the GitHub account (from memory, a temporary public repository the Portal names). I couldn't re-check it: `central.sonatype.org` isn't reachable from this session. The lesson that stands without it: a name derived from the GitHub login, verified once, is what people accept for personal namespaces, and an organisation namespace needs an owner's act.
+
+## 4. What GitHub's APIs give for each way of proving control
+
+From GitHub's REST description (`github/rest-api-description`, read 13 December 2026) and docs (`github/docs`). Anything marked **S0** is to be confirmed against a real throwaway organisation and App before the design is built on it, because I can't create one (Section 11).
+
+| Way | Calls | What comes back | Needs | Weakness |
+|---|---|---|---|---|
+| **A1. GitHub App, server holds its key** | App JWT, then `GET /orgs/{org}/installation`; `POST /app/installations/{id}/access_tokens` (the installation token lasts one hour); `GET /orgs/{org}/memberships/{username}` with that token | the installation (`account.id`, `account.login`, `target_type: "Organization"`, `suspended_at`); `404` when the App isn't installed. Membership: `role` is `admin`, `member` or `billing_manager`, `state` is `active` or `pending`; `404` for no membership; `403` if the App lacks the permission | an **organisation owner** installs the App (docs: organisations where you are an owner appear in the install options); the App holds the *Members: read* organisation permission (S0); a stored **private key** and RS256 JWT signing in the Worker (S0: toolchain capability) | a registry-held secret (not a person's credential); the App's reach is read-only membership |
+| **A2. GitHub App, user token once** | the App's own device flow at claim time; `GET /user/installations` (user token), `GET /user/memberships/orgs/{org}` (user token) | installations the user can access, with `account.id` and permissions; the user's `role` and `state` | the same install by an owner; no private key; GitHub user tokens from an App expire in 8 hours (docs) and are used once and dropped | a second authorisation at every claim; **no way to re-check later** without keeping the token; `GET /user/installations` lists installations the user can reach through "repositories or organisation membership", so whether an owner always sees a no-repository installation needs **S0** |
+| **B. `read:org` at sign-in** | `GET /user/memberships/orgs/{org}` with the user's OAuth token | `role` and `state`; `404` for a person with no affiliation; an organisation with OAuth app access restrictions hides itself from an unapproved app until an owner approves it | the scope on every sign-in, device and web; **a token kept** to re-check (crates.io's choice), or a one-shot check that can never be repeated | changes the consent screen for everyone; existing sessions hold tokens without the scope; breaks the README's "no GitHub credential kept"; grants read of private membership and team lists, far more than a claim needs |
+| **C. Public membership, server's token** | `GET /orgs/{org}/public_members/{username}` | `204` or `404` | nothing new | says nothing of role, and only for people who made their membership public; the private `members/{username}` form answers `302` to a requester who isn't a member, so the server's token can't see it. **Cannot show a person is an owner: rejected** |
+
+**Rate limits and cost.** A1 costs three requests at a claim (installation, token, membership) and the same at a re-check. An installation token is per installation and lasts an hour, so it is minted per operation and never stored (nothing to leak, no cache to expire). GitHub documents primary limits per installation and a secondary limit for bursts; a `403` or `429` there is `502 github`, as for every other GitHub failure.
+
+## 5. Design
+
+### D1. Proof of control: A1, the App with a key held by the server (Q1)
+
+Options and trade-offs are in Section 4. **Leaning A1**, falling back to A2 if S0 shows the Worker can't sign RS256.
+
+- **Why A1.** The person does one thing outside the registry (an owner installs the App on their organisation) and then claims as today; the registry needs no token from the person; and the same mechanism does the re-checks that D4, D5 and D9 need (A2 can't, B needs a kept token). The App is the explicit, revocable act of the organisation's owner: "the owner has allowed this registry to read who the owners are".
+- **What it holds.** Two new secrets, `GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY`, and a build variable `GITHUB_APP_SLUG` for the install link. They come from the deploy's GitHub environments, not git (E3), one App per environment (staging and production), generated and entered by the maintainer (Section 11); `go-live.sh` and the README Secrets table gain rows. The private key reads only in the signing step and is never logged or echoed, as `GITHUB_CLIENT_SECRET` is in the web design. **Unset: claims of GitHub organisations answer `503 {"error": "github_app_unavailable"}`**; personal claims (D3) still work.
+- **The App asks for the least.** Organisation permission *Members: read*, no repository permission (so installation asks the owner no repository question), no webhooks in the first slices (D9), no user authorisation requested at install.
+- **README must change** "no GitHub credential kept": it stays true of people's tokens, and the registry now holds one of its own, an App key. Both sentences are rewritten (Section 10).
+
+### D2. Who may claim an organisation: its owners (Q2)
+
+Only a person whose membership is `role: admin` and `state: active`. **Leaning owners.** A member-level claim would let any contributor of a large organisation take its registry name; claiming is a one-time act and owners are few; `billing_manager` and `pending` are refused. Option: any active member, which is less friction and far less safe; and since the organisation's members aren't all listed to the registry (D5), nothing afterwards would narrow who holds the name.
+
+The check is on the **signed-in person's id**, and uses their current login, fetched by id (`GET /user/{account_id}`, D4), never the login stored in the session, which may have been renamed.
+
+### D3. Personal namespaces: a person's own login (Q12)
+
+A person may claim the name of their own GitHub login. The sign-in already proved that they are that GitHub user, so no App or extra call is needed beyond one: **the login is fetched by id at claim time** (`GET /user/{id}`), because the session's stored login can be stale. If person A renamed from `foo` to `bar` and someone else then took `foo`, A's old session still says `foo`; claiming from it would hand A the other person's name. Option: no personal namespaces (people must own a GitHub organisation), which is simple and wrong for individuals. **Leaning yes.**
+
+### D4. Binding by GitHub's numeric id; names, renames, deletion (Q5, Q13)
+
+**Name mapping.** The registry name is exactly the **lower-cased GitHub login at claim time**. GitHub logins are case-insensitively unique, so the lower-casing is one to one. The registry's rule is `[a-z][a-z0-9-]*`, at most 64; a login is at most 39. A login that **starts with a digit** can't be mapped (`isOrg` forbids it) and is refused with a clear message (operators can claim such a name; Q5). A login is never put into a URL unchecked (`isGitHubLogin` already guards that). The claim route's `:org` must equal the mapping of the proven account: a person may not claim `acme-sdk` because they own `acme` (suffixed names are a possible later extension; Q5).
+
+**Binding.** `Organisation` gains one stored field:
+
+```
+Binding = { kind: GitHubKind, id: Int, login: String, verifiedAt: Int, state: BindingState }
+GitHubKind   = User | Org
+BindingState = Verified | Lapsed | Gone
+store binding: Cell[Option[Binding]] = None
+```
+
+`login` is for display only; `verifiedAt` is epoch milliseconds, as `expiresAt` is. A new agent **`GitHubBindings`**, keyed by GitHub account id, holds the registry name bound to it (`Cell[Option[String]]`), so one GitHub account holds at most one registry name and a lookup by id finds it. The claim order is the existing one for `Memberships` (extra entries are harmless, missing ones aren't): refuse if the name is held by others, `GitHubBindings(id).reserve(name)`, then `Organisation(name).claim(...)`, releasing the reservation if the claim answers `Taken`. A reservation for the same id and name is idempotent, so an interrupted claim is finished by repeating it.
+
+**The cases:**
+
+| Event on GitHub | What the registry does |
+|---|---|
+| **Renamed** (`acme` becomes `acme-labs`) | Nothing breaks: the registry name stays `acme`, because it is the package namespace in every lock. The binding is by id, so the next re-check refreshes `login` and the view shows "GitHub: acme-labs (was acme)". The old login is now free on GitHub; if someone takes it and claims registry `acme` they get `Taken`, because `acme` is bound to a different id |
+| **Deleted** | The id never returns. The binding becomes `Gone`; packages, members and tokens carry on (existing locks must keep resolving), the registry owner keeps managing, and **no new person can adopt** it. Re-registering the old GitHub name gives a new id and so no claim (below). Operators can still rebind (D7). Q13 |
+| **Deleted, then the old name registered by someone else** | The takeover to defend: the newcomer owns GitHub `acme` with a new id; registry `acme` is bound to the old id, so their claim is `Taken`. They never inherit it. The mapping from name to GitHub is checked against the id, never the name |
+| **Transferred or the installation removed** | The App can no longer see the organisation: `Lapsed` (D9) |
+
+### D5. Members afterwards: keep the registry's own list (Q4)
+
+Options:
+
+- **(a) Keep the explicit list (today).** The owner adds people by login; they are stored by id; `Memberships` is unchanged. Publishing rights stay a deliberate act of the registry organisation's owner.
+- **(b) Follow GitHub live.** Anyone who is a member of the GitHub organisation may mint tokens, checked at mint time with the installation token. No list to keep; but publishing rights follow GitHub's wider notion of membership (a big organisation's every contributor), private members are visible to the App but not to anyone listing members, and every person in every organisation would need a `Memberships` entry (or the read becomes a scan of GitHub), which is #34's problem multiplied.
+- **(c) Sync.** Mirror GitHub's member list into `members` on a schedule: the cost of both, at up to thousands of entries per organisation, written by a cron the Worker's subrequest budget can't finish for a large one.
+
+**Leaning (a).** Ownership follows GitHub (D2, D9) and membership stays explicit. It changes the existing model least, keeps `Memberships` bounded by what owners deliberately add, and removes no feature. The cost is that a person removed from the GitHub organisation stays a registry member until its owner removes them; D9's re-check offers an owner a "members who are no longer on GitHub" report later, not a change in rules now. Teams (D6) are the way to follow GitHub where an organisation wants it.
+
+**What this does to #34's cap.** Under (a), the rule makes #34 smaller, not larger: before it, a person could hold any number of names; now they can hold one per GitHub account they own, and `GET /_/account/orgs` reads each of their organisations (`roleOf`). It still has no ceiling, so independently of the choice here: a per-person claim limit (Q9) and, in slice 4, a ceiling on the list (`limit`, default 100, with `truncated: true`) are recommended. (b) and (c) would make the cap necessary rather than prudent.
+
+### D6. Teams, later (Q10)
+
+crates.io lets a GitHub team own a crate. Here, a team **grants membership** (the right to mint publish tokens) to an organisation that is already bound; it doesn't create a namespace. Why not a namespace per team: `acme/core` has no legal registry spelling, and mapping it to `acme-core` collides with a real GitHub organisation of that name (D4's one-to-one would break). Shape: the owner names a team by slug; it is stored by the team's numeric id and its organisation's id (as crates.io does); `members` gains a `team` source; minting a token for a team member checks live with the installation token (`GET /orgs/{org}/teams/{slug}/memberships/{username}`, which includes child teams and gives `role: maintainer` to organisation owners). **Fail closed**: an unreachable GitHub refuses the mint. A token minted stays valid to its expiry, as today for a removed member's tokens it doesn't (D9's sweep ends a token whose minter has left the team, as `removeMember` does). Built after the basics (slice 5); the permission may need *Members: read* only, but the team API's reach under an installation token is S0.
+
+### D7. Existing state, operators, reserved names, disputes (Q6, Q7)
+
+- **Existing organisations are grandfathered, unbound** (`binding = None`). They keep working exactly as today, including the maintainer's, and are labelled "unbound" in the view. An owner of an unbound organisation may **bind** it, by the same proof as a claim, if the proven account maps to the same name: `POST /_/account/orgs/<org>/bind`. Binding is one way; it is how a grandfathered name gets the protection of D4.
+- **`bynk-probe`** stays operator-held and unbound: it is reserved (`bynk-` prefix), the maintainer's GitHub organisation is `bynk-lang`, which maps to a different name, and nothing needs to change. A reserved name is never bound by a person's claim; an operator may bind it explicitly (below).
+- **Operator claims** (`owner` set) stay, unbound, for reserved names, disputes and names a person can't map (a login starting with a digit). Each is logged by the operator route as today. An operator claiming a name for someone **does not prove anything about GitHub**, and the view says so.
+- **`block: true`** is under the same rule as a claim: it needs the same proof, so no one can hold a name they couldn't own. An operator's block stays available for reserved and disputed names. This closes the squat that costs nothing.
+- **`isReserved` is unchanged.** Impersonation names stay operator-only (Section 2).
+- **Disputes.** A GitHub owner finds their name held by an unbound organisation (or one bound to someone else): their claim answers `409 taken`, and the message says how to ask the operators. The operators gain two routes, both `operate` and `AccountLimit`: `POST /_/operator/orgs/<org>/bind` `{"kind", "id"}` (bind an unbound name to a GitHub account the operator has verified) and `POST /_/operator/orgs/<org>/owner` `{"owner"}` (a transfer, which does not exist today). **No automatic transfer**, even of an empty or unbound name: a name with published packages has locks pointing at it, and that call is a person's, not the registry's (Q6).
+- **Restore.** `OrgExport` gains `binding` (so a backup carries it); a restore accepts an export without it (a backup from before) as unbound, and restores a binding with `verifiedAt` kept, so it counts as stale at the next sensitive action.
+
+### D8. Interaction with web sign-in (#35, #52 to #55)
+
+Under A1 **nothing changes in the sign-in**: scopes stay empty, the OAuth app, the consent screen, `GITHUB_CLIENT_SECRET`, the session cookie and the device flow are as Settled. Under B they would all change (a scope on the consent screen, the kept token the web design says is not kept). A1's new things are the claim's extra refusals and the install step, and both are a link: the UI sends the owner to `https://github.com/apps/<slug>/installations/new` (a plain GitHub page, no OAuth `state`, no cookie), then back to the claim button.
+
+Routes this design adds or changes on the person side (`POST /_/account/orgs/<org>`, `POST /_/account/orgs/<org>/bind`, `POST /_/account/orgs/<org>/verify`) are state-changing person routes: **#54's guard script's allow-list gains them**, and they take `Web | Visitor` once #54 lands, and the bearer until then. They need no cookie arm earlier, so this design does not block #52 to #55 and they don't block it. The operator routes take no `Web` arm, as the web design requires. The GitHub App is a second GitHub application beside the OAuth app: the README's "The GitHub OAuth app" section gains "The GitHub App" beside it.
+
+### D9. Failure modes and lifecycle
+
+| Situation | Behaviour |
+|---|---|
+| **GitHub unreachable, `5xx`, rate limit, a `403` or `429`, an unreadable answer** at claim, bind, verify or any freshness check | **Fail closed**: `502 github`, nothing changes, safe to retry. Only GitHub's `404` for "the installation" means "not installed" (`409 app_not_installed`, naming the install link) and for "the membership" means "not a member" (`403 not_owner`). A `403` for "the App lacks the permission" is `502`, never "not an owner" |
+| **App key unset or invalid** | `503 github_app_unavailable` for organisation claims; personal claims and everything not about a claim are unaffected; publishing never calls GitHub |
+| **App installation suspended** (`suspended_at` set) | The same as not installed |
+| **App uninstalled after a claim** | The next check finds `404`: the binding becomes `Lapsed`. The organisation keeps working for publishing (existing locks and tokens), but **management is refused** (members, tokens, trusted publishers, block, unblock) until an owner reinstalls the App and runs `verify`. The App's removal is an owner's choice and mustn't take packages offline |
+| **The registry's owner is no longer a GitHub owner** | The next check finds a non-admin or no membership: the binding becomes `Lapsed` for that person. Their management is refused; **the tokens they minted end**, exactly as `removeMember` ends a removed member's; any current GitHub owner may **adopt** the name (`POST /_/account/orgs/<org>`, "AlreadyYours" for them) and become the registry's owner. Their trusted publishers stay (they are the organisation's, bound to repository ids); the view lists who registered each (Q8) |
+| **When checks happen** | **Lazily**, before any management action, if `verifiedAt` is older than 24 hours (one more subrequest group; a failure is `502`, the action isn't done); and by a **daily sweep** (a cron, in batches like the export pass) that re-verifies each bound organisation, so a lapsed owner's tokens end even when no one touches the organisation. Publishing and reading never wait on GitHub (Q8) |
+| **Webhooks** | Not in the first slices. They'd make lapses immediate (`installation`, `organization` events) but add a signed public route, replay handling and delivery that GitHub doesn't guarantee, so the sweep stays the authority either way (Q11) |
+
+### D10. Security
+
+| Threat | How it is met |
+|---|---|
+| **Name squatting** | A claim needs the same name on GitHub, proof of owner (organisation) or login (person), one binding per GitHub id, `block` under the same proof, and a per-person claim limit (Q9). It doesn't stop squatting the GitHub name itself (Section 2) |
+| **Brand impersonation** | `isReserved` unchanged, operator-only |
+| **Takeover through a renamed organisation** | The binding is by id; the registry name doesn't move; a new owner of the old login gets `Taken` |
+| **Takeover through a deleted, re-registered name** | A new GitHub id: `Taken`. The name, not the id, is never what the claim trusts |
+| **Stale login claiming someone else's name** | Every claim fetches the current login by id (`GET /user/{id}`) and compares the mapped name to the route, never the session's stored login |
+| **A removed owner keeps control** | Lazy freshness before management; a daily sweep that ends the tokens they minted; adoption by a current owner. The window is at most the sweep interval for publishing with an existing token, and 24 hours for management. Tokens already last at most 365 days and the sweep shortens a lapsed owner's to days |
+| **Time of check against time of use** | The account id and login used in the claim come from the *same* GitHub answer (the installation's `account`), and `GitHubBindings` plus `Organisation.claim` serialise concurrent claims |
+| **A compromised App key** | Lets an attacker read organisation membership of installed organisations (the only permission), and nothing else: no repository, no write. It does not let them claim: a claim needs a signed-in person who is the owner. Rotation is one secret change; claims fail closed meanwhile. The App's permission is kept to *Members: read* for this reason |
+| **A stolen GitHub account** | Outside this design. GitHub is the root of trust, as for sign-in. The registry adds nothing beyond making each owner's later GitHub removal effective |
+| **An outsider installs the App on their own organisation to claim a name** | They can only claim the name of an organisation they own |
+| **A person who owns many GitHub organisations** | Bounded by the claim limit; a limit of 20 owned names is easily raised by an operator through `operate` (Q9) |
+| **Probing** | The refusals say what the claimant can fix about *their own* claim ("install the App", "you aren't an owner of acme"), and nothing about another person's organisation's members or installation |
+
+## 6. API and answers
+
+| Request | Change |
+|---|---|
+| `POST /_/account/orgs/<org>` `{"block"?, "owner"?}` | A person: the claim is bound (D2, D3, D4). Answers as today, plus `403 not_owner` (owner, not a member or not an owner), `409 app_not_installed`, `400 unmappable` (the name can't be a GitHub login's mapping, or a login starting with a digit), `403 reserved` as before, `409 taken`, `429 claim_limit`, `502 github`, `503 github_app_unavailable`. `201` gains `"github": {"kind", "id", "login"}`. An operator with `owner`: as today, unbound |
+| `POST /_/account/orgs/<org>/bind` | An owner of an unbound organisation binds it (D7); same proof and answers as a claim; `409` if already bound |
+| `POST /_/account/orgs/<org>/verify` | The registry's owner or any current GitHub owner re-runs the check: refreshes `verifiedAt` and `login`, clears `Lapsed` after a reinstall, or adopts a lapsed one (D9) |
+| `GET /_/account/orgs/<org>` | `OrgView` gains `github: Option[{kind, id, login, verifiedAt, state}]`; `null` is unbound |
+| `GET /_/account/orgs` | unchanged, then capped in slice 4 (D5) |
+| `POST /_/operator/orgs/<org>/bind`, `POST /_/operator/orgs/<org>/owner` | D7; `operate`, `AccountLimit` |
+
+Every refusal changes nothing (no name, no reservation, no token), asserted as the web design asserts it.
+
+## 7. Stored shape and upgrade
+
+Additive only: `Organisation.binding` (a new `Cell` with a default) and the new `GitHubBindings` agent. The lock treats an added `store` field as additive (as `Organisation` shape 2 is, and the catalogue design relies on); **S1 confirms it by building** and writes a `migrate from` if the compiler says otherwise. `OrgExport` gains `binding`; a restore from an export without it must still succeed. `check-upgrade.sh`: the base tree's organisations (claimed, blocked, with members and tokens) read after the upgrade as unbound and still publish; a new claim then works under the rule; an export from the base tree restores. `bynk.schema.lock` changes in S1.
+
+## 8. Tests
+
+Unit (stubbed GitHub): the name mapping (case, digit-leading, length, hyphens), the claim for each proof outcome, the reservation order and its repeat; the table of refusals each asserting nothing changed. End to end (`check-accounts.sh` against `scripts/fake-github.py`, extended with a stub App: `/orgs/{org}/installation`, the token endpoint, `/orgs/{org}/memberships/{login}`, `/user/{id}`): claim by an owner, a member, a pending member, a billing manager, a non-member and an organisation without the App; a renamed account; a deleted and re-registered name; a stale session login; an owner removed after a claim, then `verify`; the App uninstalled; GitHub failing at each call (every one `502`, nothing changed); the App key unset; an operator's unbound claim, bind and transfer; `block` without proof; `isReserved` for a real owner. A bucket check: no route reads or serves a GitHub answer.
+
+## 9. Slices, in merge order, one PR each (nothing is released before S2)
+
+| # | Slice | Acceptance |
+|---|---|---|
+| **S0** | **Spike, no merge.** On a throwaway GitHub organisation and App (created by the maintainer): the three calls in Section 4's A1 (and A2 as the fallback) return what this document says; *Members: read* is enough; a no-repository installation is visible; RS256 JWT signing works in the Worker, or `bynk-lang/bynk` is asked for the capability first (the pin rule in README "Building"); the team API under an installation token | The findings are written into this document's PR and Q1 is finalised; the choice between A1 and A2 is made on facts |
+| **S1** | **The binding and personal namespaces.** `Binding`, `GitHubBindings`, the mapping function, `GitHub.userById`, the claim's new rule for a person's own login, `block` under it, unbound grandfathering, the view's `github` field, export and restore, schema lock, README | Unit tests of Section 8 that don't need the App; `check-upgrade.sh` as above; organisation claims of someone else's name are refused until S2 (so S1 isn't released alone) |
+| **S2** | **Organisation claims through the App.** The App secrets and `go-live.sh` and README Secrets rows; JWT, installation token and membership check in `github.bynk`; the claim and `bind`; the fake App in `fake-github.py`; the refusals of D9 for claim time | Every row of Section 8's end-to-end claim list; nothing GitHub-shaped logged; the key never in an answer |
+| **S3** | **Lifecycle.** `verify`, lazy freshness, adoption, `Lapsed` and `Gone`, the daily sweep and its token ending, rename refresh, the operator `bind` and `owner` routes | The owner-removed, App-uninstalled, rename and delete-and-re-register cases of Section 8; publishing keeps working through each lapse; the sweep is idempotent and bounded per tick |
+| **S4** | **Bounds.** The per-person claim limit, the cap on `GET /_/account/orgs` (#34), the web allow-list entries (#54), README | A person at the limit is `429 claim_limit`; the list is capped and flagged; the guard script names the routes |
+| **S5** | **Teams** (D6) | A team's member mints; a person who left the team can't; unreachable GitHub refuses the mint; tokens of a departed member end at the next sweep |
+
+## 10. README changes the code will need
+
+"Accounts" (the claim's rule, the new refusals, the routes, "no GitHub credential kept" narrowed to people's tokens); "Names" (bound names, the mapping, `isReserved` unchanged, disputes); "The GitHub OAuth app" (gains "The GitHub App", with its permission and install link); the Secrets table (`GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_APP_SLUG`); "When GitHub fails" (the claim joins the list); "Export and restore"; the layout table; the check scripts.
+
+## 11. What I could not do from here
+
+I can't create a GitHub App or an OAuth app, and I won't touch the live accounts or credentials (my brief forbids both), so S0 is the maintainer's. Every statement about GitHub's behaviour in Section 4 is from its published API description and docs, not from a live call; the cells marked **S0** are the ones I'm least sure of. Maven Central's page was unreachable (Section 3).
+
+---
+
+## OPEN QUESTIONS
+
+Each has options and a recommendation.
+
+**Q1. How is control proved?** (D1, Section 4)
+(a) **A GitHub App, the registry holds its private key, an owner installs it** (A1). (b) The App with a user token once at each claim (A2): no key, no re-check. (c) `read:org` at sign-in (B): a scope, and a kept token to re-check. (d) Public membership (C): can't show an owner. **Recommend (a)**; the key's RS256 support is S0, and the fallback is (b) with D9's lapse handling reduced to the claimant's own `verify`. Not (c): it alters every person's sign-in and breaks "no credential kept".
+
+**Q2. Who may claim an organisation?** (D2)
+(a) Active owners (`admin`) only. (b) Any active member. **Recommend (a).**
+
+**Q3. One registry owner, or all of GitHub's owners?** (D4, D9)
+(a) The registry keeps one owner; any current GitHub owner may adopt the name when the owner has lapsed, and the owner may hand over by `verify`/transfer. (b) The owner set is GitHub's owners, live. **Recommend (a)**: it keeps `Organisation.owner` and every `ownerCheck`; (b) turns every management call into a GitHub call and breaks on an outage.
+
+**Q4. Members after the claim?** (D5)
+(a) Keep the explicit list. (b) Follow GitHub's membership live. (c) Sync it. **Recommend (a)**, with teams (Q10) as the opt-in way to follow GitHub.
+
+**Q5. Names.** (D4)
+(a) Exactly the lower-cased login; a digit-leading login is unclaimable except by an operator. (b) Also `<login>-<suffix>` names under an owned login (Maven-like). **Recommend (a)** for v1; (b) later if asked, since it needs a many-to-one binding and its own squat analysis.
+
+**Q6. Unbound existing names and disputes.** (D7)
+(a) Grandfather them; an owner may bind; operators bind and transfer; no automatic transfer. (b) Auto-transfer a name to its GitHub owner when it is unbound and has no packages. (c) Give unbound names a deadline to bind. **Recommend (a)**: production has two, the maintainer's and the probe's; (b) and (c) buy nothing at this size and risk taking a name someone depends on.
+
+**Q7. `block`.** (D7)
+(a) Needs the same proof as a claim; operators block reserved and disputed names. (b) Keep it open to any person. **Recommend (a)**; (b) keeps the squat this design exists to stop.
+
+**Q8. How fresh must ownership be, and what does a lapse do?** (D9)
+(a) Lazy re-check older than 24 hours before management, plus a daily sweep that ends a lapsed owner's tokens; publishing never waits on GitHub. (b) Check at claim and never again. (c) Check on every management call and every mint. **Recommend (a)**; the 24 hours and the daily sweep are the numbers to argue about. Also asks: should the view record *who registered* each trusted publisher (not stored today, and a person's id is something the catalogue design chose not to keep)? **Recommend no**; list publishers as today.
+
+**Q9. A per-person claim limit, and #34's cap?** (D5, D10)
+(a) 20 owned organisations per person, raised by an operator; `GET /_/account/orgs` capped at 100 with `truncated`. (b) A limit, no cap. (c) Neither. **Recommend (a)**, in slice 4.
+
+**Q10. Teams, when and how?** (D6)
+(a) As a membership source for an organisation that is already bound, built last. (b) As team-named namespaces. (c) Not at all. **Recommend (a)**.
+
+**Q11. Webhooks?** (D9)
+(a) Not now; the sweep is the authority. (b) A signed `installation` and `organization` webhook route in S3 to make lapses immediate. **Recommend (a)**; revisit after the sweep has run in production.
+
+**Q12. Personal namespaces?** (D3)
+(a) Yes: a person may claim their own login. (b) Organisations only. **Recommend (a)**.
+
+**Q13. A deleted GitHub organisation.** (D4)
+(a) Keep it working and managed by its registry owner, marked `Gone`, adoptable by no one, operators may rebind. (b) Freeze management. (c) Release the name. **Recommend (a)**: locks must keep resolving and a name, once published into, is never freed (as in the catalogue design's takedown rules).
+
+**Q14. Should the App also replace the OAuth app for sign-in?**
+(a) No: two apps, each minimal. (b) One GitHub App for both, so one consent and one install. **Recommend (a)**: it keeps the Settled web sign-in untouched, and a sign-in app mustn't depend on an installation.
