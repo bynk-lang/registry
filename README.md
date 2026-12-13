@@ -737,7 +737,8 @@ order:
    archive is left under `dl/` (`go-live.sh` refuses a directory that still has
    one), then `go-live.sh production --only keys`, which sets `"dl": "_/dl"` and
    `"api": "_/api"` in the local `config.json`. Nothing remote changes.
-2. **Copy the archive** (production): upload the probe archive to its new key,
+2. **Copy the archive** (production): upload `bynk-probe/hello` 0.1.0's archive
+   (the one file under `_/dl/sha256/` locally) to its new key,
    leaving the old object: `wrangler r2 object put
    <bucket>/_/dl/sha256/<hex> --file ~/.bynk-registry/production/reg/_/dl/sha256/<hex> --remote`.
    The old tree ignores it, so this is safe before the deploy.
@@ -759,7 +760,7 @@ order:
    `sha256`: the bucket would hold the file `dl/sha256` beside the keys
    `dl/sha256/<hex>`, which an export or a restore into a filesystem can't hold.
 6. **Check**: `go-live.sh <env> --only verify,conformance`, and `bynk add` of
-   the probe package from the new `config.json`.
+   `bynk-probe/hello` from the new `config.json`.
 
 `scripts/check-upgrade.sh` proves the behaviour above: the older tree's archive
 is served at neither path after the upgrade.
