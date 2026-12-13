@@ -6,7 +6,7 @@
 # tooling (`init`, `delegate`, `add --key <delegate>`); this script only copies
 # it. It carries no keys. Every file becomes an object keyed by its path
 # relative to the directory, so the bucket mirrors the static layout exactly:
-# `config.json`, `<org>/<package>`, `dl/sha256/<hex>`. Dot-directories (a
+# `config.json`, `<org>/<package>`, `_/dl/sha256/<hex>`. Dot-directories (a
 # `.git` checkout, say) are skipped.
 #
 #   seed.sh <registry-dir> --bucket <name>                       # a real bucket

@@ -51,7 +51,8 @@ python3 - "$work/reg/config.json" <<'PY'
 import json, sys
 p = sys.argv[1]
 c = json.load(open(p))
-c["api"] = "api"
+c["dl"] = "_/dl"
+c["api"] = "_/api"
 open(p, "w").write(json.dumps(c, indent=2) + "\n")
 PY
 operator="bynk_$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
@@ -102,30 +103,30 @@ expect() { # expect <status> <method> <path> <token> [json]
   tail -n +2 <<<"$got"
 }
 
-# `listing <token>`: `GET /account/orgs` as `name:role:blocked,…`, by name.
+# `listing <token>`: `GET /_/account/orgs` as `name:role:blocked,…`, by name.
 listing() {
-  python3 -c 'import json,sys; print(",".join("%s:%s:%s" % (o["name"], o["role"], str(o["blocked"]).lower()) for o in json.loads(sys.argv[1])))' "$(expect 200 GET /account/orgs "$1")"
+  python3 -c 'import json,sys; print(",".join("%s:%s:%s" % (o["name"], o["role"], str(o["blocked"]).lower()) for o in json.loads(sys.argv[1])))' "$(expect 200 GET /_/account/orgs "$1")"
 }
 
 export CALL_IP=10.6.6.1
 # 4. Sign in through the device flow: start, poll while pending, then the token.
 sign_in() {
   local started poll answer
-  started="$(expect 200 POST /account/login -)"
+  started="$(expect 200 POST /_/account/login -)"
   poll="$(field "$started" poll)"
-  expect 400 POST /account/login/poll - "{\"poll\":\"$poll\"}" >/dev/null
-  answer="$(expect 200 POST /account/login/poll - "{\"poll\":\"$poll\"}")"
+  expect 400 POST /_/account/login/poll - "{\"poll\":\"$poll\"}" >/dev/null
+  answer="$(expect 200 POST /_/account/login/poll - "{\"poll\":\"$poll\"}")"
   field "$answer" token
 }
 ann="$(sign_in)"
 bob="$(sign_in)"
 echo "check-accounts: ann and bob signed in through the device flow"
 
-# 4b. Who am I (#33). `GET /account/me` is two segments, as is the files
+# 4b. Who am I (#33). `GET /_/account/me` is two segments, as is the files
 # service's `GET /:org/:package`; the literal route must win, so a refusal here
 # has the account service's body, not the files service's empty 404.
-me="$(expect 200 GET /account/me "$ann")"
-python3 - "$me" "$ann" <<'PY' || fail "/account/me is wrong: $me"
+me="$(expect 200 GET /_/account/me "$ann")"
+python3 - "$me" "$ann" <<'PY' || fail "/_/account/me is wrong: $me"
 import json, sys, time
 v = json.loads(sys.argv[1])
 assert sorted(v) == ["expiresAt", "id", "login"], v
@@ -135,31 +136,39 @@ left = v["expiresAt"] / 1000 - time.time()
 assert 29 * 86400 < left <= 30 * 86400, v
 assert sys.argv[2] not in sys.argv[1]
 PY
-[[ "$(curl -s -D - -o /dev/null -H "authorization: Bearer $ann" "$url/account/me" | tr -d '\r' | awk 'tolower($0) ~ /^cache-control:/ { sub(/^[^:]*: */, ""); print; exit }')" == *no-store* ]] ||
-  fail "/account/me isn't no-store"
+[[ "$(curl -s -D - -o /dev/null -H "authorization: Bearer $ann" "$url/_/account/me" | tr -d '\r' | awk 'tolower($0) ~ /^cache-control:/ { sub(/^[^:]*: */, ""); print; exit }')" == *no-store* ]] ||
+  fail "/_/account/me isn't no-store"
 for token in - "$operator" bynka_ "bynka_$(printf 'f%.0s' $(seq 64))" "bynk_$(printf 'f%.0s' $(seq 64))"; do
-  refusal="$(expect 401 GET /account/me "$token")"
-  [[ "$(field "$refusal" error)" == unauthorised ]] || fail "/account/me with \`$token\` wasn't the account service's 401: $refusal"
+  refusal="$(expect 401 GET /_/account/me "$token")"
+  [[ "$(field "$refusal" error)" == unauthorised ]] || fail "/_/account/me with \`$token\` wasn't the account service's 401: $refusal"
 done
-echo "check-accounts: /account/me names a live session; no token, an operator's, a malformed one and a publish token are 401"
+# The old paths are the files service's, not the account API's: whether `account`
+# or not, `/account/me` is the index of a package `me` that isn't there.
+for old in /account/me /account/orgs /account/session; do
+  code="$(curl -s -o "$work/old.json" -w '%{http_code}' -H "authorization: Bearer $ann" "$url$old")"
+  [[ "$code" == 404 ]] || fail "$old answered $code, not the files service's 404"
+  ! grep -q "$(field "$me" login)" "$work/old.json" || fail "$old answered a session: $(cat "$work/old.json")"
+done
+[[ "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$url/account/login")" != 2* ]] || fail "the old POST /account/login isn't refused"
+echo "check-accounts: /_/account/me names a live session; no token, an operator's, a malformed one and a publish token are 401"
 
 # 5. Organisations: claims are first come; members are added by login; a
 # reserved name is refused, and an operator claims it for someone.
-expect 201 POST "/account/orgs/$org" "$ann" '{"block":false}' >/dev/null
-expect 409 POST "/account/orgs/$org" "$bob" '{"block":false}' >/dev/null
-expect 201 POST /account/orgs/someone-else "$ann" '{"block":false}' >/dev/null
-expect 200 PUT "/account/orgs/$org/members/bob" "$ann" >/dev/null
-expect 403 PUT "/account/orgs/$org/members/cy" "$bob" >/dev/null
-expect 403 POST /account/orgs/npm "$ann" '{"block":false}' >/dev/null
-expect 201 POST /account/orgs/npm "$operator" '{"block":true,"owner":"cy"}' >/dev/null
+expect 201 POST "/_/account/orgs/$org" "$ann" '{"block":false}' >/dev/null
+expect 409 POST "/_/account/orgs/$org" "$bob" '{"block":false}' >/dev/null
+expect 201 POST /_/account/orgs/someone-else "$ann" '{"block":false}' >/dev/null
+expect 200 PUT "/_/account/orgs/$org/members/bob" "$ann" >/dev/null
+expect 403 PUT "/_/account/orgs/$org/members/cy" "$bob" >/dev/null
+expect 403 POST /_/account/orgs/npm "$ann" '{"block":false}' >/dev/null
+expect 201 POST /_/account/orgs/npm "$operator" '{"block":true,"owner":"cy"}' >/dev/null
 echo "check-accounts: claims, members and reserved names behave"
 
 # GitHub failing (the fake answers 500 for `outage`) is a 502, not the 404 or
 # 400 of a name GitHub doesn't have, and nothing is granted.
-expect 502 PUT "/account/orgs/$org/members/outage" "$ann" >/dev/null
-expect 404 PUT "/account/orgs/$org/members/nobody-here" "$ann" >/dev/null
-expect 502 POST /account/orgs/outage-claim "$operator" '{"block":true,"owner":"outage"}' >/dev/null
-expect 400 POST /account/orgs/outage-claim "$operator" '{"block":true,"owner":"nobody-here"}' >/dev/null
+expect 502 PUT "/_/account/orgs/$org/members/outage" "$ann" >/dev/null
+expect 404 PUT "/_/account/orgs/$org/members/nobody-here" "$ann" >/dev/null
+expect 502 POST /_/account/orgs/outage-claim "$operator" '{"block":true,"owner":"outage"}' >/dev/null
+expect 400 POST /_/account/orgs/outage-claim "$operator" '{"block":true,"owner":"nobody-here"}' >/dev/null
 echo "check-accounts: GitHub failing is a 502, not a missing name"
 
 # CORS (#29): the web UI's origin (`AppOrigins`, `bynk dev`'s default) may call
@@ -172,59 +181,59 @@ grant() { # grant <header> <curl args…>
   curl -s -o /dev/null -D - "$@" | tr -d '\r' | awk -v n="$name" 'tolower($0) ~ "^"n":" { sub(/^[^:]*: */, ""); print; exit }'
 }
 preflight=(-X OPTIONS -H "origin: $ui" -H 'access-control-request-method: PUT' -H 'access-control-request-headers: authorization, content-type')
-[[ "$(curl -s -o /dev/null -w '%{http_code}' "${preflight[@]}" "$url/account/orgs/$org/members/bob")" == 204 ]] ||
+[[ "$(curl -s -o /dev/null -w '%{http_code}' "${preflight[@]}" "$url/_/account/orgs/$org/members/bob")" == 204 ]] ||
   fail "the UI's preflight isn't 204"
-[[ "$(grant access-control-allow-origin "${preflight[@]}" "$url/account/orgs/$org/members/bob")" == "$ui" ]] ||
+[[ "$(grant access-control-allow-origin "${preflight[@]}" "$url/_/account/orgs/$org/members/bob")" == "$ui" ]] ||
   fail "the UI's preflight isn't granted its origin"
-[[ "$(grant access-control-allow-credentials "${preflight[@]}" "$url/account/orgs/$org/members/bob")" == true ]] ||
+[[ "$(grant access-control-allow-credentials "${preflight[@]}" "$url/_/account/orgs/$org/members/bob")" == true ]] ||
   fail "the UI's preflight doesn't allow credentials"
-allowed="$(grant access-control-allow-headers "${preflight[@]}" "$url/account/orgs/$org/members/bob")"
+allowed="$(grant access-control-allow-headers "${preflight[@]}" "$url/_/account/orgs/$org/members/bob")"
 [[ "${allowed,,}" == *authorization* && "${allowed,,}" == *content-type* ]] ||
   fail "the UI's preflight allows headers \`$allowed\`, not authorization and content-type"
-[[ "$(grant access-control-allow-origin -H "origin: $ui" -H "authorization: Bearer $ann" "$url/account/orgs/$org")" == "$ui" ]] ||
+[[ "$(grant access-control-allow-origin -H "origin: $ui" -H "authorization: Bearer $ann" "$url/_/account/orgs/$org")" == "$ui" ]] ||
   fail "the UI's read of an organisation isn't granted its origin"
-[[ "$(grant vary -H "origin: $ui" -H "authorization: Bearer $ann" "$url/account/orgs/$org")" == *[Oo]rigin* ]] ||
+[[ "$(grant vary -H "origin: $ui" -H "authorization: Bearer $ann" "$url/_/account/orgs/$org")" == *[Oo]rigin* ]] ||
   fail "the account API's grant doesn't vary on origin"
-[[ -z "$(grant access-control-allow-origin -X OPTIONS -H 'origin: https://elsewhere.example' -H 'access-control-request-method: PUT' "$url/account/orgs/$org/members/bob")" ]] ||
+[[ -z "$(grant access-control-allow-origin -X OPTIONS -H 'origin: https://elsewhere.example' -H 'access-control-request-method: PUT' "$url/_/account/orgs/$org/members/bob")" ]] ||
   fail "another origin's preflight was granted"
-[[ -z "$(grant access-control-allow-origin -H 'origin: https://elsewhere.example' -H "authorization: Bearer $ann" "$url/account/orgs/$org")" ]] ||
+[[ -z "$(grant access-control-allow-origin -H 'origin: https://elsewhere.example' -H "authorization: Bearer $ann" "$url/_/account/orgs/$org")" ]] ||
   fail "another origin's read was granted"
 # One client IP of their own, so the limit's count for it is only preflights.
 for _ in $(seq 1 70); do
-  curl -s -o /dev/null -H 'cf-connecting-ip: 10.8.8.8' "${preflight[@]}" "$url/account/orgs/$org/members/bob"
+  curl -s -o /dev/null -H 'cf-connecting-ip: 10.8.8.8' "${preflight[@]}" "$url/_/account/orgs/$org/members/bob"
 done
-after="$(curl -s -o /dev/null -w '%{http_code}' -H 'cf-connecting-ip: 10.8.8.8' -H "authorization: Bearer $ann" "$url/account/orgs/$org")"
+after="$(curl -s -o /dev/null -w '%{http_code}' -H 'cf-connecting-ip: 10.8.8.8' -H "authorization: Bearer $ann" "$url/_/account/orgs/$org")"
 [[ "$after" == 200 ]] || fail "after 70 preflights the next request was $after, not 200: preflights count against the account limit"
 echo "check-accounts: the web UI's origin may call the account API with credentials; others may not, and preflights aren't rate limited"
 
 # 6. Tokens: bob, a member, mints the run's token; ann mints a narrow one for
 # another organisation (auth.scope).
-full="$(field "$(expect 201 POST "/account/orgs/$org/tokens" "$bob" '{"can":["publish","yank"],"days":7,"note":"conformance"}')" token)"
-narrow="$(field "$(expect 201 POST /account/orgs/someone-else/tokens "$ann" '{"can":["publish"],"days":7,"note":"narrow"}')" token)"
-view="$(expect 200 GET "/account/orgs/$org" "$bob")"
+full="$(field "$(expect 201 POST "/_/account/orgs/$org/tokens" "$bob" '{"can":["publish","yank"],"days":7,"note":"conformance"}')" token)"
+narrow="$(field "$(expect 201 POST /_/account/orgs/someone-else/tokens "$ann" '{"can":["publish"],"days":7,"note":"narrow"}')" token)"
+view="$(expect 200 GET "/_/account/orgs/$org" "$bob")"
 python3 -c 'import json,sys; v=json.loads(sys.argv[1]); assert [m["login"] for m in v["members"]] == ["ann","bob"], v; assert len(v["tokens"]) == 1, v' "$view" ||
   fail "the organisation's view is wrong: $view"
 
-# 6b. The list of a person's organisations (#34). `/account/orgs` is two
+# 6b. The list of a person's organisations (#34). `/_/account/orgs` is two
 # segments, as is the files service's `/:org/:package`: a refusal must be the
-# account service's, not an empty 404. It sits beside `/account/orgs/<org>`,
+# account service's, not an empty 404. It sits beside `/_/account/orgs/<org>`,
 # which keeps its meaning.
 [[ "$(listing "$ann")" == "$org:owner:false,someone-else:owner:false" ]] || fail "ann's organisations are $(listing "$ann")"
 [[ "$(listing "$bob")" == "$org:member:false" ]] || fail "bob's organisations are $(listing "$bob")"
 for token in - "$operator" bynka_ "bynka_$(printf 'f%.0s' $(seq 64))" "bynk_$(printf 'f%.0s' $(seq 64))"; do
-  refusal="$(expect 401 GET /account/orgs "$token")"
-  [[ "$(field "$refusal" error)" == unauthorised ]] || fail "/account/orgs with \`$token\` wasn't the account service's 401: $refusal"
+  refusal="$(expect 401 GET /_/account/orgs "$token")"
+  [[ "$(field "$refusal" error)" == unauthorised ]] || fail "/_/account/orgs with \`$token\` wasn't the account service's 401: $refusal"
 done
-[[ "$(curl -s -D - -o /dev/null -H "authorization: Bearer $ann" "$url/account/orgs" | tr -d '\r' | awk 'tolower($0) ~ /^cache-control:/ { sub(/^[^:]*: */, ""); print; exit }')" == *no-store* ]] ||
-  fail "/account/orgs isn't no-store"
-[[ "$(field "$(expect 200 GET "/account/orgs/$org" "$ann")" name)" == "$org" ]] || fail "/account/orgs/<org> lost its meaning"
+[[ "$(curl -s -D - -o /dev/null -H "authorization: Bearer $ann" "$url/_/account/orgs" | tr -d '\r' | awk 'tolower($0) ~ /^cache-control:/ { sub(/^[^:]*: */, ""); print; exit }')" == *no-store* ]] ||
+  fail "/_/account/orgs isn't no-store"
+[[ "$(field "$(expect 200 GET "/_/account/orgs/$org" "$ann")" name)" == "$org" ]] || fail "/_/account/orgs/<org> lost its meaning"
 # A member added and removed: listed while a member, gone once removed, and an
 # organisation they were never in never appears.
-expect 200 PUT /account/orgs/someone-else/members/bob "$ann" >/dev/null
+expect 200 PUT /_/account/orgs/someone-else/members/bob "$ann" >/dev/null
 [[ "$(listing "$bob")" == "$org:member:false,someone-else:member:false" ]] || fail "bob after being added: $(listing "$bob")"
-expect 200 DELETE /account/orgs/someone-else/members/102 "$ann" >/dev/null
+expect 200 DELETE /_/account/orgs/someone-else/members/102 "$ann" >/dev/null
 [[ "$(listing "$bob")" == "$org:member:false" ]] || fail "bob after being removed: $(listing "$bob")"
-echo "check-accounts: /account/orgs lists a person's organisations, follows adds and removals, and refuses everything but a person's session"
+echo "check-accounts: /_/account/orgs lists a person's organisations, follows adds and removals, and refuses everything but a person's session"
 
 # 7. Hold it to the protocol with the account-minted token.
 BYNK_REGISTRY_CONFORMANCE_TOKEN="$full" NARROW="$narrow" \
@@ -237,24 +246,24 @@ export CALL_IP=10.6.6.2
 id="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["tokens"][0]["id"])' "$view")"
 # A stranger (cy, signed in) is told the organisation isn't there.
 cy="$(sign_in)"
-expect 404 DELETE "/account/orgs/$org/tokens/$id" "$cy" >/dev/null
+expect 404 DELETE "/_/account/orgs/$org/tokens/$id" "$cy" >/dev/null
 # The operator claimed `npm` for cy: it is cy's, listed as theirs and blocked.
 [[ "$(listing "$cy")" == "npm:owner:true" ]] || fail "cy's organisations are $(listing "$cy")"
-expect 200 DELETE "/account/orgs/$org/tokens/$id" "$ann" >/dev/null
-status="$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "authorization: Bearer $full" -H 'content-type: application/vnd.bynk.tree-v1' --data-binary x "$url/api/$org/probe/0.0.1")"
+expect 200 DELETE "/_/account/orgs/$org/tokens/$id" "$ann" >/dev/null
+status="$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "authorization: Bearer $full" -H 'content-type: application/vnd.bynk.tree-v1' --data-binary x "$url/_/api/$org/probe/0.0.1")"
 [[ "$status" == 401 ]] || fail "a revoked token was answered $status, not 401"
-expect 201 POST /account/orgs/held "$ann" '{"block":true}' >/dev/null
+expect 201 POST /_/account/orgs/held "$ann" '{"block":true}' >/dev/null
 # A blocked organisation is flagged to its owner, and never listed to anyone else.
 [[ "$(listing "$ann")" == "$org:owner:false,held:owner:true,someone-else:owner:false" ]] || fail "ann with a blocked organisation: $(listing "$ann")"
 [[ "$(listing "$bob")" == "$org:member:false" ]] || fail "bob sees a blocked organisation he isn't in: $(listing "$bob")"
-held="$(field "$(expect 201 POST /account/orgs/held/tokens "$ann" '{"can":["publish"],"days":1,"note":""}')" token)"
-status="$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "authorization: Bearer $held" -H 'content-type: application/vnd.bynk.tree-v1' --data-binary x "$url/api/held/probe/0.0.1")"
+held="$(field "$(expect 201 POST /_/account/orgs/held/tokens "$ann" '{"can":["publish"],"days":1,"note":""}')" token)"
+status="$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "authorization: Bearer $held" -H 'content-type: application/vnd.bynk.tree-v1' --data-binary x "$url/_/api/held/probe/0.0.1")"
 [[ "$status" == 403 ]] || fail "a blocked organisation answered $status, not 403"
-expect 200 GET /account/me "$bob" >/dev/null
-expect 204 DELETE /account/session "$bob" >/dev/null
-expect 401 GET "/account/orgs/$org" "$bob" >/dev/null
-expect 401 GET /account/me "$bob" >/dev/null
-echo "check-accounts: revoked tokens, blocked names and signed-out sessions (/account/me too) are refused"
+expect 200 GET /_/account/me "$bob" >/dev/null
+expect 204 DELETE /_/account/session "$bob" >/dev/null
+expect 401 GET "/_/account/orgs/$org" "$bob" >/dev/null
+expect 401 GET /_/account/me "$bob" >/dev/null
+echo "check-accounts: revoked tokens, blocked names and signed-out sessions (/_/account/me too) are refused"
 
 unset CALL_IP
 # 9. The real client (R3.1, #2378): sign in with `bynk login` (the fake signs
@@ -293,3 +302,11 @@ grep -q "^\[registries.first-party.organisations.$labs_org\]" "$XDG_CONFIG_HOME/
 (cd "$pkg" && "$bynk" logout --registry first-party) || fail "bynk logout failed"
 (cd "$pkg" && "$bynk" org show "$client_org") 2>/dev/null && fail "bynk org show worked after logout"
 echo "check-accounts: the real client signed in, claimed, minted saved tokens for two organisations, published for each and signed out"
+
+# The root belongs to organisations (#49): the names the service's old routes
+# used are ordinary, claimable organisations.
+for name in account api dl; do
+  expect 201 POST "/_/account/orgs/$name" "$ann" '{"block":false}' >/dev/null
+  [[ "$(field "$(expect 200 GET "/_/account/orgs/$name" "$ann")" name)" == "$name" ]] || fail "$name wasn't claimed"
+done
+echo "check-accounts: account, api and dl are claimable like any other name"

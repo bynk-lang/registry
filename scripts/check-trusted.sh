@@ -53,7 +53,8 @@ python3 - "$work/reg/config.json" <<'PY'
 import json, sys
 p = sys.argv[1]
 c = json.load(open(p))
-c["api"] = "api"
+c["dl"] = "_/dl"
+c["api"] = "_/api"
 open(p, "w").write(json.dumps(c, indent=2) + "\n")
 PY
 operator="bynk_$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
@@ -103,34 +104,34 @@ expect() { # expect <status> <method> <path> <token> [json]
 # 4. Sign in through the device flow, and claim the organisations.
 sign_in() {
   local started poll answer
-  started="$(expect 200 POST /account/login -)"
+  started="$(expect 200 POST /_/account/login -)"
   poll="$(field "$started" poll)"
-  expect 400 POST /account/login/poll - "{\"poll\":\"$poll\"}" >/dev/null
-  answer="$(expect 200 POST /account/login/poll - "{\"poll\":\"$poll\"}")"
+  expect 400 POST /_/account/login/poll - "{\"poll\":\"$poll\"}" >/dev/null
+  answer="$(expect 200 POST /_/account/login/poll - "{\"poll\":\"$poll\"}")"
   field "$answer" token
 }
 ann="$(sign_in)"
-expect 201 POST "/account/orgs/$org" "$ann" '{"block":false}' >/dev/null
-expect 201 POST /account/orgs/someone-else "$ann" '{"block":false}' >/dev/null
-expect 201 POST /account/orgs/held "$ann" '{"block":false}' >/dev/null
+expect 201 POST "/_/account/orgs/$org" "$ann" '{"block":false}' >/dev/null
+expect 201 POST /_/account/orgs/someone-else "$ann" '{"block":false}' >/dev/null
+expect 201 POST /_/account/orgs/held "$ann" '{"block":false}' >/dev/null
 
 # 5. Register trusted publishers: the repository resolves to GitHub's id.
 publisher='{"repository":"conformance-fixture/widgets","workflow":".github/workflows/release.yml","environment":"release","can":["publish","yank"]}'
-registered="$(expect 201 POST "/account/orgs/$org/trusted" "$ann" "$publisher")"
+registered="$(expect 201 POST "/_/account/orgs/$org/trusted" "$ann" "$publisher")"
 [[ "$(field "$registered" repositoryId)" == 777 ]] || fail "the publisher wasn't bound to the repository's id: $registered"
-held_publisher="$(expect 201 POST /account/orgs/held/trusted "$ann" "$publisher")"
-expect 400 POST "/account/orgs/$org/trusted" "$ann" '{"repository":"conformance-fixture/widgets","workflow":"release.yml","environment":null,"can":["publish"]}' >/dev/null
-expect 400 POST "/account/orgs/$org/trusted" "$ann" '{"repository":"conformance-fixture/missing","workflow":".github/workflows/release.yml","environment":null,"can":["publish"]}' >/dev/null
+held_publisher="$(expect 201 POST /_/account/orgs/held/trusted "$ann" "$publisher")"
+expect 400 POST "/_/account/orgs/$org/trusted" "$ann" '{"repository":"conformance-fixture/widgets","workflow":"release.yml","environment":null,"can":["publish"]}' >/dev/null
+expect 400 POST "/_/account/orgs/$org/trusted" "$ann" '{"repository":"conformance-fixture/missing","workflow":".github/workflows/release.yml","environment":null,"can":["publish"]}' >/dev/null
 # GitHub failing (the fake answers 500 for this repository) is a 502, not a 400.
-expect 502 POST "/account/orgs/$org/trusted" "$ann" '{"repository":"conformance-fixture/outage","workflow":".github/workflows/release.yml","environment":null,"can":["publish"]}' >/dev/null
+expect 502 POST "/_/account/orgs/$org/trusted" "$ann" '{"repository":"conformance-fixture/outage","workflow":".github/workflows/release.yml","environment":null,"can":["publish"]}' >/dev/null
 echo "check-trusted: trusted publishers registered by repository id"
 # CORS (#29): the web UI's origin may manage trusted publishers from a browser,
 # with credentials; another origin gets no grant.
 ui="https://packages.bynk-lang.dev"
 acao() { curl -s -o /dev/null -D - "$@" | tr -d '\r' | awk 'tolower($0) ~ /^access-control-allow-origin:/ { sub(/^[^:]*: */, ""); print; exit }'; }
-[[ "$(acao -X OPTIONS -H "origin: $ui" -H 'access-control-request-method: POST' -H 'access-control-request-headers: authorization, content-type' "$url/account/orgs/$org/trusted")" == "$ui" ]] ||
+[[ "$(acao -X OPTIONS -H "origin: $ui" -H 'access-control-request-method: POST' -H 'access-control-request-headers: authorization, content-type' "$url/_/account/orgs/$org/trusted")" == "$ui" ]] ||
   fail "the UI's preflight for trusted publishers isn't granted its origin"
-[[ -z "$(acao -X OPTIONS -H 'origin: https://elsewhere.example' -H 'access-control-request-method: POST' "$url/account/orgs/$org/trusted")" ]] ||
+[[ -z "$(acao -X OPTIONS -H 'origin: https://elsewhere.example' -H 'access-control-request-method: POST' "$url/_/account/orgs/$org/trusted")" ]] ||
   fail "another origin's preflight for trusted publishers was granted"
 echo "check-trusted: the web UI's origin may manage trusted publishers from a browser; others may not"
 
@@ -143,13 +144,13 @@ claims() { # claims <repository_id> <workflow file> <environment> [extra json]
     "$3" "$1" "$2" "$3" "${4:-}"
 }
 exchange() { # exchange <status> <org> <jwt>
-  expect "$1" POST /account/trusted/exchange "$3" "{\"org\":\"$2\"}"
+  expect "$1" POST /_/account/trusted/exchange "$3" "{\"org\":\"$2\"}"
 }
 
 # 6. The exchange: a matching token gets a 15-minute publish token.
 good="$(oidc_token "$(claims 777 .github/workflows/release.yml release)")"
 full="$(field "$(exchange 201 "$org" "$good")" token)"
-narrow="$(field "$(expect 201 POST /account/orgs/someone-else/tokens "$ann" '{"can":["publish"],"days":1,"note":"narrow"}')" token)"
+narrow="$(field "$(expect 201 POST /_/account/orgs/someone-else/tokens "$ann" '{"can":["publish"],"days":1,"note":"narrow"}')" token)"
 echo "check-trusted: a matching GitHub Actions token exchanged for a publish token"
 
 # 7. Hold it to the protocol with the exchanged token.
@@ -165,10 +166,10 @@ exchange 403 "$org" "$(oidc_token "$(claims 777 .github/workflows/release.yml st
 exchange 401 "$org" "$(oidc_token "$(claims 777 .github/workflows/release.yml release ',"aud":"another-registry"')")" >/dev/null
 exchange 401 "$org" "$(oidc_token "$(claims 777 .github/workflows/release.yml release ',"ttl":-600')")" >/dev/null
 exchange 401 "$org" "not-a-token" >/dev/null
-expect 200 PUT /account/orgs/held/blocked "$ann" '{"blocked":true}' >/dev/null
+expect 200 PUT /_/account/orgs/held/blocked "$ann" '{"blocked":true}' >/dev/null
 exchange 403 held "$good" >/dev/null
 id="$(field "$registered" id)"
-expect 200 DELETE "/account/orgs/$org/trusted/$id" "$ann" >/dev/null
+expect 200 DELETE "/_/account/orgs/$org/trusted/$id" "$ann" >/dev/null
 exchange 403 "$org" "$good" >/dev/null
 echo "check-trusted: other workflows, repositories, environments, audiences, expired and replayed tokens, blocked names and removed publishers are refused"
 
@@ -177,7 +178,7 @@ echo "check-trusted: other workflows, repositories, environments, audiences, exp
 limited=
 for n in $(seq 1 25); do
   status="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "authorization: Bearer $(oidc_token "$(claims 555 .github/workflows/release.yml release)")" \
-    -H 'content-type: application/json' --data "{\"org\":\"$org\"}" "$url/account/trusted/exchange")"
+    -H 'content-type: application/json' --data "{\"org\":\"$org\"}" "$url/_/account/trusted/exchange")"
   if [[ "$status" == 429 ]]; then
     ((n > 10)) || fail "an exchange was rate-limited after $n, within the limit of 10"
     limited=1

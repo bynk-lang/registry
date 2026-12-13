@@ -76,44 +76,44 @@ suite registry.store {
 			can: ["publish"],
 		})
 		let ok <- trusted.POST(
-			"/account/trusted/exchange",
+			"/_/account/trusted/exchange",
 			ExchangeRequest { org: "acme" }
 		) by Workload("repo:acme/money:environment:release", TokenClaims.of(["repository: acme/money", "repository_id: 4242", "job_workflow_ref: acme/money/.github/workflows/release.yml@refs/tags/v1", "environment: release", "ref: refs/tags/v1", "jti: j1"]))
 		expect ok is Created(m)
 			&& m.token.startsWith("bynk_")
 			&& m.info.note == "trusted: acme/money@refs/tags/v1"
 		let replayed <- trusted.POST(
-			"/account/trusted/exchange",
+			"/_/account/trusted/exchange",
 			ExchangeRequest { org: "acme" }
 		) by Workload("repo:acme/money:environment:release", TokenClaims.of(["repository: acme/money", "repository_id: 4242", "job_workflow_ref: acme/money/.github/workflows/release.yml@refs/tags/v1", "environment: release", "ref: refs/tags/v1", "jti: j1"]))
 		expect replayed is RawError(403, _, _)
 		let noJti <- trusted.POST(
-			"/account/trusted/exchange",
+			"/_/account/trusted/exchange",
 			ExchangeRequest { org: "acme" }
 		) by Workload("repo:acme/money:environment:release", TokenClaims.of(["repository: acme/money", "repository_id: 4242", "job_workflow_ref: acme/money/.github/workflows/release.yml@refs/tags/v1", "environment: release", "ref: refs/tags/v1"]))
 		expect noJti is RawError(403, _, _)
 		let another <- trusted.POST(
-			"/account/trusted/exchange",
+			"/_/account/trusted/exchange",
 			ExchangeRequest { org: "acme" }
 		) by Workload("repo:acme/money:environment:release", TokenClaims.of(["repository: acme/money", "repository_id: 4242", "job_workflow_ref: acme/money/.github/workflows/release.yml@refs/tags/v1", "environment: release", "ref: refs/tags/v1", "jti: j2"]))
 		expect another is Created(_)
 		let otherWorkflow <- trusted.POST(
-			"/account/trusted/exchange",
+			"/_/account/trusted/exchange",
 			ExchangeRequest { org: "acme" }
 		) by Workload("repo:acme/money:environment:release", TokenClaims.of(["repository: acme/money", "repository_id: 4242", "job_workflow_ref: acme/money/.github/workflows/ci.yml@refs/heads/main", "environment: release"]))
 		expect otherWorkflow is RawError(403, _, _)
 		let otherRepository <- trusted.POST(
-			"/account/trusted/exchange",
+			"/_/account/trusted/exchange",
 			ExchangeRequest { org: "acme" }
 		) by Workload("repo:acme/money:environment:release", TokenClaims.of(["repository: acme/money", "repository_id: 9999", "job_workflow_ref: acme/money/.github/workflows/release.yml@refs/tags/v1", "environment: release"]))
 		expect otherRepository is RawError(403, _, _)
 		let noEnvironment <- trusted.POST(
-			"/account/trusted/exchange",
+			"/_/account/trusted/exchange",
 			ExchangeRequest { org: "acme" }
 		) by Workload("repo:acme/money:ref:refs/heads/main", TokenClaims.of(["repository: acme/money", "repository_id: 4242", "job_workflow_ref: acme/money/.github/workflows/release.yml@refs/heads/main"]))
 		expect noEnvironment is RawError(403, _, _)
 		let otherOrg <- trusted.POST(
-			"/account/trusted/exchange",
+			"/_/account/trusted/exchange",
 			ExchangeRequest { org: "globex" }
 		) by Workload("repo:acme/money:environment:release", TokenClaims.of(["repository: acme/money", "repository_id: 4242", "job_workflow_ref: acme/money/.github/workflows/release.yml@refs/tags/v1", "environment: release"]))
 		expect otherOrg is RawError(403, _, _)
@@ -136,7 +136,7 @@ suite registry.store {
 			Registered(p) => {
 				let _ <- Organisation("acme").setBlocked(Person(ann), true)
 				let blocked <- trusted.POST(
-					"/account/trusted/exchange",
+					"/_/account/trusted/exchange",
 					ExchangeRequest { org: "acme" }
 				) by Workload("repo:acme/money:ref:refs/heads/main", TokenClaims.of(["repository: acme/money", "repository_id: 4242", "job_workflow_ref: acme/money/.github/workflows/release.yml@refs/heads/main"]))
 				expect blocked is RawError(403, body, _)
@@ -157,7 +157,7 @@ suite registry.store {
 				let removed <- TrustedPublishing.remove(Person(ann), "acme", p.id)
 				expect removed is Done
 				let after <- trusted.POST(
-					"/account/trusted/exchange",
+					"/_/account/trusted/exchange",
 					ExchangeRequest { org: "acme" }
 				) by Workload("repo:acme/money:ref:refs/heads/main", TokenClaims.of(["repository: acme/money", "repository_id: 4242", "job_workflow_ref: acme/money/.github/workflows/release.yml@refs/heads/main"]))
 				expect after is RawError(403, _, _)
@@ -186,7 +186,7 @@ suite registry.store {
 			can: ["publish", "yank"],
 		})
 		let first <- trusted.POST(
-			"/account/trusted/exchange",
+			"/_/account/trusted/exchange",
 			ExchangeRequest { org: "acme" }
 		) by Workload("repo:acme/money:environment:release", TokenClaims.of(["repository: acme/money", "repository_id: 4242", "job_workflow_ref: acme/money/.github/workflows/release.yml@refs/tags/v1", "environment: release", "jti: a"]))
 		expect first is Created(m) && m.info.can == ["publish", "yank"]
@@ -194,7 +194,7 @@ suite registry.store {
 			Registered(p) => {
 				let _ <- TrustedPublishing.remove(Person(ann), "acme", p.id)
 				let second <- trusted.POST(
-					"/account/trusted/exchange",
+					"/_/account/trusted/exchange",
 					ExchangeRequest { org: "acme" }
 				) by Workload("repo:acme/money:environment:release", TokenClaims.of(["repository: acme/money", "repository_id: 4242", "job_workflow_ref: acme/money/.github/workflows/release.yml@refs/tags/v1", "environment: release", "jti: b"]))
 				expect second is Created(m) && m.info.can == ["publish"]
@@ -274,11 +274,11 @@ suite registry.store {
 			environment: None,
 			can: ["publish"],
 		}
-		let down <- trusted.POST("/account/orgs/:org/trusted", "acme", request, bearer) by Visitor
+		let down <- trusted.POST("/_/account/orgs/:org/trusted", "acme", request, bearer) by Visitor
 		expect down is RawError(502, body, _)
 			&& body == problem("github", "GitHub couldn't look up `acme/money` (503)")
 		let missing <- trusted.POST(
-			"/account/orgs/:org/trusted",
+			"/_/account/orgs/:org/trusted",
 			"acme",
 			request,
 			bearer

@@ -11,7 +11,7 @@ suite registry.store {
 	case "a takedown withdraws the line, deletes the archive from both buckets, refunds and logs" {
 		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"withdraw\"]}]"))
 		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
-		let key = "dl/sha256/0000000000000000000000000000000000000000000000000000000000000000"
+		let key = "_/dl/sha256/0000000000000000000000000000000000000000000000000000000000000000"
 		let _ <- PackageIndex("acme/money").append(Line {
 			name: "acme/money",
 			version: "1.0.0",
@@ -27,7 +27,7 @@ suite registry.store {
 		let _ <- Backup.put(key, Bytes.fromUtf8("tree"))
 		let _ <- OrgUsage("acme").add(10)
 		let r <- operator.POST(
-			"/_operator/withdraw/:org/:package/:version",
+			"/_/operator/withdraw/:org/:package/:version",
 			"acme",
 			"money",
 			"1.0.0",
@@ -39,7 +39,7 @@ suite registry.store {
 			&& a.edge == "purged"
 			&& a.package == "acme/money"
 			&& a.reason == "malware, reported 2026-10-24"
-		expect Edge.purge called once with prefixes == ["/dl/sha256/0000000000000000000000000000000000000000000000000000000000000000", "/acme/money"]
+		expect Edge.purge called once with prefixes == ["/_/dl/sha256/0000000000000000000000000000000000000000000000000000000000000000", "/acme/money"]
 		let stored <- Store.head(key)
 		expect stored == None
 		let backed <- Backup.head(key)
@@ -56,7 +56,7 @@ suite registry.store {
 			.andThen((b) => b.decodeUtf8())
 			.map((t) => parseIndex("acme/money", t)) == Some(held)
 		let log <- operator.GET(
-			"/_operator/takedowns",
+			"/_/operator/takedowns",
 			RequestHeaders.of(["Authorization: Bearer op"])
 		) by Visitor
 		expect log is Ok(l)
@@ -70,7 +70,7 @@ suite registry.store {
 	case "a takedown is final: a repeat is 409, unless it finishes an interrupted one" {
 		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"withdraw\"]}]"))
 		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
-		let key = "dl/sha256/0000000000000000000000000000000000000000000000000000000000000000"
+		let key = "_/dl/sha256/0000000000000000000000000000000000000000000000000000000000000000"
 		let _ <- PackageIndex("acme/money").append(Line {
 			name: "acme/money",
 			version: "1.0.0",
@@ -85,7 +85,7 @@ suite registry.store {
 		let _ <- Store.put(key, Bytes.fromUtf8("tree"))
 		let _ <- OrgUsage("acme").add(4)
 		let first <- operator.POST(
-			"/_operator/withdraw/:org/:package/:version",
+			"/_/operator/withdraw/:org/:package/:version",
 			"acme",
 			"money",
 			"1.0.0",
@@ -94,7 +94,7 @@ suite registry.store {
 		) by Visitor
 		expect first is Ok(a) && a.archive == "deleted"
 		let again <- operator.POST(
-			"/_operator/withdraw/:org/:package/:version",
+			"/_/operator/withdraw/:org/:package/:version",
 			"acme",
 			"money",
 			"1.0.0",
@@ -117,7 +117,7 @@ suite registry.store {
 	case "a takedown interrupted after its index write is finished, refunded and logged by a repeat" {
 		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"withdraw\"]}]"))
 		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
-		let key = "dl/sha256/0000000000000000000000000000000000000000000000000000000000000000"
+		let key = "_/dl/sha256/0000000000000000000000000000000000000000000000000000000000000000"
 		let _ <- PackageIndex("acme/money").append(Line {
 			name: "acme/money",
 			version: "1.0.0",
@@ -135,7 +135,7 @@ suite registry.store {
 		// The index write lands; nothing after it does.
 		let _ <- PackageIndex("acme/money").withdraw("1.0.0", "a takedown")
 		let finished <- operator.POST(
-			"/_operator/withdraw/:org/:package/:version",
+			"/_/operator/withdraw/:org/:package/:version",
 			"acme",
 			"money",
 			"1.0.0",
@@ -171,7 +171,7 @@ suite registry.store {
 		// entry doesn't.
 		let _ <- PackageIndex("acme/money").withdraw("1.0.0", "a takedown")
 		let logged <- operator.POST(
-			"/_operator/withdraw/:org/:package/:version",
+			"/_/operator/withdraw/:org/:package/:version",
 			"acme",
 			"money",
 			"1.0.0",
@@ -180,7 +180,7 @@ suite registry.store {
 		) by Visitor
 		expect logged is Ok(a) && a.archive == "finished"
 		let again <- operator.POST(
-			"/_operator/withdraw/:org/:package/:version",
+			"/_/operator/withdraw/:org/:package/:version",
 			"acme",
 			"money",
 			"1.0.0",
@@ -196,7 +196,7 @@ suite registry.store {
 		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"withdraw\"]}]"))
 		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
 		stub Edge.purge(_) returns false
-		let key = "dl/sha256/0000000000000000000000000000000000000000000000000000000000000000"
+		let key = "_/dl/sha256/0000000000000000000000000000000000000000000000000000000000000000"
 		let _ <- PackageIndex("acme/money").append(Line {
 			name: "acme/money",
 			version: "1.0.0",
@@ -210,7 +210,7 @@ suite registry.store {
 		})
 		let _ <- Store.put(key, Bytes.fromUtf8("tree"))
 		let first <- operator.POST(
-			"/_operator/withdraw/:org/:package/:version",
+			"/_/operator/withdraw/:org/:package/:version",
 			"acme",
 			"money",
 			"1.0.0",
@@ -221,7 +221,7 @@ suite registry.store {
 		let stored <- Store.head(key)
 		expect stored == None
 		let again <- operator.POST(
-			"/_operator/withdraw/:org/:package/:version",
+			"/_/operator/withdraw/:org/:package/:version",
 			"acme",
 			"money",
 			"1.0.0",
@@ -262,7 +262,7 @@ suite registry.store {
 			edge: "purge_failed",
 		})
 		let retried <- operator.POST(
-			"/_operator/withdraw/:org/:package/:version",
+			"/_/operator/withdraw/:org/:package/:version",
 			"acme",
 			"money",
 			"1.0.0",
@@ -270,9 +270,9 @@ suite registry.store {
 			RequestHeaders.of(["Authorization: Bearer op"])
 		) by Visitor
 		expect retried is Ok(a) && a.archive == "finished" && a.edge == "purged"
-		expect Edge.purge called once with prefixes == ["/dl/sha256/0000000000000000000000000000000000000000000000000000000000000000", "/acme/money"]
+		expect Edge.purge called once with prefixes == ["/_/dl/sha256/0000000000000000000000000000000000000000000000000000000000000000", "/acme/money"]
 		let done <- operator.POST(
-			"/_operator/withdraw/:org/:package/:version",
+			"/_/operator/withdraw/:org/:package/:version",
 			"acme",
 			"money",
 			"1.0.0",
@@ -288,7 +288,7 @@ suite registry.store {
 	case "a version taken down while its tree was shared is done once a later takedown purges the tree" {
 		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"withdraw\"]}]"))
 		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
-		let key = "dl/sha256/0000000000000000000000000000000000000000000000000000000000000000"
+		let key = "_/dl/sha256/0000000000000000000000000000000000000000000000000000000000000000"
 		let sample = (version: String) => Line {
 			name: "acme/money",
 			version: version,
@@ -304,7 +304,7 @@ suite registry.store {
 		let _ <- PackageIndex("acme/money").append(sample("1.0.1"))
 		let _ <- Store.put(key, Bytes.fromUtf8("tree"))
 		let kept <- operator.POST(
-			"/_operator/withdraw/:org/:package/:version",
+			"/_/operator/withdraw/:org/:package/:version",
 			"acme",
 			"money",
 			"1.0.0",
@@ -313,7 +313,7 @@ suite registry.store {
 		) by Visitor
 		expect kept is Ok(a) && a.edge == "kept"
 		let purged <- operator.POST(
-			"/_operator/withdraw/:org/:package/:version",
+			"/_/operator/withdraw/:org/:package/:version",
 			"acme",
 			"money",
 			"1.0.1",
@@ -322,7 +322,7 @@ suite registry.store {
 		) by Visitor
 		expect purged is Ok(a) && a.archive == "deleted" && a.edge == "purged"
 		let again <- operator.POST(
-			"/_operator/withdraw/:org/:package/:version",
+			"/_/operator/withdraw/:org/:package/:version",
 			"acme",
 			"money",
 			"1.0.0",
@@ -336,7 +336,7 @@ suite registry.store {
 	case "an archive another live version names is kept" {
 		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"withdraw\"]}]"))
 		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
-		let key = "dl/sha256/0000000000000000000000000000000000000000000000000000000000000000"
+		let key = "_/dl/sha256/0000000000000000000000000000000000000000000000000000000000000000"
 		let sample = (version: String) => Line {
 			name: "acme/money",
 			version: version,
@@ -352,7 +352,7 @@ suite registry.store {
 		let _ <- PackageIndex("acme/money").append(sample("1.0.1"))
 		let _ <- Store.put(key, Bytes.fromUtf8("tree"))
 		let r <- operator.POST(
-			"/_operator/withdraw/:org/:package/:version",
+			"/_/operator/withdraw/:org/:package/:version",
 			"acme",
 			"money",
 			"1.0.0",
@@ -369,7 +369,7 @@ suite registry.store {
 		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"withdraw\"]}]"))
 		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
 		let missing <- operator.POST(
-			"/_operator/withdraw/:org/:package/:version",
+			"/_/operator/withdraw/:org/:package/:version",
 			"acme",
 			"money",
 			"1.0.0",
@@ -379,7 +379,7 @@ suite registry.store {
 		expect missing is RawError(404, body, _)
 			&& body == problem("not_found", "`acme/money` has no version 1.0.0")
 		let malformed <- operator.POST(
-			"/_operator/withdraw/:org/:package/:version",
+			"/_/operator/withdraw/:org/:package/:version",
 			"Acme",
 			"money",
 			"1.0.0",
@@ -410,7 +410,7 @@ suite registry.store {
 		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"withdraw\"]}]"))
 		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
 		let r <- operator.POST(
-			"/_operator/withdraw/:org/:package/:version",
+			"/_/operator/withdraw/:org/:package/:version",
 			"acme",
 			"money",
 			"1.0.0",
@@ -426,7 +426,7 @@ suite registry.store {
 		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[\"acme\"],\"can\":[\"operate\",\"publish\",\"yank\"]}]"))
 		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
 		let narrow <- operator.POST(
-			"/_operator/withdraw/:org/:package/:version",
+			"/_/operator/withdraw/:org/:package/:version",
 			"acme",
 			"money",
 			"1.0.0",
@@ -436,11 +436,11 @@ suite registry.store {
 		expect narrow is RawError(403, body, _)
 			&& body == problem("forbidden", "the token can't `withdraw`")
 		let log <- operator.GET(
-			"/_operator/takedowns",
+			"/_/operator/takedowns",
 			RequestHeaders.of(["Authorization: Bearer op"])
 		) by Visitor
 		expect log is RawError(403, _, _)
-		let none <- operator.GET("/_operator/takedowns", RequestHeaders.empty()) by Visitor
+		let none <- operator.GET("/_/operator/takedowns", RequestHeaders.empty()) by Visitor
 		expect none is RawError(401, _, _)
 	}
 
@@ -448,7 +448,7 @@ suite registry.store {
 		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"ff\",\"organisations\":[],\"can\":[\"withdraw\"]}]"))
 		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
 		let r <- operator.POST(
-			"/_operator/withdraw/:org/:package/:version",
+			"/_/operator/withdraw/:org/:package/:version",
 			"acme",
 			"money",
 			"1.0.0",
@@ -467,7 +467,7 @@ suite registry.store {
 		stub Admit.admit(_, _, _) returns Ok(Admitted { name: "acme/money", version: "1.0.0", checksum: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", deps: [], npm: [], toolchain: None, archive: Bytes.fromUtf8("tree") })
 		stub Signing.sign(_) returns Ok(Line { name: "acme/money", version: "1.0.0", checksum: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", deps: [], npm: [], toolchain: None, yanked: false, withdrawn: None, sig: "c2ln" })
 		let r <- api.PUT(
-			"/api/:org/:package/:version",
+			"/_/api/:org/:package/:version",
 			"acme",
 			"money",
 			"1.0.0",
@@ -477,13 +477,13 @@ suite registry.store {
 		expect r is RawError(410, _, _)
 		expect Store.putWith called once
 		let stored <- Store.head(
-			"dl/sha256/0000000000000000000000000000000000000000000000000000000000000000"
+			"_/dl/sha256/0000000000000000000000000000000000000000000000000000000000000000"
 		)
 		expect stored == None
 	}
 
 	case "an export pass ends by deleting taken-down archives from the backup, and keeps the log" {
-		let key = "dl/sha256/0000000000000000000000000000000000000000000000000000000000000000"
+		let key = "_/dl/sha256/0000000000000000000000000000000000000000000000000000000000000000"
 		let _ <- Backup.put(key, Bytes.fromUtf8("tree"))
 		let _ <- Takedowns(TakedownsKey).log(TakedownRecord {
 			at: 1,
@@ -534,14 +534,14 @@ suite registry.store {
 			trusted: [publisher("zz", "1"), publisher("aa", "2")],
 		}
 		let r <- operator.PUT(
-			"/_operator/orgs/:org",
+			"/_/operator/orgs/:org",
 			"acme",
 			state,
 			RequestHeaders.of(["Authorization: Bearer op"])
 		) by Visitor
 		expect r is Created(a) && a.ok
 		let again <- operator.PUT(
-			"/_operator/orgs/:org",
+			"/_/operator/orgs/:org",
 			"acme",
 			state,
 			RequestHeaders.of(["Authorization: Bearer op"])
@@ -756,7 +756,7 @@ suite registry.store {
 			trusted: [publisher],
 		}
 		let r <- operator.PUT(
-			"/_operator/orgs/:org",
+			"/_/operator/orgs/:org",
 			"acme",
 			state,
 			RequestHeaders.of(["Authorization: Bearer op"])
@@ -776,7 +776,7 @@ suite registry.store {
 		let bobs <- Memberships(2).list()
 		expect bobs == ["acme"]
 		let again <- operator.PUT(
-			"/_operator/orgs/:org",
+			"/_/operator/orgs/:org",
 			"acme",
 			state,
 			RequestHeaders.of(["Authorization: Bearer op"])
@@ -784,7 +784,7 @@ suite registry.store {
 		// A repeat of the very state finishes an interrupted restore.
 		expect again is Ok(a) && a.ok
 		let changed <- operator.PUT(
-			"/_operator/orgs/:org",
+			"/_/operator/orgs/:org",
 			"acme",
 			OrgExport {
 				name: "acme",
@@ -800,14 +800,14 @@ suite registry.store {
 		let after <- TrustedRepository("4242").list()
 		expect after.length() == 1
 		let other <- operator.PUT(
-			"/_operator/orgs/:org",
+			"/_/operator/orgs/:org",
 			"globex",
 			state,
 			RequestHeaders.of(["Authorization: Bearer op"])
 		) by Visitor
 		expect other is RawError(400, _, _)
 		let ownerless <- operator.PUT(
-			"/_operator/orgs/:org",
+			"/_/operator/orgs/:org",
 			"globex",
 			OrgExport {
 				name: "globex",
@@ -825,7 +825,7 @@ suite registry.store {
 		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"withdraw\"]}]"))
 		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
 		let r <- operator.PUT(
-			"/_operator/orgs/:org",
+			"/_/operator/orgs/:org",
 			"acme",
 			OrgExport {
 				name: "acme",
@@ -882,10 +882,10 @@ suite registry.store {
 			owner: Some("cy"),
 		}
 		let operatorToken = RequestHeaders.of(["Authorization: Bearer op"])
-		let down <- account.POST("/account/orgs/:org", "npm", claim, operatorToken) by Visitor
+		let down <- account.POST("/_/account/orgs/:org", "npm", claim, operatorToken) by Visitor
 		expect down is RawError(502, body, _)
 			&& body == problem("github", "GitHub couldn't look up `cy` (500)")
-		let nobody <- account.POST("/account/orgs/:org", "npm", claim, operatorToken) by Visitor
+		let nobody <- account.POST("/_/account/orgs/:org", "npm", claim, operatorToken) by Visitor
 		expect nobody is RawError(400, _, _)
 		let held <- Organisation("npm").view(Operator)
 		expect held == None

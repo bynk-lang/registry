@@ -46,7 +46,7 @@ type OrgView = {
 }
 
 ---
-One organisation in a person's list (`GET /account/orgs`): its name, their
+One organisation in a person's list (`GET /_/account/orgs`): its name, their
 role in it, and whether its name is blocked.
 ---
 type OrgSummary = {

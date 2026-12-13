@@ -64,7 +64,7 @@ type ExportPhase =
 	| Organisations(offset: Int)
 
 ---
-The export's progress, as `GET /_status/export` reports it.
+The export's progress, as `GET /_/status/export` reports it.
 ---
 type ExportStatus = {
 	phase: String,
@@ -382,7 +382,7 @@ The export's progress, for an operator or an uptime monitor: counts and
 times only, no package or organisation data.
 ---
 service status from http {
-	on GET("/_status/export") () -> Effect[HttpResult[ExportStatus]] by v: Visitor {
+	on GET("/_/status/export") () -> Effect[HttpResult[ExportStatus]] by v: Visitor {
 		let s <- ExportRun(ExportRunKey).status()
 		Ok(s)
 	}

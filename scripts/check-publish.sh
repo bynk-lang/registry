@@ -30,7 +30,8 @@ python3 - "$work/reg/config.json" <<'PY'
 import json, sys
 p = sys.argv[1]
 c = json.load(open(p))
-c["api"] = "api"
+c["dl"] = "_/dl"
+c["api"] = "_/api"
 open(p, "w").write(json.dumps(c, indent=2) + "\n")
 PY
 

@@ -152,7 +152,7 @@ jobs:
               if line["version"] == "0.0.1":
                   print(base64.b64decode(line["checksum"][7:]).hex())')"
           [[ -n "$hex" ]] || { echo "the index of $package has no 0.0.1" >&2; exit 1; }
-          archive="$base/dl/sha256/$hex"
+          archive="$base/_/dl/sha256/$hex"
           cache_status() { curl -s -o /dev/null -D - "$archive" | tr -d '\r' | awk 'tolower($1) == "cf-cache-status:" { print toupper($2) }'; }
           # The first fetch may already hit: conformance fetched it too, and a
           # `public` answer to a request with a token is shared (ADR 0613 G).
@@ -165,7 +165,7 @@ jobs:
           done
           [[ -n "$hit" ]] || { echo "a repeated anonymous fetch of $archive was \`${seen:-no cf-cache-status}\`, not HIT" >&2; exit 1; }
           echo "an anonymous fetch of $package 0.0.1's archive is an edge hit"
-          status="$(curl -s -o takedown.json -w '%{http_code}' -X POST "$base/_operator/withdraw/$package/0.0.1" \
+          status="$(curl -s -o takedown.json -w '%{http_code}' -X POST "$base/_/operator/withdraw/$package/0.0.1" \
             -H "Authorization: Bearer $WITHDRAW" -H 'content-type: application/json' \
             --data '{"reason":"Withdrawn by the staging deploy check of the edge cache"}')"
           [[ "$status" == 200 && "$(jq -r .edge takedown.json)" == purged ]] ||
@@ -183,7 +183,7 @@ jobs:
           oidc="$(curl -sf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
             "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=bynk-registry" | jq -r .value)"
           [[ -n "$oidc" && "$oidc" != null ]] || { echo "GitHub issued no OIDC token" >&2; exit 1; }
-          status="$(curl -s -o exchange.json -w '%{http_code}' -X POST "$URL/account/trusted/exchange" \
+          status="$(curl -s -o exchange.json -w '%{http_code}' -X POST "$URL/_/account/trusted/exchange" \
             -H "Authorization: Bearer $oidc" -H 'content-type: application/json' \
             --data "{\"org\":\"$ORG\"}")"
           [[ "$status" == 201 ]] || { echo "the exchange was $status: $(jq -c '{error, message}' exchange.json)" >&2; exit 1; }

@@ -1,4 +1,4 @@
-// The publish API (first-party registry R2, #2336): `PUT /api/<org>/<package>/
+// The publish API (first-party registry R2, #2336): `PUT /_/api/<org>/<package>/
 // <version>` with an archive body, and `POST …/yank|unyank`, as the protocol's
 // "Publish API" specifies and the reference server (`bynk registry serve`)
 // answers. Every write to the bucket happens in this context (R1's ownership
@@ -21,7 +21,7 @@ service api from http {
 	}
 
 	@raw(contentType: "application/vnd.bynk.tree-v1")
-	on PUT("/api/:org/:package/:version") (
+	on PUT("/_/api/:org/:package/:version") (
 		org: String,
 		package: String,
 		version: String,
@@ -121,7 +121,7 @@ service api from http {
 		}
 	}
 
-	on POST("/api/:org/:package/:version/yank") (
+	on POST("/_/api/:org/:package/:version/yank") (
 		org: String,
 		package: String,
 		version: String,
@@ -157,7 +157,7 @@ service api from http {
 		}
 	}
 
-	on POST("/api/:org/:package/:version/unyank") (
+	on POST("/_/api/:org/:package/:version/unyank") (
 		org: String,
 		package: String,
 		version: String,

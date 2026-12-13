@@ -85,10 +85,10 @@ dir_refuses() { # dir_refuses <text> <env> <dir name>: refused, and the refusal 
     echo "  pass  check-dir refuses $2 $3 (says \`$text\`)"
   fi
 }
-dir_with first_party '{"protocol":1,"id":"bynk","api":"api"}'
-dir_with stale_production '{"protocol":1,"id":"bynk-lang","api":"api"}'
-dir_with staging_ok '{"protocol":1,"id":"bynk-lang-staging","api":"api"}'
-dir_with no_id '{"protocol":1,"api":"api"}'
+dir_with first_party '{"protocol":1,"id":"bynk","api":"_/api"}'
+dir_with stale_production '{"protocol":1,"id":"bynk-lang","api":"_/api"}'
+dir_with staging_ok '{"protocol":1,"id":"bynk-lang-staging","api":"_/api"}'
+dir_with no_id '{"protocol":1,"api":"_/api"}'
 dir_with not_json 'not json'
 mkdir -p "$tmp/no_config"
 dir_accepts production first_party

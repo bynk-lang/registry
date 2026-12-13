@@ -17,6 +17,24 @@ case "organisation segments follow the manifest's rule" {
 	expect isOrg("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 }
 
+case "the root belongs to organisations: the names of the service's own routes are ordinary ones" {
+	// Everything the service adds lives under `/_/` (#49), and no organisation
+	// can be `_`, so `account`, `api` and `dl` are claimable like any other.
+	expect isOrg("account")
+	expect isOrg("api")
+	expect isOrg("dl")
+	expect !isReserved("account")
+	expect !isReserved("api")
+	expect !isReserved("dl")
+	expect !isOrg("_")
+	expect !isOrg("_operator")
+	expect !isOrg("_status")
+	expect indexKey("api", "dl") == Some("api/dl")
+	expect indexKey("_", "dl") == None
+	expect isReserved("bynk")
+	expect isReserved("npm")
+}
+
 case "package segments follow the manifest's rule" {
 	expect isPackage("money")
 	expect isPackage("money_fx")
@@ -38,6 +56,6 @@ case "keys mirror the static registry layout" {
 	expect indexKey("acme", "../x") == None
 	expect archiveKey(
 		"9f2c0a1b9f2c0a1b9f2c0a1b9f2c0a1b9f2c0a1b9f2c0a1b9f2c0a1b9f2c0a1b"
-	) == Some("dl/sha256/9f2c0a1b9f2c0a1b9f2c0a1b9f2c0a1b9f2c0a1b9f2c0a1b9f2c0a1b9f2c0a1b")
+	) == Some("_/dl/sha256/9f2c0a1b9f2c0a1b9f2c0a1b9f2c0a1b9f2c0a1b9f2c0a1b9f2c0a1b9f2c0a1b")
 	expect archiveKey("nothex") == None
 }

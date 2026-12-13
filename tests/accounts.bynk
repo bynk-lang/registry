@@ -141,7 +141,7 @@ suite registry.store {
 		stub Secrets.get("GITHUB_CLIENT_ID") returns Some(Secret.of("cid"))
 		stub Secrets.get(_) returns None
 		stub Fetch.send(_) returns Ok(Response { status: 200, headers: Map.empty(), body: "{\"device_code\":\"dc1\",\"user_code\":\"ABCD-1234\",\"verification_uri\":\"https://github.com/login/device\",\"interval\":5,\"expires_in\":900}" })
-		let r <- account.POST("/account/login", RequestHeaders.of([])) by Visitor
+		let r <- account.POST("/_/account/login", RequestHeaders.of([])) by Visitor
 		expect r is Ok(s) && s.poll == "dc1" && s.userCode == "ABCD-1234" && s.interval == 5
 	}
 
@@ -150,7 +150,7 @@ suite registry.store {
 		stub Secrets.get(_) returns None
 		stub Fetch.send(_) returns each [Ok(Response { status: 400, headers: Map.empty(), body: "{\"error\":\"authorization_pending\"}" }), Ok(Response { status: 400, headers: Map.empty(), body: "{\"error\":\"slow_down\",\"interval\":10}" }), Ok(Response { status: 400, headers: Map.empty(), body: "{\"error\":\"expired_token\"}" })]
 		let pending <- account.POST(
-			"/account/login/poll",
+			"/_/account/login/poll",
 			PollRequest { poll: "dc1" },
 			RequestHeaders.of([])
 		) by Visitor
@@ -160,13 +160,13 @@ suite registry.store {
 				"approve the code at GitHub, then poll again"
 			)
 		let slow <- account.POST(
-			"/account/login/poll",
+			"/_/account/login/poll",
 			PollRequest { poll: "dc1" },
 			RequestHeaders.of([])
 		) by Visitor
 		expect slow is RawError(429, _, _)
 		let expired <- account.POST(
-			"/account/login/poll",
+			"/_/account/login/poll",
 			PollRequest { poll: "dc1" },
 			RequestHeaders.of([])
 		) by Visitor
@@ -178,7 +178,7 @@ suite registry.store {
 		stub Secrets.get(_) returns None
 		stub Fetch.send(_) returns each [Ok(Response { status: 200, headers: Map.empty(), body: "{\"access_token\":\"gho_x\",\"token_type\":\"bearer\"}" }), Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":42,\"login\":\"ann\",\"name\":\"Ann\"}" })]
 		let r <- account.POST(
-			"/account/login/poll",
+			"/_/account/login/poll",
 			PollRequest { poll: "dc1" },
 			RequestHeaders.of([])
 		) by Visitor
@@ -187,7 +187,7 @@ suite registry.store {
 				expect session.login == "ann" && session.token.startsWith("bynka_")
 				let bearer = RequestHeaders.of(["Authorization: Bearer ".concat(session.token)])
 				let claimed <- account.POST(
-					"/account/orgs/:org",
+					"/_/account/orgs/:org",
 					"acme",
 					ClaimRequest {
 						block: false,
@@ -197,7 +197,7 @@ suite registry.store {
 				) by Visitor
 				expect claimed is Created(c) && c.owner == "ann"
 				let reserved <- account.POST(
-					"/account/orgs/:org",
+					"/_/account/orgs/:org",
 					"npm",
 					ClaimRequest {
 						block: false,
@@ -228,7 +228,7 @@ suite registry.store {
 		expect unknown is None
 	}
 
-	case "GET /account/me answers a live session's person and expiry, and nothing else" {
+	case "GET /_/account/me answers a live session's person and expiry, and nothing else" {
 		stub Secrets.get(_) returns None
 		let ann = GitHubUser {
 			id: 7,
@@ -236,7 +236,7 @@ suite registry.store {
 		}
 		let session <- Accounts.signIn(ann)
 		let bearer = RequestHeaders.of(["Authorization: Bearer ".concat(session.token)])
-		let me <- account.GET("/account/me", bearer) by Visitor
+		let me <- account.GET("/_/account/me", bearer) by Visitor
 		expect me is Ok(m) && m.id == 7 && m.login == "ann" && m.expiresAt == session.expiresAt
 		// The answer has no field that could carry the token or its digest.
 		match me {
@@ -247,46 +247,46 @@ suite registry.store {
 		}
 	}
 
-	case "GET /account/me is 401 with no token, a malformed or unknown one, and a signed-out session" {
+	case "GET /_/account/me is 401 with no token, a malformed or unknown one, and a signed-out session" {
 		stub Secrets.get(_) returns None
 		let ann = GitHubUser {
 			id: 7,
 			login: "ann",
 		}
-		let none <- account.GET("/account/me", RequestHeaders.empty()) by Visitor
+		let none <- account.GET("/_/account/me", RequestHeaders.empty()) by Visitor
 		expect none is RawError(401, body, _)
-			&& body == problem("unauthorised", "sign in first: POST /account/login")
+			&& body == problem("unauthorised", "sign in first: POST /_/account/login")
 		let basic <- account.GET(
-			"/account/me",
+			"/_/account/me",
 			RequestHeaders.of(["Authorization: Basic YW5uOnB3"])
 		) by Visitor
 		expect basic is RawError(401, _, _)
 		let malformed <- account.GET(
-			"/account/me",
+			"/_/account/me",
 			RequestHeaders.of(["Authorization: Bearer bynka_"])
 		) by Visitor
 		expect malformed is RawError(401, _, _)
 		let unknown <- account.GET(
-			"/account/me",
+			"/_/account/me",
 			RequestHeaders.of(["Authorization: Bearer bynka_00ff"])
 		) by Visitor
 		expect unknown is RawError(401, _, _)
 		let publish <- account.GET(
-			"/account/me",
+			"/_/account/me",
 			RequestHeaders.of(["Authorization: Bearer bynk_00ff"])
 		) by Visitor
 		expect publish is RawError(401, _, _)
 		let session <- Accounts.signIn(ann)
 		let bearer = RequestHeaders.of(["Authorization: Bearer ".concat(session.token)])
-		let before <- account.GET("/account/me", bearer) by Visitor
+		let before <- account.GET("/_/account/me", bearer) by Visitor
 		expect before is Ok(_)
-		let out <- account.DELETE("/account/session", bearer) by Visitor
+		let out <- account.DELETE("/_/account/session", bearer) by Visitor
 		expect out is NoContent
-		let after <- account.GET("/account/me", bearer) by Visitor
+		let after <- account.GET("/_/account/me", bearer) by Visitor
 		expect after is RawError(401, _, _)
 	}
 
-	case "GET /account/me is 401 once the session has lapsed" {
+	case "GET /_/account/me is 401 once the session has lapsed" {
 		stub Secrets.get(_) returns None
 		let ann = GitHubUser {
 			id: 7,
@@ -295,22 +295,22 @@ suite registry.store {
 		let session <- Accounts.signIn(ann)
 		let bearer = RequestHeaders.of(["Authorization: Bearer ".concat(session.token)])
 		advance Clock by 29.days
-		let live <- account.GET("/account/me", bearer) by Visitor
+		let live <- account.GET("/_/account/me", bearer) by Visitor
 		expect live is Ok(_)
 		advance Clock by 2.days
-		let lapsed <- account.GET("/account/me", bearer) by Visitor
+		let lapsed <- account.GET("/_/account/me", bearer) by Visitor
 		expect lapsed is RawError(401, _, _)
 	}
 
-	case "GET /account/me is 401 for an operator token, as for no token" {
+	case "GET /_/account/me is 401 for an operator token, as for no token" {
 		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"bf044edd3bd826f36317a968e1a05c711df05d28cd49f31bd3583068fdc0c6ea\",\"organisations\":[],\"can\":[\"operate\"]}]"))
 		stub Secrets.get(_) returns None
 		let bearer = RequestHeaders.of(["Authorization: Bearer bynk_operator-test"])
 		// The token is an operator's elsewhere: it may claim for an owner.
 		let who <- Accounts.principal(Some("bynk_operator-test"))
 		expect who == Some(Operator)
-		let me <- account.GET("/account/me", bearer) by Visitor
-		let nobody <- account.GET("/account/me", RequestHeaders.empty()) by Visitor
+		let me <- account.GET("/_/account/me", bearer) by Visitor
+		let nobody <- account.GET("/_/account/me", RequestHeaders.empty()) by Visitor
 		expect me == nobody
 		expect me is RawError(401, _, _)
 	}
@@ -358,7 +358,7 @@ suite registry.store {
 		expect hidden is None
 	}
 
-	case "GET /account/orgs lists a person's organisations through claims, adds and removals" {
+	case "GET /_/account/orgs lists a person's organisations through claims, adds and removals" {
 		stub Secrets.get(_) returns None
 		stub Fetch.send(_) returns Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":2,\"login\":\"bob\"}" })
 		let ann = GitHubUser {
@@ -373,10 +373,10 @@ suite registry.store {
 		let bobIn <- Accounts.signIn(bob)
 		let annHeaders = RequestHeaders.of(["Authorization: Bearer ".concat(annIn.token)])
 		let bobHeaders = RequestHeaders.of(["Authorization: Bearer ".concat(bobIn.token)])
-		let nothing <- account.GET("/account/orgs", annHeaders) by Visitor
+		let nothing <- account.GET("/_/account/orgs", annHeaders) by Visitor
 		expect nothing == Ok([])
 		let claimed <- account.POST(
-			"/account/orgs/:org",
+			"/_/account/orgs/:org",
 			"acme",
 			ClaimRequest {
 				block: false,
@@ -386,7 +386,7 @@ suite registry.store {
 		) by Visitor
 		expect claimed is Created(_)
 		let _ <- account.POST(
-			"/account/orgs/:org",
+			"/_/account/orgs/:org",
 			"held",
 			ClaimRequest {
 				block: true,
@@ -394,7 +394,7 @@ suite registry.store {
 			},
 			annHeaders
 		) by Visitor
-		let mine <- account.GET("/account/orgs", annHeaders) by Visitor
+		let mine <- account.GET("/_/account/orgs", annHeaders) by Visitor
 		expect mine == Ok([
 			OrgSummary {
 				name: "acme",
@@ -409,7 +409,7 @@ suite registry.store {
 		])
 		// Bob's claim of a taken name is refused and indexes nothing for him.
 		let taken <- account.POST(
-			"/account/orgs/:org",
+			"/_/account/orgs/:org",
 			"acme",
 			ClaimRequest {
 				block: false,
@@ -422,7 +422,7 @@ suite registry.store {
 		expect bobsIndex == []
 		// Bob can't add himself: the refused add plants no entry in his index.
 		let refused <- account.PUT(
-			"/account/orgs/:org/members/:login",
+			"/_/account/orgs/:org/members/:login",
 			"acme",
 			"bob",
 			bobHeaders
@@ -431,37 +431,37 @@ suite registry.store {
 		let stillNone <- Memberships(2).list()
 		expect stillNone == []
 		let added <- account.PUT(
-			"/account/orgs/:org/members/:login",
+			"/_/account/orgs/:org/members/:login",
 			"acme",
 			"bob",
 			annHeaders
 		) by Visitor
 		expect added is Ok(_)
-		let bobs <- account.GET("/account/orgs", bobHeaders) by Visitor
+		let bobs <- account.GET("/_/account/orgs", bobHeaders) by Visitor
 		expect bobs == Ok([OrgSummary { name: "acme", role: "member", blocked: false }])
 		// A blocked organisation is flagged to its members.
 		let _ <- Organisation("acme").setBlocked(Person(ann), true)
-		let flagged <- account.GET("/account/orgs", bobHeaders) by Visitor
+		let flagged <- account.GET("/_/account/orgs", bobHeaders) by Visitor
 		expect flagged == Ok([OrgSummary { name: "acme", role: "member", blocked: true }])
 		// Removing bob unlists it, and a stale entry left behind shows nothing.
 		let removed <- account.DELETE(
-			"/account/orgs/:org/members/:id",
+			"/_/account/orgs/:org/members/:id",
 			"acme",
 			"2",
 			annHeaders
 		) by Visitor
 		expect removed is Ok(_)
-		let gone <- account.GET("/account/orgs", bobHeaders) by Visitor
+		let gone <- account.GET("/_/account/orgs", bobHeaders) by Visitor
 		expect gone == Ok([])
 		let _ <- Memberships(2).add("acme")
 		let _ <- Memberships(2).add("held")
 		let _ <- Memberships(2).add("no-such-org")
-		let stale <- account.GET("/account/orgs", bobHeaders) by Visitor
+		let stale <- account.GET("/_/account/orgs", bobHeaders) by Visitor
 		expect stale == Ok([])
 		// `/account/orgs/<org>` keeps its meaning beside `/account/orgs`.
-		let one <- account.GET("/account/orgs/:org", "acme", annHeaders) by Visitor
+		let one <- account.GET("/_/account/orgs/:org", "acme", annHeaders) by Visitor
 		expect one is Ok(v) && v.name == "acme"
-		let notMine <- account.GET("/account/orgs/:org", "acme", bobHeaders) by Visitor
+		let notMine <- account.GET("/_/account/orgs/:org", "acme", bobHeaders) by Visitor
 		expect notMine is RawError(404, _, _)
 	}
 
@@ -485,7 +485,7 @@ suite registry.store {
 		let _ <- Memberships(2).add("acme")
 		// A member can't remove the owner; nothing changes.
 		let refused <- account.DELETE(
-			"/account/orgs/:org/members/:id",
+			"/_/account/orgs/:org/members/:id",
 			"acme",
 			"1",
 			bobHeaders
@@ -495,7 +495,7 @@ suite registry.store {
 		expect still == ["acme"]
 		// The owner can't be removed even by themselves.
 		let stays <- account.DELETE(
-			"/account/orgs/:org/members/:id",
+			"/_/account/orgs/:org/members/:id",
 			"acme",
 			"1",
 			annHeaders
@@ -513,7 +513,7 @@ suite registry.store {
 		stub Fetch.send(_) returns Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":3,\"login\":\"cy\"}" })
 		let operatorHeaders = RequestHeaders.of(["Authorization: Bearer bynk_operator-test"])
 		let claimed <- account.POST(
-			"/account/orgs/:org",
+			"/_/account/orgs/:org",
 			"npm",
 			ClaimRequest {
 				block: true,
@@ -526,41 +526,41 @@ suite registry.store {
 		expect cys == ["npm"]
 		let cy <- Accounts.signIn(GitHubUser { id: 3, login: "cy" })
 		let listed <- account.GET(
-			"/account/orgs",
+			"/_/account/orgs",
 			RequestHeaders.of(["Authorization: Bearer ".concat(cy.token)])
 		) by Visitor
 		expect listed == Ok([OrgSummary { name: "npm", role: "owner", blocked: true }])
 		// The operator isn't a person: no list, as no token.
-		let refused <- account.GET("/account/orgs", operatorHeaders) by Visitor
-		let nobody <- account.GET("/account/orgs", RequestHeaders.empty()) by Visitor
+		let refused <- account.GET("/_/account/orgs", operatorHeaders) by Visitor
+		let nobody <- account.GET("/_/account/orgs", RequestHeaders.empty()) by Visitor
 		expect refused == nobody
 		expect refused is RawError(401, body, _)
-			&& body == problem("unauthorised", "sign in first: POST /account/login")
+			&& body == problem("unauthorised", "sign in first: POST /_/account/login")
 	}
 
-	case "GET /account/orgs is 401 for no token, a malformed or unknown one, a publish token and a signed-out session" {
+	case "GET /_/account/orgs is 401 for no token, a malformed or unknown one, a publish token and a signed-out session" {
 		stub Secrets.get(_) returns None
-		let none <- account.GET("/account/orgs", RequestHeaders.empty()) by Visitor
+		let none <- account.GET("/_/account/orgs", RequestHeaders.empty()) by Visitor
 		expect none is RawError(401, _, _)
 		let malformed <- account.GET(
-			"/account/orgs",
+			"/_/account/orgs",
 			RequestHeaders.of(["Authorization: Bearer bynka_"])
 		) by Visitor
 		expect malformed is RawError(401, _, _)
 		let publish <- account.GET(
-			"/account/orgs",
+			"/_/account/orgs",
 			RequestHeaders.of(["Authorization: Bearer bynk_00ff"])
 		) by Visitor
 		expect publish is RawError(401, _, _)
 		let session <- Accounts.signIn(GitHubUser { id: 1, login: "ann" })
 		let bearer = RequestHeaders.of(["Authorization: Bearer ".concat(session.token)])
-		let _ <- account.DELETE("/account/session", bearer) by Visitor
-		let out <- account.GET("/account/orgs", bearer) by Visitor
+		let _ <- account.DELETE("/_/account/session", bearer) by Visitor
+		let out <- account.GET("/_/account/orgs", bearer) by Visitor
 		expect out is RawError(401, _, _)
 	}
 
 	case "the account API needs a session" {
-		let r <- account.GET("/account/orgs/:org", "acme", RequestHeaders.empty()) by Visitor
+		let r <- account.GET("/_/account/orgs/:org", "acme", RequestHeaders.empty()) by Visitor
 		expect r is RawError(401, _, _)
 	}
 
@@ -577,7 +577,7 @@ suite registry.store {
 				let bearer = RequestHeaders.of(["Authorization: Bearer ".concat(m.token)])
 				// Admission refuses the probe: the token got past authorisation.
 				let used <- api.PUT(
-					"/api/:org/:package/:version",
+					"/_/api/:org/:package/:version",
 					"acme",
 					"money",
 					"1.0.0",
@@ -586,7 +586,7 @@ suite registry.store {
 				) by Visitor
 				expect used is RawError(400, _, _)
 				let elsewhere <- api.PUT(
-					"/api/:org/:package/:version",
+					"/_/api/:org/:package/:version",
 					"globex",
 					"money",
 					"1.0.0",
@@ -596,7 +596,7 @@ suite registry.store {
 				expect elsewhere is RawError(403, _, _)
 				let _ <- Accounts.revoke(Person(ann), "acme", m.info.id)
 				let after <- api.PUT(
-					"/api/:org/:package/:version",
+					"/_/api/:org/:package/:version",
 					"acme",
 					"money",
 					"1.0.0",
@@ -621,7 +621,7 @@ suite registry.store {
 		match minted {
 			Ok(m) => {
 				let r <- api.PUT(
-					"/api/:org/:package/:version",
+					"/_/api/:org/:package/:version",
 					"held",
 					"money",
 					"1.0.0",
@@ -669,7 +669,7 @@ suite registry.store {
 			Ok(m) => {
 				let bearer = RequestHeaders.of(["Authorization: Bearer ".concat(m.token)])
 				let before <- api.PUT(
-					"/api/:org/:package/:version",
+					"/_/api/:org/:package/:version",
 					"acme",
 					"money",
 					"1.0.0",
@@ -679,7 +679,7 @@ suite registry.store {
 				expect before is RawError(400, _, _)
 				let _ <- Organisation("acme").removeMember(Person(ann), 2)
 				let after <- api.PUT(
-					"/api/:org/:package/:version",
+					"/_/api/:org/:package/:version",
 					"acme",
 					"money",
 					"1.0.0",
@@ -690,7 +690,7 @@ suite registry.store {
 				// Adding them back doesn't revive the old token.
 				let _ <- Organisation("acme").addMember(Person(ann), bob)
 				let back <- api.PUT(
-					"/api/:org/:package/:version",
+					"/_/api/:org/:package/:version",
 					"acme",
 					"money",
 					"1.0.0",
@@ -710,7 +710,7 @@ suite registry.store {
 		}
 		let _ <- Organisation("held").claim(ann, true)
 		let r <- api.PUT(
-			"/api/:org/:package/:version",
+			"/_/api/:org/:package/:version",
 			"held",
 			"money",
 			"1.0.0",
@@ -741,7 +741,7 @@ suite registry.store {
 		let session <- Accounts.signIn(ann)
 		let bearer = RequestHeaders.of(["Authorization: Bearer ".concat(session.token)])
 		let failed <- account.PUT(
-			"/account/orgs/:org/members/:login",
+			"/_/account/orgs/:org/members/:login",
 			"acme",
 			"bob",
 			bearer
@@ -749,14 +749,14 @@ suite registry.store {
 		expect failed is RawError(502, body, _)
 			&& body == problem("github", "GitHub couldn't look up `bob` (500)")
 		let limited <- account.PUT(
-			"/account/orgs/:org/members/:login",
+			"/_/account/orgs/:org/members/:login",
 			"acme",
 			"bob",
 			bearer
 		) by Visitor
 		expect limited is RawError(502, _, _)
 		let missing <- account.PUT(
-			"/account/orgs/:org/members/:login",
+			"/_/account/orgs/:org/members/:login",
 			"acme",
 			"bob",
 			bearer

@@ -236,15 +236,29 @@ if wants keys; then
   else
     ok "online delegate already exists"
   fi
-  # The publish API, which `registry init` doesn't add; clients find it here.
-  python3 - "$reg/config.json" <<'PY'
-import json, sys
-p = sys.argv[1]
+  # The publish API, which `registry init` doesn't add, and the archives' place:
+  # everything this service adds lives under `_/` (#49), so `config.json` says
+  # `"dl": "_/dl"` and `"api": "_/api"`. The `dl` is set before anything is
+  # added: an `add` writes the archive where `config.json` points, so a
+  # directory with archives under the old `dl/` is refused, not half-moved.
+  python3 - "$reg" <<'PY' || die "$reg holds archives under the old dl/: move them to _/dl and set \"dl\" in config.json, then run again"
+import json, os, sys
+d = sys.argv[1]
+p = os.path.join(d, "config.json")
 c = json.load(open(p))
-if c.get("api") != "api":
-    c["api"] = "api"
+changed = False
+if c.get("dl") != "_/dl":
+    if c.get("dl", "dl") != "dl" or os.path.isdir(os.path.join(d, "dl", "sha256")) and os.listdir(os.path.join(d, "dl", "sha256")):
+        sys.exit(1)
+    c["dl"] = "_/dl"
+    changed = True
+    print("   ok  set \"dl\": \"_/dl\" in config.json")
+if c.get("api") != "_/api":
+    c["api"] = "_/api"
+    changed = True
+    print("   ok  set \"api\": \"_/api\" in config.json")
+if changed:
     open(p, "w").write(json.dumps(c, indent=2) + "\n")
-    print("   ok  added \"api\": \"api\" to config.json")
 PY
   if [[ $env_name == production && ! -f "$reg/$probe_package" ]]; then
     pkg="$work/probe"
@@ -261,7 +275,8 @@ delegate_public="$(pub_of "$delegate_key")"
 python3 - "$reg/config.json" "$delegate_public" "$registry_id" >"$work/root.pub" <<'PY' || die "$reg/config.json doesn't match the keys beside it"
 import json, sys
 c = json.load(open(sys.argv[1]))
-assert c.get("api") == "api", "config.json has no \"api\": \"api\""
+assert c.get("api") == "_/api", "config.json has no \"api\": \"_/api\""
+assert c.get("dl") == "_/dl", "config.json has no \"dl\": \"_/dl\""
 assert sys.argv[2] in [d["key"] for d in c.get("delegations", [])], f"config.json doesn't delegate to {sys.argv[2]}"
 if c["id"] != sys.argv[3]:
     print(f"   ..  the registry's id is {c['id']!r}, not the REGISTRY_ID setting {sys.argv[3]!r}; the directory wins", file=sys.stderr)
@@ -438,11 +453,11 @@ if [[ $env_name == staging ]]; then org="$conformance_org"; else org="${probe_pa
 
 if wants verify; then
   say "Verify the live Worker's REGISTRY_TOKENS"
-  got="$(call GET "/account/orgs/$org" "$operate")"
+  got="$(call GET "/_/account/orgs/$org" "$operate")"
   case "$(status_of "$got")" in
-    200|404) ok "the operate token is accepted (GET /account/orgs/$org: $(status_of "$got"))" ;;
+    200|404) ok "the operate token is accepted (GET /_/account/orgs/$org: $(status_of "$got"))" ;;
     401) die "the Worker refused the operate token: its REGISTRY_TOKENS isn't this one. Rerun the deploy phase (it overwrites)" ;;
-    *) die "GET /account/orgs/$org answered $got" ;;
+    *) die "GET /_/account/orgs/$org answered $got" ;;
   esac
 fi
 
@@ -451,7 +466,7 @@ fi
 
 if wants orgs; then
   say "Organisations"
-  got="$(call POST "/account/orgs/$org" "$operate" "{\"block\":false,\"owner\":\"$owner\"}")"
+  got="$(call POST "/_/account/orgs/$org" "$operate" "{\"block\":false,\"owner\":\"$owner\"}")"
   case "$(status_of "$got")" in
     201) ok "claimed $org for $owner" ;;
     200) ok "$org was already claimed for $owner" ;;
@@ -461,8 +476,8 @@ if wants orgs; then
   esac
   if [[ $env_name == staging ]]; then
     workflow=.github/workflows/deploy-registry.yml
-    got="$(call GET "/account/orgs/$org" "$operate")"
-    [[ "$(status_of "$got")" == 200 ]] || die "GET /account/orgs/$org answered $got"
+    got="$(call GET "/_/account/orgs/$org" "$operate")"
+    [[ "$(status_of "$got")" == 200 ]] || die "GET /_/account/orgs/$org answered $got"
     if python3 - "$(body_of "$got")" "$repository" "$workflow" "$github_env" <<'PY'
 import json, sys
 view, repo, wf, env = json.loads(sys.argv[1]), *sys.argv[2:]
@@ -475,7 +490,7 @@ PY
     then
       ok "$repository's $workflow ($github_env) is already a trusted publisher of $org"
     else
-      got="$(call POST "/account/orgs/$org/trusted" "$operate" \
+      got="$(call POST "/_/account/orgs/$org/trusted" "$operate" \
         "{\"repository\":\"$repository\",\"workflow\":\"$workflow\",\"environment\":\"$github_env\",\"can\":[\"publish\"]}")"
       [[ "$(status_of "$got")" == 201 ]] || die "registering the trusted publisher answered $got"
       ok "registered $repository's $workflow ($github_env) as a trusted publisher of $org"

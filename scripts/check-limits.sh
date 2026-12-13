@@ -37,7 +37,8 @@ python3 - "$work/reg/config.json" <<'PY'
 import json, sys
 p = sys.argv[1]
 c = json.load(open(p))
-c["api"] = "api"
+c["dl"] = "_/dl"
+c["api"] = "_/api"
 open(p, "w").write(json.dumps(c, indent=2) + "\n")
 PY
 full="$("$bynk" registry token "$work/tokens.toml" --org "$org" 2>/dev/null | tail -1)"
@@ -104,11 +105,11 @@ spend() {
 
 # 3. A token's writes: 60 a minute. Junk bodies, refused by admission, still count.
 spend 130 60 -X PUT -H "authorization: Bearer $spender" -H 'content-type: application/vnd.bynk.tree-v1' \
-  --data-binary junk "$url/api/$org/limited/0.0.1"
+  --data-binary junk "$url/_/api/$org/limited/0.0.1"
 echo "check-limits: a token past 60 writes a minute is 429 rate_limited"
 
 # 4. The account API from one IP: 60 a minute.
-spend 130 60 -H 'cf-connecting-ip: 10.9.9.9' "$url/account/orgs/$org"
+spend 130 60 -H 'cf-connecting-ip: 10.9.9.9' "$url/_/account/orgs/$org"
 echo "check-limits: an IP past 60 account requests a minute is 429 rate_limited"
 # The same limit is the router's on every service that names it, and each
 # service's `on rejected` renders it: the trusted-publishing and operator
@@ -120,11 +121,11 @@ spent_on() { # spent_on <curl args…>
   grep -q '"rate_limited"' "$work/last.json" || fail "$*: a 429 without rate_limited: $(cat "$work/last.json")"
   grep -qi '^retry-after: [0-9]' "$work/headers" || fail "$*: a 429 without Retry-After"
 }
-spent_on -X DELETE "$url/account/orgs/$org/trusted/1"
-spent_on "$url/_operator/takedowns"
+spent_on -X DELETE "$url/_/account/orgs/$org/trusted/1"
+spent_on "$url/_/operator/takedowns"
 echo "check-limits: the trusted-publishing and operator routes share it, each answering 429 rate_limited with Retry-After"
 
 # 5. Writes from one IP, with no token: the 600-a-minute flood guard.
 spend 1300 600 -X PUT -H 'cf-connecting-ip: 10.8.8.8' -H 'content-type: application/vnd.bynk.tree-v1' \
-  --data-binary junk "$url/api/$org/flood/0.0.1"
+  --data-binary junk "$url/_/api/$org/flood/0.0.1"
 echo "check-limits: an IP past 600 writes a minute is 429 rate_limited"

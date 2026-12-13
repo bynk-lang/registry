@@ -68,7 +68,7 @@ service files from http {
 	}
 
 	@cache(maxAge: 365.days, scope: public, immutable: true)
-	on GET("/dl/sha256/:hex") (hex: String) -> Effect[HttpResult[()]] by Visitor given Store {
+	on GET("/_/dl/sha256/:hex") (hex: String) -> Effect[HttpResult[()]] by Visitor given Store {
 		let Some(key) = archiveKey(hex) else { NotFound }
 		let found <- Store.get(key)
 		let Some(body) = found else { NotFound }

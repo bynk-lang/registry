@@ -36,7 +36,8 @@ python3 - "$work/reg/config.json" <<'PY'
 import json, sys
 p = sys.argv[1]
 c = json.load(open(p))
-c["api"] = "api"
+c["dl"] = "_/dl"
+c["api"] = "_/api"
 open(p, "w").write(json.dumps(c, indent=2) + "\n")
 PY
 full="$("$bynk" registry token "$work/tokens.toml" --org "$org" 2>/dev/null | tail -1)"
@@ -90,8 +91,8 @@ last() {
 finished=
 for _ in $(seq 1 10); do
   curl -s -o /dev/null "$url/__scheduled?cron=17+*+*+*+*"
-  status="$(curl -s "$url/_status/export")"
-  if [[ "$(curl -s "$url/_status/export" | python3 -c 'import json,sys; print(json.load(sys.stdin)["phase"])')" == idle && "$(last "$status")" != "{}" ]]; then
+  status="$(curl -s "$url/_/status/export")"
+  if [[ "$(curl -s "$url/_/status/export" | python3 -c 'import json,sys; print(json.load(sys.stdin)["phase"])')" == idle && "$(last "$status")" != "{}" ]]; then
     finished=1
     break
   fi
@@ -106,7 +107,7 @@ echo "check-export: a pass copied the bucket and the package's lines: $(python3 
 
 # A second tick within the day starts nothing.
 curl -s -o /dev/null "$url/__scheduled?cron=17+*+*+*+*"
-[[ "$(curl -s "$url/_status/export" | python3 -c 'import json,sys; print(json.load(sys.stdin)["phase"])')" == idle ]] ||
+[[ "$(curl -s "$url/_/status/export" | python3 -c 'import json,sys; print(json.load(sys.stdin)["phase"])')" == idle ]] ||
   fail "a pass started again within a day"
 stop_dev
 
@@ -124,7 +125,7 @@ for key in $(python3 - "$work/restored/$org/greeting" <<'PY'
 import base64, json, sys
 for line in open(sys.argv[1]):
     if line.strip():
-        print("dl/sha256/" + base64.b64decode(json.loads(line)["checksum"][7:]).hex())
+        print("_/dl/sha256/" + base64.b64decode(json.loads(line)["checksum"][7:]).hex())
 PY
 ); do get "$key"; done
 python3 - "$work/restored" "$org/greeting" <<'PY' || fail "the exported lines don't match the index file"

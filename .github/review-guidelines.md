@@ -22,7 +22,7 @@ no-registry-dependencies check, all on the pinned toolchain.
   registry can always be redeployed. A change that bends one is blocking.
 - **Integrity.** Clients verify each index line's signature and each
   archive's checksum, and the service must never undermine that:
-  - an archive at `dl/sha256/<hex>` never changes once stored, and only a
+  - an archive at `_/dl/sha256/<hex>` never changes once stored, and only a
     takedown removes it;
   - a published index line is never rewritten, except as the README describes
     for a yank or a takedown;

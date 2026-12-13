@@ -101,7 +101,7 @@ fn githubUnavailable[T](why: String) -> HttpResult[T] {
 fn signInFirst[T]() -> HttpResult[T] {
 	RawError(
 		Unauthorized,
-		problem("unauthorised", "sign in first: POST /account/login"),
+		problem("unauthorised", "sign in first: POST /_/account/login"),
 		"application/json"
 	)
 }

@@ -14,10 +14,10 @@ and its 30-day `bynka_…` bearer stay as they are for the CLI.
 - `SignedCookie(secret, ttl, sessions = true)`: `issue`, `expire`, `revokeAll`.
   24 hours, sliding by re-issue, with an absolute cap of about 30 days.
 - CORS with credentials and exact origins is done (#41, `AppOrigins`).
-- Operator tokens get `401` on the person routes (`/account/me`, `/account/orgs`).
+- Operator tokens get `401` on the person routes (`/_/account/me`, `/_/account/orgs`).
 - #49 is adopted: every non-protocol route moves under `/_/`, so the account API becomes
   `/_/account/...`. The route paths in this document are the pre-#49 ones; #49's own PR
-  updates them, so read each `/account/...` here as `/_/account/...` once it lands.
+  updates them, so read each `/_/account/...` here as `/_/account/...` once it lands.
 - **This reverses track §5 R3 decision A** ("the OAuth app is public … no client secret
   exists": `github.bynk`'s doc comment and the README's "The GitHub OAuth app"). A
   client secret, `GITHUB_CLIENT_SECRET`, now exists for the web flow; the device flow
@@ -69,17 +69,17 @@ sends it under `SameSite=Lax`. No third-party-cookie rule applies.
 
 | Route | Does |
 |---|---|
-| `GET /account/login/github` | Already signed in: redirect to `APP_HOME`. Otherwise random `state` and verifier, set the `LoginState` cookie, `302` to GitHub's `authorize` with `state` and the S256 challenge. |
-| `GET /account/login/github/callback` | Needs the `LoginState` cookie and `state` equal to it, else redirect to `APP_HOME?signin=failed` (a fixed code, never GitHub's text). Exchange the code with the verifier and `GITHUB_CLIENT_SECRET`, look the user up (shared with the device flow), write `WebAccount`, `Web.issue`, `LoginState.expire`, redirect. |
-| `POST /account/session/renew` | The slide. Issues a fresh cookie; see Q4. |
-| `DELETE /account/session` | Bearer: today's `signOut`. Cookie: `Web.expire()` and a deleting cookie. |
-| `DELETE /account/sessions` | Cookie only: `Web.revokeAll(id)`, ends every web session of this person. |
+| `GET /_/account/login/github` | Already signed in: redirect to `APP_HOME`. Otherwise random `state` and verifier, set the `LoginState` cookie, `302` to GitHub's `authorize` with `state` and the S256 challenge. |
+| `GET /_/account/login/github/callback` | Needs the `LoginState` cookie and `state` equal to it, else redirect to `APP_HOME?signin=failed` (a fixed code, never GitHub's text). Exchange the code with the verifier and `GITHUB_CLIENT_SECRET`, look the user up (shared with the device flow), write `WebAccount`, `Web.issue`, `LoginState.expire`, redirect. |
+| `POST /_/account/session/renew` | The slide. Issues a fresh cookie; see Q4. |
+| `DELETE /_/account/session` | Bearer: today's `signOut`. Cookie: `Web.expire()` and a deleting cookie. |
+| `DELETE /_/account/sessions` | Cookie only: `Web.revokeAll(id)`, ends every web session of this person. |
 
 **Which routes take the cookie.** Only the account routes for people
-(`/account/me`, `/account/orgs…`, `/account/session*`, and the owner-only
+(`/_/account/me`, `/_/account/orgs…`, `/_/account/session*`, and the owner-only
 trusted-publisher routes). They take `by who: Web | Visitor`, and the `Visitor`
 arm reads the bearer by hand as today. **Never** a cookie arm on: the publish API,
-`/account/trusted/exchange`, `/_operator/*`, `/_status/*`, the read paths. Those
+`/_/account/trusted/exchange`, `/_/operator/*`, `/_/status/*`, the read paths. Those
 declare no `Web` arm, so a cookie there is never read, and the request is `401`
 as today. A cookie only ever yields a `Person`; operators come only from a bearer.
 
@@ -136,7 +136,7 @@ still read and that the new agents start empty.
    restarts the cap for a cookie stolen earlier; "sign out everywhere" is the answer. A
    follow-up asks `bynk-lang/bynk` for an absolute-lifetime option. *Options:* (b) the
    sign-in time in the identity, which breaks `revokeAll`; (c) wait for the toolchain.
-4. **An explicit `POST /account/session/renew` slides the session (a).** The UI calls it on
+4. **An explicit `POST /_/account/session/renew` slides the session (a).** The UI calls it on
    activity at most every 30 minutes; the server allows one per **five** minutes per person
    (else `{"renewed": false, "retryAfter": <seconds>}`, and the UI retries then). The
    throttle is per person because the handler can't see a session id, so a device is
@@ -148,7 +148,7 @@ still read and that the new agents start empty.
 5. **Post-login target: `APP_HOME` plus a validated path (a).** `localhost` UIs can't hold
    the cookie anyway (Q2). *Options:* (b) `APP_HOME` only; (c) a request-supplied origin
    chosen from `AppOrigins`.
-6. **Already signed in at `/account/login/github`: redirect to `APP_HOME` (a).** No GitHub
+6. **Already signed in at `/_/account/login/github`: redirect to `APP_HOME` (a).** No GitHub
    round trip; switching account means signing out first. *Options:* (b) run the flow again.
 7. **"Sign out everywhere" ends web sessions only (a).** `Session` is keyed by token digest
    and can't be listed per person; slice 3's README Accounts text says so. *Options:* (b) a
@@ -172,7 +172,7 @@ still read and that the new agents start empty.
 ## Operator steps (outside git)
 
 For each of staging and production: create a GitHub OAuth app (or edit the one
-in use) with **callback URL** `https://<registry host>/account/login/github/callback`
+in use) with **callback URL** `https://<registry host>/_/account/login/github/callback`
 and device flow still enabled, one app per environment; store its client secret as the
 GitHub environment secret `REGISTRY_GITHUB_CLIENT_SECRET` (deployed as
 `GITHUB_CLIENT_SECRET`); let `go-live.sh` generate the two session keys (Q8); set
@@ -196,14 +196,14 @@ nothing changed (no org claimed, no token minted, no cookie set).
   with nothing changed (the cookie arm fails its check, the request falls to `Visitor`,
   which has no bearer). With a valid bearer added, the bearer admits it. A listed origin
   passes. If the seam's answer ever changes, this test shows it.
-- **Wrong routes:** a valid cookie on `PUT /api/…`, `POST …/yank`, `/account/trusted/exchange`,
-  `/_operator/withdraw/…`, `/_status/export`: all exactly `401`, nothing changed. A guard
-  script, scoped **by route**, lists the only routes that may take `Web` (`/account/me`,
-  `/account/orgs…`, `/account/session*`, the owner-only `/account/orgs/<org>/trusted…`),
-  fails CI on any other, and names `/account/trusted/exchange` and everything under
-  `/api` and `/_operator` as forbidden, though they share files with allowed routes.
+- **Wrong routes:** a valid cookie on `PUT /_/api/…`, `POST …/yank`, `/_/account/trusted/exchange`,
+  `/_/operator/withdraw/…`, `/_/status/export`: all exactly `401`, nothing changed. A guard
+  script, scoped **by route**, lists the only routes that may take `Web` (`/_/account/me`,
+  `/_/account/orgs…`, `/_/account/session*`, the owner-only `/_/account/orgs/<org>/trusted…`),
+  fails CI on any other, and names `/_/account/trusted/exchange` and everything under
+  `/_/api` and `/_/operator` as forbidden, though they share files with allowed routes.
 - **Precedence:** bearer and cookie both valid: the bearer's person is used; invalid
-  bearer and valid cookie: `401`; operator token on `/account/me`, `/account/orgs`: `401`.
+  bearer and valid cookie: `401`; operator token on `/_/account/me`, `/_/account/orgs`: `401`.
 - **Lifetime:** idle past 24 hours: `401`; renew inside 24 hours keeps it; renew inside the
   five-minute throttle: `renewed: false`; past 30 days since `signedInAt`: `401` with no
   re-issue; sign-out then replaying the same cookie: `401`, but a cookie from before the last
@@ -221,7 +221,7 @@ nothing changed (no org claimed, no token minted, no cookie set).
 
 ## Slices (one PR each, in merge order)
 
-0. **Prerequisite: #33 (`GET /account/me`) merged**, written against `principal`.
+0. **Prerequisite: #33 (`GET /_/account/me`) merged**, written against `principal`.
 1. **The GitHub web flow.** `github.bynk`: the authorise URL, PKCE, the code exchange,
    the `503` when the secret is unset. `fake-github.py` endpoints. The deploy
    workflow's `GITHUB_CLIENT_SECRET` and the two session keys, `go-live.sh`'s prompt,
@@ -230,14 +230,14 @@ nothing changed (no org claimed, no token minted, no cookie set).
    the app accepts `code_challenge`/`code_verifier` (S256); if not, `state` bound to
    the browser cookie stands alone and PKCE is dropped.
 2. **Cookie sign-in; reads, renew and sign-out.** `Web`, `LoginState`, `WebAccount`, the two login
-   routes, `renew`, sign-out, `/account/me` (and `/account/orgs` when #34 lands) on
+   routes, `renew`, sign-out, `/_/account/me` (and `/_/account/orgs` when #34 lands) on
    `Web | Visitor`. Schema lock, `check-upgrade.sh`, README "Accounts", "The GitHub OAuth
    app" and the "no cookie" text. *Accept:* the state, redirect, lifetime, secret and
    caching tests, operator `401`, and the Origin cases (unlisted origin, sibling subdomain,
-   `null`, neither header) for `renew` and the cookie `DELETE /account/session`, which are
+   `null`, neither header) for `renew` and the cookie `DELETE /_/account/session`, which are
    unsafe methods. No other state-changing route takes the cookie yet.
 3. **The cookie on state-changing person routes.** Claim, blocked, members, token mint
-   and revoke, trusted-publisher register and delete; `DELETE /account/sessions`; the
+   and revoke, trusted-publisher register and delete; `DELETE /_/account/sessions`; the
    guard script. README Accounts table and CORS paragraph. *Accept:* the Origin,
    wrong-route and precedence tests.
 4. **Enable.** Operator steps above, staging first, with a manual sign-in on the
