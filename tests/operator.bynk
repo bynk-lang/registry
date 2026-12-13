@@ -549,6 +549,145 @@ suite registry.store {
 		expect again is Ok(a) && a.ok
 	}
 
+	case "a rebuild fills the people's index from the organisations, and a repeat changes nothing" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"operate\"]}]"))
+		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
+		let ann = GitHubUser {
+			id: 1,
+			login: "ann",
+		}
+		let bob = GitHubUser {
+			id: 2,
+			login: "bob",
+		}
+		let _ <- Organisation("acme").claim(ann, false)
+		let _ <- Organisation("acme").addMember(Person(ann), bob)
+		let _ <- Organisation("zed").claim(bob, true)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Directory(DirectoryKey).add("zed")
+		// An organisation that predates the index: nobody is listed.
+		let before <- Memberships(1).list()
+		expect before == []
+		let headers = RequestHeaders.of(["Authorization: Bearer op"])
+		let first <- operator.POST(
+			"/_operator/memberships/rebuild",
+			RebuildRequest { offset: 0 },
+			headers
+		) by Visitor
+		expect first == Ok(RebuildAnswer { organisations: 2, entries: 3, done: true, next: 2 })
+		let anns <- Memberships(1).list()
+		expect anns == ["acme"]
+		let bobs <- Memberships(2).list()
+		expect bobs == ["acme", "zed"]
+		let again <- operator.POST(
+			"/_operator/memberships/rebuild",
+			RebuildRequest { offset: 0 },
+			headers
+		) by Visitor
+		expect again == first
+		let bobsAgain <- Memberships(2).list()
+		expect bobsAgain == ["acme", "zed"]
+		// A person removed before a rebuild isn't put back.
+		let _ <- Organisation("acme").removeMember(Person(ann), 2)
+		let _ <- Memberships(2).remove("acme")
+		let _ <- operator.POST(
+			"/_operator/memberships/rebuild",
+			RebuildRequest { offset: 0 },
+			headers
+		) by Visitor
+		let bobsLast <- Memberships(2).list()
+		expect bobsLast == ["zed"]
+	}
+
+	case "a rebuild is a batch at a time, and resuming an offset finishes an interrupted run" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"operate\"]}]"))
+		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
+		let ann = GitHubUser {
+			id: 1,
+			login: "ann",
+		}
+		let names = [
+			"o00",
+			"o01",
+			"o02",
+			"o03",
+			"o04",
+			"o05",
+			"o06",
+			"o07",
+			"o08",
+			"o09",
+			"o10",
+			"o11",
+			"o12",
+			"o13",
+			"o14",
+			"o15",
+			"o16",
+			"o17",
+			"o18",
+			"o19",
+			"o20",
+		]
+		let _ <- names.traverse((n) => Organisation(n).claim(ann, false))
+		let _ <- names.traverse((n) => Directory(DirectoryKey).add(n))
+		let headers = RequestHeaders.of(["Authorization: Bearer op"])
+		let first <- operator.POST(
+			"/_operator/memberships/rebuild",
+			RebuildRequest { offset: 0 },
+			headers
+		) by Visitor
+		expect first == Ok(RebuildAnswer { organisations: 20, entries: 20, done: false, next: 20 })
+		let partial <- Memberships(1).list()
+		expect partial.length() == 20
+		// The same offset again (a call that failed) writes nothing twice.
+		let retried <- operator.POST(
+			"/_operator/memberships/rebuild",
+			RebuildRequest { offset: 0 },
+			headers
+		) by Visitor
+		expect retried == first
+		let last <- operator.POST(
+			"/_operator/memberships/rebuild",
+			RebuildRequest { offset: 20 },
+			headers
+		) by Visitor
+		expect last == Ok(RebuildAnswer { organisations: 1, entries: 1, done: true, next: 21 })
+		let all <- Memberships(1).list()
+		expect all.length() == 21
+		let past <- operator.POST(
+			"/_operator/memberships/rebuild",
+			RebuildRequest { offset: 400 },
+			headers
+		) by Visitor
+		expect past == Ok(RebuildAnswer { organisations: 0, entries: 0, done: true, next: 400 })
+	}
+
+	case "a rebuild needs the operate capability, and an offset of 0 or more" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"withdraw\"]}]"))
+		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
+		let ann = GitHubUser {
+			id: 1,
+			login: "ann",
+		}
+		let _ <- Organisation("acme").claim(ann, false)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let none <- operator.POST(
+			"/_operator/memberships/rebuild",
+			RebuildRequest { offset: 0 },
+			RequestHeaders.empty()
+		) by Visitor
+		expect none is RawError(401, _, _)
+		let withdrawOnly <- operator.POST(
+			"/_operator/memberships/rebuild",
+			RebuildRequest { offset: 0 },
+			RequestHeaders.of(["Authorization: Bearer op"])
+		) by Visitor
+		expect withdrawOnly is RawError(403, _, _)
+		let nothing <- Memberships(1).list()
+		expect nothing == []
+	}
+
 	case "an operator restores an unclaimed organisation from its export" {
 		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"operate\"]}]"))
 		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")

@@ -108,6 +108,33 @@ type TakedownOutcome =
 	| TakedownFailed(why: String)
 
 ---
+Where to resume a rebuild of the people's index: the position in the
+`Directory` (`0` to start).
+---
+type RebuildRequest = {
+	offset: Int,
+}
+
+---
+One batch of a rebuild: how many organisations it read, how many entries it
+wrote (an entry already there counts), whether that was the last batch
+(`done`), and, if not, the `offset` to send next (`next`).
+---
+type RebuildAnswer = {
+	organisations: Int,
+	entries: Int,
+	done: Bool,
+	next: Int,
+}
+
+---
+Organisations a rebuild reads per call: each costs one read of the
+organisation and one write per person in it, so a call stays well inside a
+Worker's subrequest limit.
+---
+const MembershipBatch: Int = 20
+
+---
 Who may use an operator route: an operator token from `REGISTRY_TOKENS` whose
 `can` lists `can` (`withdraw`, or `operate`). Account and publish tokens are
 never operator tokens. Answers the token's sha256, the log's `tokenId`.
@@ -470,6 +497,53 @@ service operator from http {
 						}
 					}
 				}
+			},
+		}
+	}
+
+	---
+	Rebuild the people's index (#34) from the organisations, a batch at a time:
+	needs `operate`. For organisations that predate the index, or any it lost.
+	Send `{"offset": 0}`, then each answer's `next` until `done` is true. Every
+	write only adds an entry, so a repeat of any batch, or of the whole run,
+	changes nothing already right, and a call that failed is finished by
+	sending the same offset again. The directory only grows, so an offset
+	stays where it was. An organisation claimed meanwhile indexes itself.
+	---
+	@rateLimit(AccountLimit, key: clientIp)
+	on POST("/_operator/memberships/rebuild") (body: RebuildRequest, headers: RequestHeaders)
+		-> Effect[HttpResult[RebuildAnswer]]
+		by v: Visitor
+		given Operators
+	{
+		let who <- Operators.check(headers.bearer(), "operate")
+		match who {
+			Err(d) => operatorDenial[RebuildAnswer](d),
+			Ok(_) => if body.offset < 0 {
+				RawError(
+					BadRequest,
+					problem("bad_request", "`offset` is where to resume: 0 or more"),
+					"application/json"
+				)
+			} else {
+				let names <- Directory(DirectoryKey).list()
+				let batch = names.skip(body.offset).take(MembershipBatch)
+				let counts <- batch.traverse((n) => {
+					let state <- Organisation(n).snapshot()
+					let people = state.owner
+						.map((o) => [o])
+						.getOrElse([])
+						.concat(state.members)
+						.distinctBy((u) => u.id)
+					let _ <- people.traverse((u) => Memberships(u.id).add(n))
+					Effect.pure(people.length())
+				})
+				Ok(RebuildAnswer {
+					organisations: batch.length(),
+					entries: counts.sum((c) => c),
+					done: afterBatch(body.offset, batch.length(), names.length()) == None,
+					next: body.offset + batch.length(),
+				})
 			},
 		}
 	}
