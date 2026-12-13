@@ -1,5 +1,7 @@
 # Issue triage, 13 December 2026
 
+_A dated snapshot for the maintainer, not the specification. Its file and line references go stale as the code changes._
+
 Lane T1, read-only. Repository `bynk-lang/registry` at `main` = `92a3ed7` (#41, CORS). Open issues: #30, #31, #32, #33, #34, #35, #36, #39 (re-listed with `gh api`, skipping pull requests; no others). No issue was touched.
 
 Context that changes several bodies: #27 is done (#37, #38, #40: `accounts.bynk` is now four files, `publish.bynk` four), #28 is merged (a GitHub outage is `502 github`), and #29 is closed by #41 (CORS on `files`, `account`, `trusted`; `AppOrigins` in `src/registry/store/accounts.bynk:53`; `APP_ORIGINS` in `bynk.toml:26,32`). #41 deliberately left "#35's CSRF header" for #35.
@@ -120,7 +122,7 @@ No issue is CLOSE-DONE, CLOSE-SUPERSEDED or CLOSE-OBSOLETE. #29 is already close
 - Where membership changes today: claim (`organisations.bynk:103`, via `accounts.bynk` claim route which also writes `Directory`), `addMember` (line 171), `removeMember` (line 179), `restore` (line 139, via `PUT /_operator/orgs/<org>`, `operator.bynk:457`, which also writes `Directory`). That is the full set of write sites the body lists. A claim by an **operator for an owner** also writes membership for the named owner, not the operator.
 - Stale file reference check: the body names no files, so there is nothing to correct for #27/#38.
 - A subtle point the body doesn't state: `Organisation.view(who)` returns `None` for a non-member (`organisations.bynk:295-313`), so "filter through `Organisation.view`" works as the safety net the body describes, but `view` loads **every token and trusted publisher** of each organisation. A list of 50 organisations would fan out 50 heavy reads. A lighter `Organisation.roleOf(who)` call returning `owner | member | none` plus `blocked` should be added for this.
-- Wholly absent from the body: the person who **loses** membership (`removeMember`) is a person who has no session at that moment, so the index entry is removed in the same flow, in the order "remove from organisation first, then from the index" so a failure leaves an extra entry (filtered at read) rather than a missing one. The body states this; keep it.
+- Removal order: when a person **loses** membership (`removeMember`), the organisation is changed first and the index entry removed second, so a failure leaves an extra entry (filtered at read) rather than a missing one. The body already states this ("Order the writes so a failure part-way leaves an extra entry rather than a missing one"); keep it.
 - Export: the body says "Consider exporting it". The index is **derived** from `Organisation` state, so it should not be exported; it should be rebuilt after a restore (restore already writes `Directory`; make it write `Memberships` too). Decide, and say so in the body.
 - Backfill: "from `Directory` once" is right; `Directory.list()` is cheap and the per-organisation `snapshot()` already exists (`organisations.bynk:119`, used by the export), so the backfill is a loop over those, as an operator route or an idempotent pass in the export cron. Prefer a route (`POST /_operator/memberships/rebuild`) since a cron `fetch` restriction applies to purges, not to this, but an operator route is more testable.
 
@@ -133,7 +135,7 @@ No issue is CLOSE-DONE, CLOSE-SUPERSEDED or CLOSE-OBSOLETE. #29 is already close
 
 **Needs design doc?** A short one inside the PR description is enough; the shape is already specified. **Size: M** (new agent, five write sites, a read route, a backfill, tests).
 
-**Dependencies.** None hard. Prefer after #33 so the two share the "person from session" plumbing, and after #35's decision on `principal(headers)` to avoid rewriting. Not in `bynk-lang/bynk` (CLI `bynk org list` is a follow-up there, to be raised by the coordinator).
+**Dependencies.** None hard. Prefer after #33 so the two share the "person from session" plumbing. Soft ordering with #35: land #34 slice 1 before #35's slice (b), or write #34 against `principal(headers)` from the start, to avoid rewriting. Not in `bynk-lang/bynk` (CLI `bynk org list` is a follow-up there, to be raised by the coordinator).
 
 **Risks.** Stored state: a new agent; the only hazard is a write order that can **miss** an entry (the claim is first-come, so a lost index write would leave the owner unable to see their own organisation in the dashboard, though the organisation still works). Authorisation: never show an organisation a person can't see, and don't leak blocked organisations' existence to non-members: the filter via the organisation is the guard, so test it (removed member, stale entry). Rate limit: the same `AccountLimit`.
 
@@ -146,7 +148,7 @@ No issue is CLOSE-DONE, CLOSE-SUPERSEDED or CLOSE-OBSOLETE. #29 is already close
 **Evidence.**
 - Absent: no `catalogue` anywhere in `src/` or the README.
 - The body's key claim "nothing lists them" is right: `Directory` lists **organisations** only (`export.bynk:20-37`); there is no organisation→packages map. `PackageIndex` is keyed `"<org>/<package>"` (`package_index.bynk:15-16`) and agents can't be enumerated. The only package enumeration today is a **bucket listing** in the export (`Store.list(None, cursor)`, `export.bynk:253`; `agents/packages/<org>/<package>.json` is written from it, around line 274).
-- The route collision is real: `GET /:org/:package` (`files.bynk:58-68`) matches every two-segment path. `catalogue.json` is **one** segment, so it doesn't collide with `/:org/:package`, but it would collide with nothing else only if no organisation is named `catalogue.json`: `Org` is `[a-z][a-z0-9-]*`, so a `.` is invalid and a literal `/catalogue.json` can never be an organisation or a `config.json` sibling in a way that matters. `/config.json` is already served the same way (`files.bynk:50`), which is a good precedent. `/_/catalogue` would also be safe (names can't start with `_`).
+- The route collision is real: `GET /:org/:package` (`files.bynk:58-68`) matches every two-segment path. `catalogue.json` is **one** segment, so it doesn't collide with `/:org/:package`, and no organisation can be named `catalogue.json` because `Org` is `[a-z][a-z0-9-]*` and a `.` is invalid. `/config.json` is already served the same way (`files.bynk:50`), which is a good precedent. `/_/catalogue` would also be safe (names can't start with `_`).
 - The README's cache table says "any other `GET` … `no-store`" and `@cache(maxAge: 60.seconds, scope: public)` is the pattern for index files (`files.bynk:49,58`), so a catalogue route is `@cache(60s, public)` and `by Visitor`.
 - CORS is done for reads (`files` service: `origins: ["*"]`, #41): a catalogue added to `files` inherits it, which is wanted.
 - The export copies everything in the store bucket: if the catalogue is a bucket object (`catalogue.json`) it is copied for free; if it is an agent's state it is not (and would be rebuilt after a restore).
@@ -161,7 +163,7 @@ No issue is CLOSE-DONE, CLOSE-SUPERSEDED or CLOSE-OBSOLETE. #29 is already close
 | D. **Defer the registry catalogue; the UI builds its own from the export or a static snapshot** | The UI's repo owns a build-time crawl | No registry change | Not live; needs listing access that doesn't exist; contradicts #36's "registry side" scope |
 
 **Recommendation: B**, with the row written by `PackageIndex` (the same call that rewrites the index file, so it is ordered with it and repairs itself the way "Rewriting repairs a projection a failed write left behind" does, `package_index.bynk:42`) and `catalogue.json` stored and served as is. A yank, un-yank, takedown, block or unblock must rebuild and purge `/catalogue.json` (or reach it within the README's 60-second bound); a publish may lag the usual 60 seconds. The hourly cron tick is only a repair pass, never the way a takedown reaches the catalogue. Open question for the #30 design: how the rebuild is triggered without making a publish or a yank fail, and how it stays within the purge rate limit. A row write failure must be **logged and swallowed**, never failing the publish; the row is a projection, the index file is the authority. Start with name, latest non-yanked version, version count, `allYankedOrWithdrawn`. Add #31 and #32 fields later by extending the row (the row's own JSON, additive).
-- Pick `/catalogue.json` (one segment, sibling to `/config.json`, no regex collision) and add `catalogue.json` to `isReserved`-style protection: it cannot clash because `.` isn't legal in an `Org`, so no reservation is needed, but a unit test should assert `!isOrg("catalogue.json")`.
+- Pick `/catalogue.json` (one segment, sibling to `/config.json`, no regex collision). It needs no reservation, because `.` isn't legal in an `Org`, but a unit test should assert `!isOrg("catalogue.json")`.
 - Blocked organisations: the row must carry `blocked` or the assembler must skip packages whose organisation is blocked (needs a read of `Organisation.status`). Withdrawn: a version withdrawn from a package with no live version shows `allWithdrawn`.
 - Bucket keys: if rows live in the store bucket they appear in the **export** and in `GET /<org>/<package>` space: use a prefix no `Org` can start with: `_catalogue/<org>/<package>` (`_` is never a valid first character, `paths.bynk:8`). A plain `catalogue/` would collide with an organisation named `catalogue`, whose index files are `catalogue/<package>`. Verify the router never serves these keys. The design must also say how the export copies them, how a restore and `seed/seed.sh` treat them (rebuilt or copied), and settle an open question: the README says the bucket mirrors a static registry directory exactly ("A seed is a copy of such a directory, and an export is the reverse"), so are these objects an accepted exception, or should the rows live outside the store bucket? The triage leaves that to the design.
 
@@ -255,7 +257,7 @@ No issue is CLOSE-DONE, CLOSE-SUPERSEDED or CLOSE-OBSOLETE. #29 is already close
 ```
 #39 ────────────────────────────────► (UI routes; independent)
 #33 ──► #35 (cookie accepted by /me)      #33 ── CLI `login --status` (bynk-lang/bynk, optional)
-#35 ──► #34 (shares principal(headers))
+#34 ··► #35 (soft: both change how a route reads the caller; land #34 slice 1 first, or write it against principal(headers))
 #30 ──► #31 ──► (more fields in the row)
 #30 ──► #32 ◄── bynk-lang/bynk: bynk-registry-core ABI + release + toolchain bump here
 #35 ◄── bynk-lang/bynk: confirm SignedCookie semantics in v0.940.0 (or a release carrying it)
