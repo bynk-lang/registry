@@ -63,7 +63,7 @@ service is seen there before it is released.
 | `src/registry/store/account_tokens.bynk` | Account and publish tokens: the `Session` and `PublishToken` agents, and `Accounts`, which signs people in and mints and revokes publish tokens |
 | `src/registry/store/github.bynk` | GitHub: the device flow, the user and repository lookups, and `Claimants` |
 | `src/registry/store/problems.bynk` | The refusals every service shares: the protocol's `{"error", "message"}` body, and the answers for a refused token, a missing session or organisation, a refused change and GitHub failing |
-| `src/registry/store/operator.bynk` | The operator routes: the takedown, its `Takedowns` log, and restoring an organisation |
+| `src/registry/store/operator.bynk` | The operator routes: the takedown, its `Takedowns` log, and restoring an organisation, and the rebuild of the people's index (`/_/operator/memberships/rebuild`) |
 | `src/registry/admission.bynk` | `adapter registry.admission`: the shared rules (`bynk-registry-core`) as a wasm module |
 | `scripts/admission-module.sh` | Install the pinned release's module into `src/registry/` (git-ignored) |
 | `bynk-toolchain`, `scripts/toolchain.sh` | The pinned `bynk` release, and the script that reads it |
@@ -75,7 +75,7 @@ service is seen there before it is released.
 | `tests/` | Unit tests: the key rules, and the read paths against a stubbed bucket |
 | `seed/seed.sh` | Upload a `bynk registry` directory into the bucket |
 | `scripts/check-read-path.sh` | The read path end to end, and its caching headers, as CI runs it. It also states what an upgrade does to archives the older tree stored under `dl/`: nothing, they are left unserved (#49) |
-| `scripts/check-publish.sh` | The publish API end to end, as CI runs it |
+| `scripts/check-publish.sh` | The publish API end to end, as CI runs it. It also checks the people's index and its rebuild, and states what an upgrade does to archives the older tree stored under `dl/`: nothing, they are left unserved (#49) |
 | `scripts/check-publication.sh` | The publication rule end to end, as CI runs it |
 | `scripts/check-accounts.sh` | Accounts end to end, against `scripts/fake-github.py`, as CI runs it |
 | `scripts/check-trusted.sh` | Trusted publishing end to end, against `scripts/fake-oidc.mjs`, as CI runs it |
