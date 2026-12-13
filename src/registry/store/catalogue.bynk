@@ -1,0 +1,560 @@
+// The package catalogue (#30, design/2026-12-13-catalogue.md): one row per
+// package, written by `PackageIndex` as the last effect of each change to its
+// lines, and a document assembled from the rows, served at `/_/catalogue.json`.
+// The rows and the document are derived from the index files and the
+// organisations, and a restore rebuilds them (the backfill). The index file
+// stays the authority: a row that can't be written never fails a publish.
+context registry.store
+
+uses registry.paths
+uses registry.ranges
+consumes bynk { Logger, Clock, CallOutcome }
+consumes bynk.crypto { Crypto, Digest }
+consumes bynk.cloudflare { R2Put, R2Condition, R2Object }
+consumes registry.admission { Line }
+
+---
+The version of a row. A row's `row` changes only for a removal or a retype of
+a field (design, section 4); an additive field doesn't change it.
+---
+const RowVersion: Int = 1
+
+---
+The version of the document. As `RowVersion`.
+---
+const DocumentVersion: Int = 1
+
+---
+The most rows one document holds, and so the most an inline `sync` assembles
+(design, section 7): one listing page of the bucket. Past it a `sync` writes
+nothing and `GET /_/status/catalogue` says so.
+---
+const CatalogueCeiling: Int = 1000
+
+---
+One package's catalogue row, stored under `_/catalogue/<org>/<package>`. It
+records counts only, so the policy of which packages are listed can change
+without a rewrite (design, section 6). The document's entry for the package is
+the same fields without `row`.
+---
+type CatalogueRow = {
+	row: Int,
+	name: String,
+	latest: Option[String],
+	versions: Int,
+	yanked: Int,
+	withdrawn: Int,
+	allYanked: Bool,
+}
+
+---
+Just a row's version, read first so a row newer than this code understands is
+skipped rather than misread.
+---
+type RowHeader = {
+	row: Int,
+}
+
+---
+The row for package `name` from its `lines`. `latest` is the highest live
+(not yanked) release, else the highest live pre-release, else `None`, so
+`2.0.0-beta.1` is never `latest` while any release is live. `yanked` counts
+every yanked version, a withdrawn one included, which is yanked too.
+---
+fn catalogueRow(name: String, lines: List[Line]) -> CatalogueRow {
+	let live = lines.filter((l) => !l.yanked)
+	let none: List[Parsed] = []
+	let parsed = live.fold(none, (acc: List[Parsed], l: Line) => match parseVersion(l.version) {
+		Some(v) => acc.append(Parsed { text: l.version, version: v }),
+		None => acc,
+	})
+	let releases = parsed.filter((p) => p.version.pre == "")
+	let pool = if releases.length() == 0 { parsed } else { releases }
+	let first: Option[Parsed] = None
+	let best = pool.fold(first, (top: Option[Parsed], p: Parsed) => match top {
+		None => Some(p),
+		Some(t) => if compareVersion(p.version, t.version) > 0 { Some(p) } else { Some(t) },
+	})
+	let yanked = lines.filter((l) => l.yanked).length()
+	CatalogueRow {
+		row: RowVersion,
+		name: name,
+		latest: best.map((p) => p.text),
+		versions: lines.length(),
+		yanked: yanked,
+		withdrawn: lines.filter((l) => l.withdrawn.isSome()).length(),
+		allYanked: yanked == lines.length(),
+	}
+}
+
+---
+A live version with its parse, for ordering.
+---
+type Parsed = {
+	text: String,
+	version: Version,
+}
+
+---
+A row's fields as the document and the stored row both write them. `latest`
+is `null` or a string, as the protocol writes an optional (the codec's own
+tagged `Option` is not for readers outside this service).
+---
+fn renderFields(r: CatalogueRow) -> String {
+	let latest = match r.latest {
+		Some(v) => Json.encode(v),
+		None => "null",
+	}
+	"\"name\":"
+		.concat(Json.encode(r.name))
+		.concat(",\"latest\":")
+		.concat(latest)
+		.concat(",\"versions\":")
+		.concat("\(r.versions)")
+		.concat(",\"yanked\":")
+		.concat("\(r.yanked)")
+		.concat(",\"withdrawn\":")
+		.concat("\(r.withdrawn)")
+		.concat(",\"allYanked\":")
+		.concat(if r.allYanked { "true" } else { "false" })
+}
+
+---
+A row as stored.
+---
+fn renderRow(r: CatalogueRow) -> String {
+	"{\"row\":".concat("\(r.row)").concat(",").concat(renderFields(r)).concat("}")
+}
+
+---
+The document, version 1: `entries` are written in the order given, so the
+caller sorts and the same rows give the same bytes. `next` is `null` until
+the document pages (design, section 7).
+---
+fn renderDocument(generated: Int, entries: List[CatalogueRow]) -> String {
+	let body = entries.fold("", (text: String, r: CatalogueRow) => text.concat(if text == "" {
+		""
+	} else {
+		","
+	}).concat("{").concat(renderFields(r)).concat("}"))
+	"{\"version\":"
+		.concat("\(DocumentVersion)")
+		.concat(",\"generated\":")
+		.concat("\(generated)")
+		.concat(",\"count\":")
+		.concat("\(entries.length())")
+		.concat(",\"next\":null,\"packages\":[")
+		.concat(body)
+		.concat("]}")
+}
+
+---
+No row, for a stored row that isn't listed.
+---
+fn absent() -> Option[CatalogueRow] {
+	None
+}
+
+---
+What reading a stored row gave: a row to list, one newer than this code
+understands, or one that doesn't decode. The last two are skipped with a
+warning and never fatal: one bad row must not stop the catalogue.
+---
+type RowRead =
+	| Usable(row: CatalogueRow)
+	| TooNew
+	| Undecodable
+
+---
+Read a stored row's `text`.
+---
+fn readRow(text: String) -> RowRead {
+	match Json.decode[RowHeader](text) {
+		Err(_) => Undecodable,
+		Ok(h) => if h.row > RowVersion {
+			TooNew
+		} else {
+			match Json.decode[CatalogueRow](text) {
+				Ok(r) => Usable(r),
+				Err(_) => Undecodable,
+			}
+		},
+	}
+}
+
+---
+A stored row's `text` as a row, `None` for one that is skipped (newer, or
+undecodable).
+---
+fn rowFrom(text: String) -> Option[CatalogueRow] {
+	match readRow(text) {
+		Usable(r) => Some(r),
+		_ => None,
+	}
+}
+
+---
+The organisation of a package name, `""` for a malformed one.
+---
+fn orgOf(name: String) -> String {
+	match name.indexOf("/") {
+		Some(i) => name.slice(0, i),
+		None => "",
+	}
+}
+
+---
+The rows the document lists (design, section 6): not those of a blocked
+organisation, and not a package every version of which is withdrawn. An
+all-yanked package stays, with `latest: null` and `allYanked: true`, because
+its versions still resolve for existing locks. Sorted by name.
+---
+fn listedRows(rows: List[CatalogueRow], blocked: List[String]) -> List[CatalogueRow] {
+	rows
+		.filter((r) => !blocked.any((b) => b == orgOf(r.name)) && r.withdrawn != r.versions)
+		.sortBy((r) => r.name)
+}
+
+---
+What a listing's keys are: the backfill's `_ready`, the blocked markers'
+organisations, and the rows' keys.
+---
+type Listed = {
+	ready: Bool,
+	blocked: List[String],
+	rows: List[String],
+}
+
+---
+Sort a listing of `_/catalogue/` into its parts.
+---
+fn sortListing(keys: List[String]) -> Listed {
+	let blockedPrefix = "\(CataloguePrefix)_blocked/"
+	Listed {
+		ready: keys.any((k) => k == CatalogueReadyKey),
+		blocked: keys.filter((k) => k.startsWith(blockedPrefix)).map((k) => k.slice(
+			blockedPrefix.length(),
+			k.length()
+		)),
+		rows: keys.filter((k) => !k.startsWith("\(CataloguePrefix)_")),
+	}
+}
+
+---
+A row's package name from its key, `""` for a key that isn't a row's.
+---
+fn rowName(key: String) -> String {
+	if key.startsWith(CataloguePrefix) {
+		key.slice(CataloguePrefix.length(), key.length())
+	} else {
+		""
+	}
+}
+
+---
+What one assembly attempt did: wrote the document, found it already current,
+lost a race to another writer, found the rows not yet backfilled, or found
+more keys than one listing page holds, so refused to assemble from part.
+---
+type Assembly =
+	| Wrote(count: Int)
+	| Current
+	| Lost
+	| NotReady
+	| TooLarge
+
+---
+The catalogue's state, as `GET /_/status/catalogue` reports it: counts and a
+time only, no package or organisation data.
+---
+type CatalogueStatus = {
+	rows: Int,
+	ceiling: Int,
+	generated: Option[Int],
+	inSync: Bool,
+}
+
+---
+The assembler: the document built from the rows, and how current it is.
+---
+capability Assembler {
+	fn attempt() -> Effect[Assembly]
+	fn status() -> Effect[CatalogueStatus]
+}
+
+provides Assembler = BucketAssembler given Store, Crypto, Clock, Logger {
+	// One attempt. Lists `_/catalogue/` (key and etag only), digests the sorted
+	// `key:etag` pairs, and compares it with the document's `rows-digest`: equal
+	// is one list call and nothing else. Otherwise reads the rows, applies the
+	// policy, and writes the document with `putWith` conditioned on the etag it
+	// saw (or on absence), so a racing assembly can't overwrite a newer one.
+	// Refuses to write before `_ready`, and from a listing that was cut off.
+	fn attempt() -> Effect[Assembly] {
+		let page <- Store.list(Some(CataloguePrefix), None)
+		let keys = page.keys.sortBy((o) => o.key)
+		let listed = sortListing(keys.map((o) => o.key))
+		if !listed.ready {
+			Effect.pure(NotReady)
+		} else {
+			if page.cursor.isSome() {
+				let _ <- Logger.warn(
+					"the catalogue has more keys than one listing page: not assembling"
+				)
+				Effect.pure(TooLarge)
+			} else {
+				let digest <- Crypto.digest(
+					Sha256,
+					Bytes.fromUtf8(keys.fold("", (t: String, o: R2Object) => t
+						.concat(o.key)
+						.concat(":")
+						.concat(o.etag)
+						.concat("\n")))
+				)
+				let seen = digest.toHex()
+				let held <- Store.head(CatalogueDocumentKey)
+				let same = held
+					.map((h) => h.metadata.get(RowsDigest) == Some(seen))
+					.getOrElse(false)
+				if same {
+					Effect.pure(Current)
+				} else {
+					let read <- listed.rows.traverse(
+						(k) => {
+							let found <- Store.get(k)
+							match found {
+								None => Effect.pure(absent()),
+								Some(b) => match b.decodeUtf8() {
+									None => {
+										let _ <- Logger.warn(
+											"the catalogue row \(k) isn't UTF-8: skipped"
+										)
+										Effect.pure(absent())
+									},
+									Some(text) => match readRow(text) {
+										Usable(r) => if packageRowKey(rowName(k)) == Some(k) {
+											// `name` comes from the key, never from the row (design,
+											// section 4): the key was built through isOrg and isPackage.
+											Effect.pure(Some(CatalogueRow {
+												...r,
+												name: rowName(k),
+											}))
+										} else {
+											let _ <- Logger.warn(
+												"the catalogue row \(k) isn't a package's: skipped"
+											)
+											Effect.pure(absent())
+										},
+										TooNew => {
+											let _ <- Logger.warn(
+												"the catalogue row \(k) is newer than this code reads: skipped"
+											)
+											Effect.pure(absent())
+										},
+										Undecodable => {
+											let _ <- Logger.warn(
+												"the catalogue row \(k) doesn't decode: skipped"
+											)
+											Effect.pure(absent())
+										},
+									},
+								},
+							}
+						}
+					)
+					let noRows: List[CatalogueRow] = []
+					let rows = read.fold(
+						noRows,
+						(acc: List[CatalogueRow], r: Option[CatalogueRow]) => match r {
+							Some(x) => acc.append(x),
+							None => acc,
+						}
+					)
+					let entries = listedRows(rows, listed.blocked)
+					let now <- Clock.now()
+					let at = now.toEpochMillis()
+					let wrote <- Store.putWith(
+						CatalogueDocumentKey,
+						Bytes.fromUtf8(renderDocument(at, entries)),
+						R2Put {
+							contentType: Some("application/json"),
+							metadata: Map
+								.empty()
+								.insert(RowsDigest, seen)
+								.insert(GeneratedAt, "\(at)"),
+							onlyIf: match held {
+								Some(h) => EtagMatches(h.etag),
+								None => Absent,
+							},
+						}
+					)
+					match wrote {
+						Some(_) => Effect.pure(Wrote(entries.length())),
+						None => Effect.pure(Lost),
+					}
+				}
+			}
+		}
+	}
+
+	fn status() -> Effect[CatalogueStatus] {
+		let page <- Store.list(Some(CataloguePrefix), None)
+		let keys = page.keys.sortBy((o) => o.key)
+		let listed = sortListing(keys.map((o) => o.key))
+		let digest <- Crypto.digest(
+			Sha256,
+			Bytes.fromUtf8(keys.fold("", (t: String, o: R2Object) => t
+				.concat(o.key)
+				.concat(":")
+				.concat(o.etag)
+				.concat("\n")))
+		)
+		let held <- Store.head(CatalogueDocumentKey)
+		Effect.pure(CatalogueStatus {
+			rows: listed.rows.length(),
+			ceiling: CatalogueCeiling,
+			generated: held.andThen(
+				(h) => h.metadata.get(GeneratedAt).andThen((g) => Int.parse(g))
+			),
+			inSync: listed.ready
+				&& held
+					.map((h) => h.metadata.get(RowsDigest) == Some(digest.toHex()))
+					.getOrElse(false),
+		})
+	}
+}
+
+---
+Whoever writes the catalogue's objects: a row, and an organisation's blocked
+marker. Stateless in effect, one agent per name, so that a change's caller can
+call it with `.outcome` and see a faulting bucket write as a value instead of
+a failed request (ADR 0944): the index file is the authority and a missing row
+is repaired, so a row write must never fail the change that caused it.
+
+An agent must declare its storage (`bynk.parse.expected_agent_storage`), so
+`unused` is a placeholder: it is never read or written, and exists only to make
+this an agent.
+---
+agent CatalogueWriter {
+	key name: String
+
+	store unused: Cell[Bool] = false
+
+	---
+	Write the row of package `name` (the agent's key), `body` being `renderRow`.
+	---
+	on call row(body: String) -> Effect[()] given Store {
+		match packageRowKey(self.name) {
+			None => Effect.pure(()),
+			Some(key) => {
+				let _ <- Store.put(key, Bytes.fromUtf8(body))
+				Effect.pure(())
+			},
+		}
+	}
+
+	---
+	Write or remove the blocked marker of organisation `name` (the agent's
+	key).
+	---
+	on call marker(blocked: Bool) -> Effect[()] given Store {
+		match blockedMarkerKey(self.name) {
+			None => Effect.pure(()),
+			Some(key) => if blocked {
+				let _ <- Store.put(key, Bytes.fromUtf8("1"))
+				Effect.pure(())
+			} else {
+				let _ <- Store.delete(key)
+				Effect.pure(())
+			},
+		}
+	}
+
+	---
+	Mark the rows backfilled: `_ready`. Idempotent.
+	---
+	on call ready() -> Effect[()] given Store {
+		let _ <- Store.put(CatalogueReadyKey, Bytes.fromUtf8("1"))
+		Effect.pure(())
+	}
+}
+
+---
+The writer's key for the markers' and `_ready`'s one-off calls.
+---
+const MarkerWriter: String = "markers"
+
+---
+The key of the row of the package named `org/package`.
+---
+fn packageRowKey(name: String) -> Option[String] {
+	match name.indexOf("/") {
+		None => None,
+		Some(i) => catalogueRowKey(name.slice(0, i), name.slice(i + 1, name.length())),
+	}
+}
+
+---
+The one `Catalogue`.
+---
+const CatalogueKey: String = "main"
+
+---
+Assembles the catalogue document. A singleton so one `sync` runs at a time;
+callers call it with `.outcome`, so a fault, a busy agent or a lost race comes
+back as a value and never fails the change that wanted a catalogue. Retries a
+lost race up to three attempts in all.
+
+Its `unused` store is the same placeholder as `CatalogueWriter`'s.
+---
+agent Catalogue {
+	key name: String
+
+	store unused: Cell[Bool] = false
+
+	on call sync() -> Effect[Assembly] given Assembler {
+		let first <- Assembler.attempt()
+		let second <- if first == Lost { Assembler.attempt() } else { Effect.pure(first) }
+		if second == Lost { Assembler.attempt() } else { Effect.pure(second) }
+	}
+}
+
+---
+The catalogue, assembled every minute: a publish writes a row and nothing
+else, so this is what puts it in the document, within about two minutes. One
+list call when nothing changed.
+---
+service catalogueTick from cron {
+	on schedule("* * * * *") (at: Instant) -> Effect[Result[(), String]] given Logger {
+		let done <- Catalogue(CatalogueKey).sync.outcome()
+		match done {
+			Handled(Wrote(_)) => Effect.pure(Ok(())),
+			Handled(Current) => Effect.pure(Ok(())),
+			Handled(NotReady) => Effect.pure(Ok(())),
+			Handled(_) => {
+				let _ <- Logger.warn("the catalogue wasn't assembled this minute")
+				Effect.pure(Ok(()))
+			},
+			_ => {
+				let _ <- Logger.warn("the catalogue's assembler faulted or was busy this minute")
+				Effect.pure(Ok(()))
+			},
+		}
+	}
+}
+
+---
+The catalogue's progress, for an operator or an uptime monitor: counts and a
+time only, no package or organisation data. `inSync` is whether the served
+document was built from the rows as they stand now; `rows` approaching
+`ceiling` is the warning that the document will need paging.
+---
+service catalogueStatus from http {
+	on GET("/_/status/catalogue") ()
+		-> Effect[HttpResult[CatalogueStatus]]
+		by v: Visitor
+		given Assembler
+	{
+		let s <- Assembler.status()
+		Ok(s)
+	}
+}

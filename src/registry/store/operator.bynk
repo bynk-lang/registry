@@ -5,7 +5,7 @@
 context registry.store
 
 uses registry.paths
-consumes bynk { Secrets, Clock }
+consumes bynk { Secrets, Clock, CallOutcome, Logger }
 consumes bynk.crypto { Crypto, Digest }
 consumes registry.admission { Line }
 
@@ -248,7 +248,7 @@ capability Takedown {
 	) -> Effect[TakedownOutcome]
 }
 
-provides Takedown = BucketTakedown given Store, Backup, Clock, IndexFiles, Edge {
+provides Takedown = BucketTakedown given Store, Backup, Clock, IndexFiles, CatalogueRows, Edge {
 	fn withdraw(
 		tokenId: String,
 		org: String,
@@ -396,6 +396,84 @@ fn operatorDenial[T](d: Denied) -> HttpResult[T] {
 			"application/json"
 		),
 		other => denial[T](other),
+	}
+}
+
+---
+Where a backfill of the catalogue is: which phase it is in (`packages`, then
+`organisations`), the bucket listing's `cursor` (`""` for the first page) and
+how far into that page's index keys, or into the directory, it has got
+(`offset`), and how many writes have failed so far (`failures`). Start with
+`{"phase": "packages", "cursor": "", "offset": 0, "failures": 0}` and send each
+answer's `next` until `done` is true.
+---
+type BackfillPosition = {
+	phase: String,
+	cursor: String,
+	offset: Int,
+	failures: Int,
+}
+
+---
+One batch of a backfill: the packages whose row it refreshed, the
+organisations whose blocked marker it reconciled, the writes that failed in
+this batch, whether that was the last batch (`done`), whether the catalogue
+was then marked ready (`ready`, which a failure anywhere in the run forbids),
+and where to resume (`next`).
+---
+type BackfillAnswer = {
+	refreshed: Int,
+	markers: Int,
+	failures: Int,
+	done: Bool,
+	ready: Bool,
+	next: BackfillPosition,
+}
+
+---
+Packages a backfill refreshes per call at most, and organisations it
+reconciles: each is a few subrequests, and a call must stay inside a Worker's
+limit.
+---
+const BackfillPackages: Int = 200
+
+const BackfillOrganisations: Int = 100
+
+---
+Where a backfill's packages phase goes after a batch of `taken` of the page's
+`total` index keys from `offset`: the rest of the page, the next page, or on to
+the organisations when that was the last page.
+---
+fn afterPackages(
+	cursor: String,
+	offset: Int,
+	taken: Int,
+	total: Int,
+	next: Option[String],
+	failures: Int
+) -> BackfillPosition {
+	if offset + taken < total {
+		BackfillPosition {
+			phase: "packages",
+			cursor: cursor,
+			offset: offset + taken,
+			failures: failures,
+		}
+	} else {
+		match next {
+			Some(c) => BackfillPosition {
+				phase: "packages",
+				cursor: c,
+				offset: 0,
+				failures: failures,
+			},
+			None => BackfillPosition {
+				phase: "organisations",
+				cursor: "",
+				offset: 0,
+				failures: failures,
+			},
+		}
 	}
 }
 
@@ -607,6 +685,149 @@ service operator from http {
 					done: afterBatch(body.offset, batch.length(), names.length()) == None,
 					next: body.offset + batch.length(),
 				})
+			},
+		}
+	}
+
+	---
+	Rebuild the package catalogue (#30) from the index files and the organisations,
+	a batch at a time: needs `operate`. For a new deploy, a restore, and a
+	seeded registry, whose packages never passed through a `PackageIndex`. The
+	`packages` phase pages through the bucket's index keys (200 a call),
+	refreshing each package's row; the `organisations` phase reconciles each
+	organisation's blocked marker from its state (100 a call). The last call marks
+	the rows ready (`_/catalogue/_ready`), but only if no write failed anywhere in
+	the run, and assembles the document. Idempotent: a repeat of any call, or of
+	the whole run, changes nothing already right, and a call that failed is
+	finished by sending the same position again.
+	---
+	@rateLimit(AccountLimit, key: clientIp)
+	on POST("/_/operator/catalogue/backfill") (body: BackfillPosition, headers: RequestHeaders)
+		-> Effect[HttpResult[BackfillAnswer]]
+		by v: Visitor
+		given Operators, Store, Logger
+	{
+		let who <- Operators.check(headers.bearer(), "operate")
+		match who {
+			Err(d) => operatorDenial[BackfillAnswer](d),
+			Ok(_) => if body.offset < 0
+				|| body.failures < 0
+				|| (body.phase != "packages" && body.phase != "organisations") {
+				RawError(
+					BadRequest,
+					problem(
+						"bad_request",
+						"send `{\"phase\": \"packages\", \"cursor\": \"\", \"offset\": 0, \"failures\": 0}`, then each answer's `next`"
+					),
+					"application/json"
+				)
+			} else {
+				if body.phase == "packages" {
+					let page <- Store.list(None, if body.cursor == "" {
+						None
+					} else {
+						Some(body.cursor)
+					})
+					let indexes = page.keys.map((o) => o.key).filter((k) => isIndexKey(k))
+					let batch = indexes.skip(body.offset).take(BackfillPackages)
+					let failed <- batch.traverse(
+						(k) => {
+							let done <- PackageIndex(k).refresh.outcome()
+							match done {
+								Handled(RowRefreshed) => Effect.pure(0),
+								Handled(RefreshUnreadable(why)) => {
+									let _ <- Logger.warn(
+										"catalogue backfill: `\(k)` isn't refreshed: \(why)"
+									)
+									Effect.pure(1)
+								},
+								_ => {
+									let _ <- Logger.warn(
+										"catalogue backfill: the row write of `\(k)` faulted or its agent was busy"
+									)
+									Effect.pure(1)
+								},
+							}
+						}
+					)
+					let lost = failed.sum((n) => n)
+					let next = afterPackages(
+						body.cursor,
+						body.offset,
+						batch.length(),
+						indexes.length(),
+						page.cursor,
+						body.failures + lost
+					)
+					Ok(BackfillAnswer {
+						refreshed: batch.length() - lost,
+						markers: 0,
+						failures: lost,
+						done: false,
+						ready: false,
+						next: next,
+					})
+				} else {
+					let names <- Directory(DirectoryKey).list()
+					let batch = names.skip(body.offset).take(BackfillOrganisations)
+					let failed <- batch.traverse((n) => {
+						let state <- Organisation(n).status(None)
+						let done <- CatalogueWriter(n).marker.outcome(state.blocked)
+						Effect.pure(match done {
+							Handled(_) => 0,
+							_ => 1,
+						})
+					})
+					let lost = failed.sum((n) => n)
+					let total = body.failures + lost
+					match afterBatch(body.offset, batch.length(), names.length()) {
+						Some(next) => Ok(BackfillAnswer {
+							refreshed: 0,
+							markers: batch.length() - lost,
+							failures: lost,
+							done: false,
+							ready: false,
+							next: BackfillPosition {
+								phase: "organisations",
+								cursor: "",
+								offset: next,
+								failures: total,
+							},
+						}),
+						None => {
+							// Ready only if every write of the run landed: a catalogue
+							// missing a package must not be served as complete.
+							let ready <- if total == 0 {
+								let marked <- CatalogueWriter(MarkerWriter).ready.outcome()
+								Effect.pure(match marked {
+									Handled(_) => true,
+									_ => false,
+								})
+							} else {
+								Effect.pure(false)
+							}
+							let _ <- if ready {
+								let synced <- Catalogue(CatalogueKey).sync.outcome()
+								Effect.pure(())
+							} else {
+								Effect.pure(())
+							}
+							Ok(BackfillAnswer {
+								refreshed: 0,
+								markers: batch.length() - lost,
+								failures: lost,
+								done: true,
+								ready: ready,
+								next: BackfillPosition {
+									phase: "organisations",
+									cursor: "",
+									offset: body.offset + batch.length(),
+									failures: total,
+								},
+							})
+						},
+					}
+				}
 			},
 		}
 	}

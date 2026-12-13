@@ -1,0 +1,640 @@
+suite registry.store {
+	consumes registry.admission { Line }
+	consumes bynk { Secret, Secrets, CallOutcome }
+	consumes bynk.crypto { Crypto }
+	consumes bynk.cloudflare { R2Listing, R2Object }
+
+	// The package catalogue (#30, design/2026-12-13-catalogue.md): the row, the
+	// document, the policy, the assembler and the backfill, against the in-memory
+	// bucket. scripts/check-upgrade.sh and check-read-path.sh run it under
+	// `bynk dev`.
+
+	case "the key of a row, a marker and the document is built through isOrg and isPackage" {
+		expect catalogueRowKey("acme", "money") == Some("_/catalogue/acme/money")
+		expect catalogueRowKey("_", "money") == None
+		expect catalogueRowKey("Acme", "money") == None
+		expect catalogueRowKey("acme", "Money") == None
+		expect catalogueRowKey("acme", "../money") == None
+		expect blockedMarkerKey("acme") == Some("_/catalogue/_blocked/acme")
+		expect blockedMarkerKey("_") == None
+		expect blockedMarkerKey("") == None
+		expect !isOrg("_")
+		expect indexKey("_", "x") == None
+		expect packageRowKey("acme/money") == Some("_/catalogue/acme/money")
+		expect packageRowKey("nonsense") == None
+		expect isDerivedKey("_/catalogue/acme/money")
+		expect isDerivedKey("_/catalogue/_ready")
+		expect isDerivedKey("_/served/catalogue.json")
+		expect !isDerivedKey("acme/money")
+		expect !isDerivedKey("_/dl/sha256/00")
+		expect !isDerivedKey("config.json")
+		expect !isDerivedKey("_/meta/acme/money")
+		expect isFirstPartyKey("_/meta/acme/money")
+		expect !isFirstPartyKey("_/dl/sha256/00")
+		expect !isIndexKey("_/catalogue/acme")
+	}
+
+	case "latest is the highest live release, and a newer pre-release never beats it" {
+		let line = (version: String, yanked: Bool) => Line {
+			name: "acme/money",
+			version: version,
+			checksum: "sha256-\(version)",
+			deps: [],
+			npm: [],
+			toolchain: None,
+			yanked: yanked,
+			withdrawn: None,
+			sig: "c2ln",
+		}
+		let mixed = catalogueRow(
+			"acme/money",
+			[
+				line("1.0.0", false),
+				line("1.4.2", false),
+				line("2.0.0-beta.1", false),
+				line("1.10.0", false),
+			]
+		)
+		expect mixed.latest == Some("1.10.0")
+		expect mixed.versions == 4
+		let onlyPre = catalogueRow(
+			"acme/money",
+			[line("2.0.0-beta.1", false), line("2.0.0-beta.2", false), line("2.0.0-alpha.9", false)]
+		)
+		expect onlyPre.latest == Some("2.0.0-beta.2")
+		let yankedRelease = catalogueRow(
+			"acme/money",
+			[line("1.4.2", true), line("1.3.0", false), line("2.0.0-beta.1", false)]
+		)
+		expect yankedRelease.latest == Some("1.3.0")
+		expect yankedRelease.yanked == 1
+		expect !yankedRelease.allYanked
+		let single = catalogueRow("acme/money", [line("0.1.0", false)])
+		expect single.latest == Some("0.1.0")
+		expect single.versions == 1
+		expect single.yanked == 0
+		expect single.withdrawn == 0
+		expect !single.allYanked
+	}
+
+	case "an all-yanked package has no latest and says so; a withdrawn version counts as yanked" {
+		let line = (version: String, yanked: Bool, withdrawn: Option[String]) => Line {
+			name: "acme/money",
+			version: version,
+			checksum: "sha256-\(version)",
+			deps: [],
+			npm: [],
+			toolchain: None,
+			yanked: yanked,
+			withdrawn: withdrawn,
+			sig: "c2ln",
+		}
+		let allYanked = catalogueRow(
+			"acme/money",
+			[line("1.0.0", true, None), line("1.1.0", true, None)]
+		)
+		expect allYanked.latest == None
+		expect allYanked.allYanked
+		expect allYanked.yanked == 2
+		expect allYanked.withdrawn == 0
+		let withdrawn = catalogueRow(
+			"acme/money",
+			[line("1.0.0", true, Some("malware")), line("1.1.0", false, None)]
+		)
+		expect withdrawn.yanked == 1
+		expect withdrawn.withdrawn == 1
+		expect withdrawn.latest == Some("1.1.0")
+		let allWithdrawn = catalogueRow(
+			"acme/money",
+			[line("1.0.0", true, Some("malware")), line("1.1.0", true, Some("malware"))]
+		)
+		expect allWithdrawn.withdrawn == 2
+		expect allWithdrawn.yanked == 2
+		expect allWithdrawn.latest == None
+	}
+
+	case "a row and the document are written as design section 4 says" {
+		let row = CatalogueRow {
+			row: 1,
+			name: "acme/money",
+			latest: Some("1.4.2"),
+			versions: 7,
+			yanked: 2,
+			withdrawn: 1,
+			allYanked: false,
+		}
+		expect renderRow(
+			row
+		) == "{\"row\":1,\"name\":\"acme/money\",\"latest\":\"1.4.2\",\"versions\":7,\"yanked\":2,\"withdrawn\":1,\"allYanked\":false}"
+		let none = CatalogueRow {
+			row: 1,
+			name: "acme/gone",
+			latest: None,
+			versions: 1,
+			yanked: 1,
+			withdrawn: 0,
+			allYanked: true,
+		}
+		expect renderRow(none).contains("\"latest\":null")
+		expect renderDocument(
+			1796000000000,
+			[row, none]
+		) == "{\"version\":1,\"generated\":1796000000000,\"count\":2,\"next\":null,\"packages\":[{\"name\":\"acme/money\",\"latest\":\"1.4.2\",\"versions\":7,\"yanked\":2,\"withdrawn\":1,\"allYanked\":false},{\"name\":\"acme/gone\",\"latest\":null,\"versions\":1,\"yanked\":1,\"withdrawn\":0,\"allYanked\":true}]}"
+		expect renderDocument(
+			5,
+			[]
+		) == "{\"version\":1,\"generated\":5,\"count\":0,\"next\":null,\"packages\":[]}"
+	}
+
+	case "a stored row reads back, a newer one and a garbled one are told apart" {
+		let row = CatalogueRow {
+			row: 1,
+			name: "acme/money",
+			latest: Some("1.4.2"),
+			versions: 7,
+			yanked: 2,
+			withdrawn: 1,
+			allYanked: false,
+		}
+		expect readRow(renderRow(row)) == Usable(row)
+		// A field this code doesn't know is dropped, not refused (design, section 4).
+		expect readRow(
+			"{\"row\":1,\"name\":\"acme/money\",\"latest\":null,\"versions\":1,\"yanked\":0,\"withdrawn\":0,\"allYanked\":false,\"description\":\"x\",\"published\":{\"at\":1}}"
+		) is Usable(r)
+			&& r.latest == None
+			&& r.versions == 1
+		expect readRow("{\"row\":2,\"name\":\"acme/money\",\"somethingNew\":true}") == TooNew
+		expect readRow("not json") == Undecodable
+		expect readRow("{\"row\":1,\"name\":3}") == Undecodable
+		expect readRow("{}") == Undecodable
+	}
+
+	case "the policy leaves out a blocked organisation and a fully withdrawn package, and sorts by name" {
+		let row = (name: String, versions: Int, withdrawn: Int, yanked: Int) => CatalogueRow {
+			row: 1,
+			name: name,
+			latest: Some("1.0.0"),
+			versions: versions,
+			yanked: yanked,
+			withdrawn: withdrawn,
+			allYanked: yanked == versions,
+		}
+		let rows = [
+			row("zed/last", 1, 0, 0),
+			row("evil/pkg", 2, 0, 0),
+			row("acme/gone", 2, 2, 2),
+			row("acme/part", 2, 1, 1),
+			row("acme/yanked", 1, 0, 1),
+			row("acme/money", 3, 0, 0),
+		]
+		let listed = listedRows(rows, ["evil"])
+		expect listed.map((r) => r.name) == ["acme/money", "acme/part", "acme/yanked", "zed/last"]
+		expect listedRows(rows, []).map(
+			(r) => r.name
+		) == ["acme/money", "acme/part", "acme/yanked", "evil/pkg", "zed/last"]
+		expect orgOf("acme/money") == "acme"
+		expect orgOf("nonsense") == ""
+	}
+
+	case "a listing is sorted into ready, markers and rows" {
+		let l = sortListing([
+			"_/catalogue/_blocked/evil",
+			"_/catalogue/_ready",
+			"_/catalogue/acme/money",
+			"_/catalogue/zed/last",
+		])
+		expect l.ready
+		expect l.blocked == ["evil"]
+		expect l.rows == ["_/catalogue/acme/money", "_/catalogue/zed/last"]
+		expect !sortListing(["_/catalogue/acme/money"]).ready
+		expect rowName("_/catalogue/acme/money") == "acme/money"
+		expect rowName("acme/money") == ""
+	}
+
+	case "a publish, a yank, an un-yank and a takedown each rewrite the row" {
+		let sample = (version: String) => Line {
+			name: "acme/money",
+			version: version,
+			checksum: "sha256-\(version)",
+			deps: [],
+			npm: [],
+			toolchain: None,
+			yanked: false,
+			withdrawn: None,
+			sig: "c2ln",
+		}
+		let row = () => Store.get("_/catalogue/acme/money").map((o) => o
+			.andThen((b) => b.decodeUtf8())
+			.andThen((t) => rowFrom(t)))
+		let _ <- PackageIndex("acme/money").append(sample("1.0.0"))
+		let _ <- PackageIndex("acme/money").append(sample("1.1.0"))
+		let a <- row()
+		expect a is Some(r) && r.latest == Some("1.1.0") && r.versions == 2 && r.yanked == 0
+		let _ <- PackageIndex("acme/money").setYanked("1.1.0", true)
+		let b <- row()
+		expect b is Some(r) && r.latest == Some("1.0.0") && r.yanked == 1 && !r.allYanked
+		let _ <- PackageIndex("acme/money").setYanked("1.1.0", false)
+		let c <- row()
+		expect c is Some(r) && r.latest == Some("1.1.0") && r.yanked == 0
+		let _ <- PackageIndex("acme/money").withdraw("1.1.0", "malware")
+		let d <- row()
+		expect d is Some(r) && r.latest == Some("1.0.0") && r.yanked == 1 && r.withdrawn == 1
+		// A retry of a published tree rewrites the row too: it repairs a lost one.
+		let _ <- Store.delete("_/catalogue/acme/money")
+		let retried <- PackageIndex("acme/money").append(sample("1.0.0"))
+		expect retried is Retry(_)
+		let e <- row()
+		expect e is Some(r) && r.versions == 2 && r.withdrawn == 1
+	}
+
+	case "a refused change moves no row: another tree, a withdrawn version, an unknown one" {
+		let sample = (version: String, checksum: String) => Line {
+			name: "acme/money",
+			version: version,
+			checksum: checksum,
+			deps: [],
+			npm: [],
+			toolchain: None,
+			yanked: false,
+			withdrawn: None,
+			sig: "c2ln",
+		}
+		let _ <- PackageIndex("acme/money").append(sample("1.0.0", "sha256-AAAA"))
+		let _ <- PackageIndex("acme/money").withdraw("1.0.0", "malware")
+		let before <- Store.get("_/catalogue/acme/money")
+		let other <- PackageIndex("acme/money").append(sample("1.0.0", "sha256-BBBB"))
+		expect other is Withdrawn
+		let unyank <- PackageIndex("acme/money").setYanked("1.0.0", false)
+		expect unyank is WithdrawnFinal
+		let missing <- PackageIndex("acme/money").setYanked("9.9.9", true)
+		expect missing is NoSuchVersion
+		let same <- Store.get("_/catalogue/acme/money")
+		expect same == before
+		let _ <- PackageIndex("acme/other").append(sample("1.0.0", "sha256-AAAA"))
+		let clash <- PackageIndex("acme/other").append(sample("1.0.0", "sha256-CCCC"))
+		expect clash is Exists
+		let held <- Store.get("_/catalogue/acme/other")
+		expect held
+			.andThen((b) => b.decodeUtf8())
+			.andThen((t) => rowFrom(t))
+			.map((r) => r.versions) == Some(1)
+	}
+
+	case "a faulting row write leaves a publish, a yank, an un-yank and a withdrawal standing" {
+		stub CatalogueWriter.row(_) faulted
+		let sample = (version: String) => Line {
+			name: "acme/money",
+			version: version,
+			checksum: "sha256-\(version)",
+			deps: [],
+			npm: [],
+			toolchain: None,
+			yanked: false,
+			withdrawn: None,
+			sig: "c2ln",
+		}
+		let first <- PackageIndex("acme/money").append(sample("1.0.0"))
+		expect first is Fresh(_)
+		let _ <- PackageIndex("acme/money").append(sample("1.1.0"))
+		let yank <- PackageIndex("acme/money").setYanked("1.0.0", true)
+		expect yank is Changed
+		let unyank <- PackageIndex("acme/money").setYanked("1.0.0", false)
+		expect unyank is Changed
+		let down <- PackageIndex("acme/money").withdraw("1.1.0", "malware")
+		expect down is WithdrawnNow(_, _)
+		let lines <- PackageIndex("acme/money").snapshot()
+		expect lines is Ok(ls) && ls.map((l) => l.withdrawn.isSome()) == [false, true]
+		let index <- Store.get("acme/money")
+		expect index
+			.andThen((b) => b.decodeUtf8())
+			.map((t) => parseIndex("acme/money", t)) == Some(lines)
+	}
+
+	case "nothing is assembled, and the document is 404, before the backfill" {
+		let sample = Line {
+			name: "acme/money",
+			version: "1.0.0",
+			checksum: "sha256-AAAA",
+			deps: [],
+			npm: [],
+			toolchain: None,
+			yanked: false,
+			withdrawn: None,
+			sig: "c2ln",
+		}
+		let _ <- PackageIndex("acme/money").append(sample)
+		let synced <- Catalogue(CatalogueKey).sync()
+		expect synced == NotReady
+		expect Store.putWith called 0 times
+		let served <- files.GET("/_/catalogue.json") by Visitor
+		expect served is NotFound
+	}
+
+	case "after the rows are ready the document is assembled, and again is a no-op" {
+		let sample = (name: String, version: String) => Line {
+			name: name,
+			version: version,
+			checksum: "sha256-\(name)-\(version)",
+			deps: [],
+			npm: [],
+			toolchain: None,
+			yanked: false,
+			withdrawn: None,
+			sig: "c2ln",
+		}
+		let _ <- PackageIndex("zed/last").append(sample("zed/last", "0.1.0"))
+		let _ <- PackageIndex("acme/money").append(sample("acme/money", "1.0.0"))
+		let _ <- PackageIndex("acme/money").append(sample("acme/money", "2.0.0-beta.1"))
+		let _ <- CatalogueWriter(MarkerWriter).ready()
+		let first <- Catalogue(CatalogueKey).sync()
+		expect first == Wrote(2)
+		let served <- files.GET("/_/catalogue.json") by Visitor
+		expect served is Raw(body, ct)
+			&& ct == "application/json"
+			&& body.decodeUtf8().map((t) => t.contains("\"count\":2")
+				&& t.contains(
+					"\"packages\":[{\"name\":\"acme/money\",\"latest\":\"1.0.0\",\"versions\":2"
+				)
+				&& t.contains("{\"name\":\"zed/last\",\"latest\":\"0.1.0\"")) == Some(true)
+		let again <- Catalogue(CatalogueKey).sync()
+		expect again == Current
+		expect Store.putWith called once
+	}
+
+	case "a changed row is picked up, and the same rows give the same bytes" {
+		let sample = (version: String) => Line {
+			name: "acme/money",
+			version: version,
+			checksum: "sha256-\(version)",
+			deps: [],
+			npm: [],
+			toolchain: None,
+			yanked: false,
+			withdrawn: None,
+			sig: "c2ln",
+		}
+		let _ <- PackageIndex("acme/money").append(sample("1.0.0"))
+		let _ <- CatalogueWriter(MarkerWriter).ready()
+		let _ <- Catalogue(CatalogueKey).sync()
+		let _ <- PackageIndex("acme/money").setYanked("1.0.0", true)
+		let after <- Catalogue(CatalogueKey).sync()
+		expect after == Wrote(1)
+		let served <- Store.get("_/served/catalogue.json")
+		expect served.andThen((b) => b.decodeUtf8()).map((t) => t.contains("\"latest\":null")
+			&& t.contains("\"allYanked\":true")) == Some(true)
+		let rowOf = (name: String) => CatalogueRow {
+			row: 1,
+			name: name,
+			latest: Some("1.0.0"),
+			versions: 1,
+			yanked: 0,
+			withdrawn: 0,
+			allYanked: false,
+		}
+		let forwards = renderDocument(7, listedRows([rowOf("a/y"), rowOf("b/x"), rowOf("c/z")], []))
+		let backwards = renderDocument(
+			7,
+			listedRows([rowOf("c/z"), rowOf("b/x"), rowOf("a/y")], [])
+		)
+		expect forwards == backwards
+	}
+
+	case "the assembler applies the policy: a blocked organisation and a fully withdrawn package are out" {
+		let sample = (name: String, version: String) => Line {
+			name: name,
+			version: version,
+			checksum: "sha256-\(name)-\(version)",
+			deps: [],
+			npm: [],
+			toolchain: None,
+			yanked: false,
+			withdrawn: None,
+			sig: "c2ln",
+		}
+		let _ <- PackageIndex("acme/money").append(sample("acme/money", "1.0.0"))
+		let _ <- PackageIndex("acme/gone").append(sample("acme/gone", "1.0.0"))
+		let _ <- PackageIndex("acme/gone").withdraw("1.0.0", "malware")
+		let _ <- PackageIndex("acme/yanked").append(sample("acme/yanked", "1.0.0"))
+		let _ <- PackageIndex("acme/yanked").setYanked("1.0.0", true)
+		let _ <- PackageIndex("evil/pkg").append(sample("evil/pkg", "1.0.0"))
+		let _ <- CatalogueWriter("evil").marker(true)
+		let _ <- CatalogueWriter(MarkerWriter).ready()
+		let done <- Catalogue(CatalogueKey).sync()
+		expect done == Wrote(2)
+		let served <- Store.get("_/served/catalogue.json")
+		let text = served.andThen((b) => b.decodeUtf8()).getOrElse("")
+		expect text.contains("acme/money")
+		expect text.contains("acme/yanked")
+		expect !text.contains("acme/gone")
+		expect !text.contains("evil/pkg")
+		// Unblocking brings the organisation back, and removes only its marker.
+		let _ <- CatalogueWriter("evil").marker(false)
+		let marker <- Store.head("_/catalogue/_blocked/evil")
+		expect marker == None
+		let back <- Catalogue(CatalogueKey).sync()
+		expect back == Wrote(3)
+	}
+
+	case "a row newer than this code reads, and one that doesn't decode, are skipped and never fatal" {
+		let _ <- Store.put(
+			"_/catalogue/acme/money",
+			Bytes.fromUtf8(renderRow(CatalogueRow {
+				row: 1,
+				name: "acme/money",
+				latest: Some("1.0.0"),
+				versions: 1,
+				yanked: 0,
+				withdrawn: 0,
+				allYanked: false,
+			}))
+		)
+		let _ <- Store.put(
+			"_/catalogue/acme/newer",
+			Bytes.fromUtf8(
+				"{\"row\":2,\"name\":\"acme/newer\",\"latest\":\"1.0.0\",\"versions\":1,\"yanked\":0,\"withdrawn\":0,\"allYanked\":false}"
+			)
+		)
+		let _ <- Store.put("_/catalogue/acme/broken", Bytes.fromUtf8("not json"))
+		let _ <- CatalogueWriter(MarkerWriter).ready()
+		let done <- Catalogue(CatalogueKey).sync()
+		expect done == Wrote(1)
+		let served <- Store.get("_/served/catalogue.json")
+		let text = served.andThen((b) => b.decodeUtf8()).getOrElse("")
+		expect text.contains("acme/money")
+		expect !text.contains("acme/newer")
+		expect !text.contains("acme/broken")
+	}
+
+	case "a lost race is retried, and three losses stop" {
+		stub Store.putWith(_, _, _) returns None
+		let _ <- CatalogueWriter("acme/money").row("{\"row\":1}")
+		let _ <- CatalogueWriter(MarkerWriter).ready()
+		let done <- Catalogue(CatalogueKey).sync()
+		expect done == Lost
+		expect Store.putWith called 3 times
+	}
+
+	case "a listing that faults leaves the last good document, and a fault is not a failed handler" {
+		stub Store.list(_, _) fails
+		let _ <- Store.put("_/served/catalogue.json", Bytes.fromUtf8("last good"))
+		expect Catalogue(CatalogueKey).sync() faults
+		let held <- Store.get("_/served/catalogue.json")
+		expect held == Some(Bytes.fromUtf8("last good"))
+		expect Store.putWith called 0 times
+		let tick <- Catalogue(CatalogueKey).sync.outcome()
+		expect tick is Faulted
+	}
+
+	case "a listing cut off at a page is never assembled from part" {
+		stub Store.list(_, _) returns R2Listing { keys: [R2Object { key: "_/catalogue/_ready", size: 1, etag: "e", uploaded: Instant.fromEpochMillis(0), contentType: None, metadata: Map.empty() }], cursor: Some("more"), prefixes: [] }
+		let done <- Catalogue(CatalogueKey).sync()
+		expect done == TooLarge
+		expect Store.putWith called 0 times
+	}
+
+	case "the minute tick assembles the document" {
+		let _ <- CatalogueWriter(MarkerWriter).ready()
+		let _ <- Store.put(
+			"_/catalogue/acme/money",
+			Bytes.fromUtf8(renderRow(CatalogueRow {
+				row: 1,
+				name: "acme/money",
+				latest: Some("1.0.0"),
+				versions: 1,
+				yanked: 0,
+				withdrawn: 0,
+				allYanked: false,
+			}))
+		)
+		let ticked <- catalogueTick.schedule("* * * * *", Instant.fromEpochMillis(0))
+		expect ticked is Ok(_)
+		let served <- files.GET("/_/catalogue.json") by Visitor
+		expect served is Raw(_, _)
+	}
+
+	case "a tick whose sync faults still answers" {
+		stub Catalogue.sync() faulted
+		let ticked <- catalogueTick.schedule("* * * * *", Instant.fromEpochMillis(0))
+		expect ticked is Ok(_)
+	}
+
+	case "the export leaves out the catalogue's rows, markers and document, and keeps the rest" {
+		let line = Line {
+			name: "acme/money",
+			version: "1.0.0",
+			checksum: "sha256-AAAA",
+			deps: [],
+			npm: [],
+			toolchain: None,
+			yanked: false,
+			withdrawn: None,
+			sig: "c2ln",
+		}
+		let _ <- Store.put("config.json", Bytes.fromUtf8("{}"))
+		let _ <- Store.put("_/dl/sha256/00", Bytes.fromUtf8("tree"))
+		let _ <- Store.put("_/catalogue/acme/money", Bytes.fromUtf8("row"))
+		let _ <- Store.put("_/catalogue/_ready", Bytes.fromUtf8("1"))
+		let _ <- Store.put("_/catalogue/_blocked/evil", Bytes.fromUtf8("1"))
+		let _ <- Store.put("_/served/catalogue.json", Bytes.fromUtf8("doc"))
+		let _ <- PackageIndex("acme/money").append(line)
+		let _ <- Exporter.tick(0)
+		let copied <- Exporter.tick(1)
+		expect copied is Copied(3)
+		let done <- Exporter.tick(2)
+		expect done is Finished(p)
+			&& p.objects == 3
+			&& p.copied == 3
+			&& p.packages == 1
+			&& p.failures == 0
+		let row <- Backup.head("_/catalogue/acme/money")
+		expect row == None
+		let ready <- Backup.head("_/catalogue/_ready")
+		expect ready == None
+		let marker <- Backup.head("_/catalogue/_blocked/evil")
+		expect marker == None
+		let doc <- Backup.head("_/served/catalogue.json")
+		expect doc == None
+		let archive <- Backup.get("_/dl/sha256/00")
+		expect archive == Some(Bytes.fromUtf8("tree"))
+		let config <- Backup.get("config.json")
+		expect config == Some(Bytes.fromUtf8("{}"))
+	}
+
+	case "no key under _/catalogue/ or _/served/ is reachable through the read routes" {
+		stub Store.get(_) returns Some(Bytes.fromUtf8("secret"))
+		// `_` is no organisation, so the index route refuses it before the bucket.
+		let row <- files.GET("/:org/:package", "_", "catalogue") by Visitor
+		expect row is NotFound
+		let served <- files.GET("/:org/:package", "_", "served") by Visitor
+		expect served is NotFound
+		let bad <- files.GET("/_/dl/sha256/:hex", "catalogue") by Visitor
+		expect bad is NotFound
+		expect Store.get called 0 times
+		// The document has its own route, which reads its one key.
+		let doc <- files.GET("/_/catalogue.json") by Visitor
+		expect doc is Raw(_, _)
+		expect Store.get called once with key == "_/served/catalogue.json"
+	}
+
+	case "the status reports counts and whether the document is current" {
+		let sample = Line {
+			name: "acme/money",
+			version: "1.0.0",
+			checksum: "sha256-AAAA",
+			deps: [],
+			npm: [],
+			toolchain: None,
+			yanked: false,
+			withdrawn: None,
+			sig: "c2ln",
+		}
+		let _ <- PackageIndex("acme/money").append(sample)
+		let before <- catalogueStatus.GET("/_/status/catalogue") by Visitor
+		expect before is Ok(s)
+			&& s.rows == 1
+			&& s.ceiling == 1000
+			&& s.generated == None
+			&& !s.inSync
+		let _ <- CatalogueWriter(MarkerWriter).ready()
+		let stale <- catalogueStatus.GET("/_/status/catalogue") by Visitor
+		expect stale is Ok(s) && !s.inSync
+		let _ <- Catalogue(CatalogueKey).sync()
+		let current <- catalogueStatus.GET("/_/status/catalogue") by Visitor
+		expect current is Ok(s) && s.rows == 1 && s.inSync && s.generated.isSome()
+		let _ <- PackageIndex("acme/money").setYanked("1.0.0", true)
+		let moved <- catalogueStatus.GET("/_/status/catalogue") by Visitor
+		expect moved is Ok(s) && !s.inSync
+	}
+
+	case "a row's name comes from its key, never from the row, and a key that is no package's is skipped" {
+		let body = (name: String) => renderRow(CatalogueRow {
+			row: 1,
+			name: name,
+			latest: Some("1.0.0"),
+			versions: 1,
+			yanked: 0,
+			withdrawn: 0,
+			allYanked: false,
+		})
+		// A row that claims another package's name is listed under its own key's.
+		let _ <- Store.put("_/catalogue/acme/money", Bytes.fromUtf8(body("evil/impostor")))
+		// A key that isn't an organisation and a package is no row.
+		let _ <- Store.put("_/catalogue/Acme/money", Bytes.fromUtf8(body("acme/upper")))
+		let _ <- Store.put("_/catalogue/acme", Bytes.fromUtf8(body("acme/short")))
+		let _ <- Store.put("_/catalogue/acme/money/extra", Bytes.fromUtf8(body("acme/long")))
+		let _ <- CatalogueWriter(MarkerWriter).ready()
+		let done <- Catalogue(CatalogueKey).sync()
+		expect done == Wrote(1)
+		let served <- Store.get("_/served/catalogue.json")
+		let text = served.andThen((b) => b.decodeUtf8()).getOrElse("")
+		expect text.contains("\"name\":\"acme/money\"")
+		expect !text.contains("impostor")
+		expect !text.contains("upper")
+		expect !text.contains("short")
+		expect !text.contains("long")
+		// And a blocked organisation is judged by the key's organisation, not the row's.
+		let _ <- CatalogueWriter("acme").marker(true)
+		let blocked <- Catalogue(CatalogueKey).sync()
+		expect blocked == Wrote(0)
+	}
+}

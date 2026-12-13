@@ -9,6 +9,14 @@
 # `config.json`, `<org>/<package>`, `_/dl/sha256/<hex>`. Dot-directories (a
 # `.git` checkout, say) are skipped.
 #
+# A directory holding a file under `_/catalogue/`, `_/served/` or `_/meta/` is
+# refused: those are the service's own objects (the package catalogue's rows,
+# its markers and its document, and the publish records), and nothing can seed
+# one. A seeded package never passes through the service's `PackageIndex`, so it
+# has no catalogue row until an operator runs the backfill, which this script
+# says when it is done (`POST /_/operator/catalogue/backfill`, README,
+# "Catalogue").
+#
 #   seed.sh <registry-dir> --bucket <name>                       # a real bucket
 #   seed.sh <registry-dir> --bucket <name> --local --persist-to <dir>
 #                                                                # `bynk dev`'s local bucket
@@ -37,6 +45,15 @@ done
 
 # `WRANGLER` may be a command with arguments (`npx -y wrangler@4`).
 read -r -a wrangler <<< "${WRANGLER:-wrangler}"
+# Refuse before writing anything, so a refused directory leaves the bucket as it was.
+while IFS= read -r -d '' file; do
+  key="${file#"$dir"/}"
+  case "$key" in
+    _/catalogue/*|_/served/*|_/meta/*)
+      echo "seed.sh: \`$key\` is the service's own object (the catalogue's or a publish record): a seed carries only config.json, packages and _/dl/, and nothing can seed a row, a marker or a record" >&2
+      exit 1 ;;
+  esac
+done < <(find "$dir" -mindepth 1 -name '.*' -prune -o -type f -print0 | sort -z)
 count=0
 while IFS= read -r -d '' file; do
   key="${file#"$dir"/}"
@@ -45,3 +62,4 @@ while IFS= read -r -d '' file; do
 done < <(find "$dir" -mindepth 1 -name '.*' -prune -o -type f -print0 | sort -z)
 [[ $count -gt 0 ]] || { echo "seed.sh: \`$dir\` has no files to seed" >&2; exit 1; }
 echo "seed.sh: seeded $count object(s) into \`$bucket\`"
+echo "seed.sh: a seeded package has no catalogue row until the backfill runs: POST /_/operator/catalogue/backfill (README, \"Catalogue\")"

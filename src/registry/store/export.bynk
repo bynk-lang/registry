@@ -8,7 +8,8 @@ uses registry.paths
 consumes bynk.cloudflare { R2, R2Put, R2Condition }
 
 ---
-The backup bucket: a copy of the store bucket's keys, plus `agents/packages/`
+The backup bucket: a copy of the store bucket's keys (not the derived
+`_/catalogue/` and `_/served/` objects, which a restore rebuilds), plus `agents/packages/`
 (each `PackageIndex`'s lines) and `agents/orgs/` (each organisation's state).
 ---
 capability Backup = R2
@@ -251,7 +252,12 @@ provides Exporter = BucketExporter given Store, Backup, IndexFiles {
 			},
 			Bucket(cursor) => {
 				let page <- Store.list(None, cursor)
-				let results <- page.keys.traverseAll((o) => {
+				// The catalogue's rows, markers and document are derived from the
+				// index files and the organisations, and a restore rebuilds them
+				// (the backfill): they are not backed up (catalogue design,
+				// section 9).
+				let wanted = page.keys.filter((o) => !isDerivedKey(o.key))
+				let results <- wanted.traverseAll((o) => {
 					let held <- Backup.head(o.key)
 					// A copy records its source's etag: unchanged since, it isn't copied again.
 					let same = held
@@ -310,7 +316,7 @@ provides Exporter = BucketExporter given Store, Backup, IndexFiles {
 					},
 				})
 				let _ <- ExportRun(ExportRunKey).advance(afterPage(page.cursor), counted)
-				Effect.pure(Copied(page.keys.length()))
+				Effect.pure(Copied(wanted.length()))
 			},
 			Organisations(offset) => {
 				let names <- Directory(DirectoryKey).list()
