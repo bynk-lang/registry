@@ -1,0 +1,347 @@
+// GitHub (first-party registry R3, #2363): the OAuth device flow people sign
+// in with, the user and repository lookups, and `Claimants`, who an
+// organisation is claimed for.
+context registry.store
+
+consumes bynk { Secrets, Fetch, Request, Method }
+
+---
+A device authorisation GitHub started: the code a person enters at
+`verificationUri`, how often to poll (seconds), how long it lasts (seconds),
+and the opaque `poll` value (GitHub's `device_code`) the client polls with.
+---
+type DeviceStart = {
+	poll: String,
+	userCode: String,
+	verificationUri: String,
+	interval: Int,
+	expiresIn: Int,
+}
+
+---
+One poll of a device authorisation.
+---
+type PollOutcome =
+	| SignedInAs(user: GitHubUser)
+	| Pending
+	| SlowDown(interval: Int)
+	| Expired
+	| Denied
+	| GitHubFailed(why: String)
+
+---
+GitHub's answers, as much of them as the registry reads.
+---
+type DeviceCodeAnswer = {
+	device_code: String,
+	user_code: String,
+	verification_uri: String,
+	interval: Int,
+	expires_in: Int,
+}
+
+type TokenAnswer = {
+	access_token: Option[String],
+	error: Option[String],
+	interval: Option[Int],
+}
+
+type UserAnswer = {
+	id: Int,
+	login: String,
+}
+
+---
+GitHub's OAuth device flow and user lookups (track §5, R3 decision A). The
+registry's OAuth app is public: its `GITHUB_CLIENT_ID` is the only setting it
+needs, and no client secret exists. `GITHUB_BASE` and `GITHUB_API_BASE`
+default to github.com and api.github.com, and point at a fake in tests.
+---
+capability GitHub {
+	fn start() -> Effect[Result[DeviceStart, String]]
+	---
+	One request to GitHub's token endpoint. On success the access token is
+	used once, to ask who it belongs to, and never kept.
+	---
+	fn poll(deviceCode: String) -> Effect[PollOutcome]
+	---
+	A user by login. `Ok(None)` when GitHub has no such user (a `404`, or a
+	login that isn't one); `Err` when GitHub couldn't be asked or wouldn't
+	answer, so an outage isn't reported as a mistake in the request.
+	---
+	fn lookup(login: String) -> Effect[Result[Option[GitHubUser], String]]
+	---
+	A repository by `owner/name`: GitHub's numeric id (as a string, as Actions
+	tokens carry it) and its canonical name. `Ok(None)` when there's none;
+	`Err` when GitHub couldn't be asked or wouldn't answer, as for `lookup`.
+	---
+	fn repository(fullName: String) -> Effect[Result[Option[RepositoryInfo], String]]
+}
+
+---
+A GitHub repository: its stable numeric id, as a string, and its name.
+---
+type RepositoryInfo = {
+	id: String,
+	fullName: String,
+}
+
+type RepositoryAnswer = {
+	id: Int,
+	full_name: String,
+}
+
+provides GitHub = DeviceFlow given Secrets, Fetch {
+	fn start() -> Effect[Result[DeviceStart, String]] {
+		let clientId <- Secrets.get("GITHUB_CLIENT_ID")
+		let base <- Secrets.get("GITHUB_BASE")
+		let Some(id) = clientId else { Effect.pure(Err("GITHUB_CLIENT_ID isn't set")) }
+		let sent <- Fetch.send(Request {
+			method: Post,
+			url: base
+				.map((b) => b.reveal())
+				.getOrElse("https://github.com")
+				.concat("/login/device/code"),
+			contentType: Some("application/x-www-form-urlencoded"),
+			authorization: None,
+			headers: githubHeaders("application/json"),
+			body: Some("client_id=".concat(id.reveal())),
+		})
+		let Ok(r) = sent else { Effect.pure(Err("GitHub couldn't be reached")) }
+		if r.status != 200 {
+			Effect.pure(Err("GitHub refused to start a sign-in (\(r.status))"))
+		} else {
+			let Ok(a) = Json.decode[DeviceCodeAnswer](r.body) else {
+				Effect.pure(Err("GitHub's answer couldn't be read"))
+			}
+			Effect.pure(Ok(DeviceStart {
+				poll: a.device_code,
+				userCode: a.user_code,
+				verificationUri: a.verification_uri,
+				interval: a.interval,
+				expiresIn: a.expires_in,
+			}))
+		}
+	}
+
+	fn poll(deviceCode: String) -> Effect[PollOutcome] {
+		let clientId <- Secrets.get("GITHUB_CLIENT_ID")
+		let base <- Secrets.get("GITHUB_BASE")
+		let api <- Secrets.get("GITHUB_API_BASE")
+		let Some(id) = clientId else { Effect.pure(GitHubFailed("GITHUB_CLIENT_ID isn't set")) }
+		if !isFormSafe(deviceCode) {
+			Effect.pure(Expired)
+		} else {
+			let sent <- Fetch.send(Request {
+				method: Post,
+				url: base
+					.map((b) => b.reveal())
+					.getOrElse("https://github.com")
+					.concat("/login/oauth/access_token"),
+				contentType: Some("application/x-www-form-urlencoded"),
+				authorization: None,
+				headers: githubHeaders("application/json"),
+				body: Some("client_id="
+					.concat(id.reveal())
+					.concat("&device_code=")
+					.concat(deviceCode)
+					.concat("&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code")),
+			})
+			let Ok(r) = sent else { Effect.pure(GitHubFailed("GitHub couldn't be reached")) }
+			let Ok(a) = Json.decode[TokenAnswer](r.body) else {
+				Effect.pure(GitHubFailed("GitHub's answer couldn't be read"))
+			}
+			let Some(token) = a.access_token else {
+				Effect.pure(match a.error.getOrElse("") {
+					"authorization_pending" => Pending,
+					"slow_down" => SlowDown(a.interval.getOrElse(10)),
+					"expired_token" => Expired,
+					"access_denied" => Denied,
+					other => GitHubFailed("GitHub refused the sign-in (\(other))"),
+				})
+			}
+			let who <- Fetch.send(Request {
+				method: Get,
+				url: api.map((b) => b.reveal()).getOrElse("https://api.github.com").concat("/user"),
+				contentType: None,
+				// The device-flow access token is plain text from GitHub's answer, not
+				// a `Secret`, so it has no `Authorization` form (ADR 1046): it goes in
+				// the headers instead.
+				authorization: None,
+				headers: githubHeaders("application/vnd.github+json").insert(
+					"authorization",
+					"Bearer ".concat(token)
+				),
+				body: None,
+			})
+			let Ok(u) = who else { Effect.pure(GitHubFailed("GitHub couldn't be reached")) }
+			if u.status != 200 {
+				Effect.pure(GitHubFailed("GitHub wouldn't say who signed in (\(u.status))"))
+			} else {
+				let Ok(user) = Json.decode[UserAnswer](u.body) else {
+					Effect.pure(GitHubFailed("GitHub's answer couldn't be read"))
+				}
+				Effect.pure(SignedInAs(GitHubUser { id: user.id, login: user.login }))
+			}
+		}
+	}
+
+	fn lookup(login: String) -> Effect[Result[Option[GitHubUser], String]] {
+		let api <- Secrets.get("GITHUB_API_BASE")
+		let token <- Secrets.get("GITHUB_API_TOKEN")
+		if !isGitHubLogin(login) {
+			Effect.pure(Ok(None))
+		} else {
+			let sent <- Fetch.send(Request {
+				method: Get,
+				url: api
+					.map((a) => a.reveal())
+					.getOrElse("https://api.github.com")
+					.concat("/users/")
+					.concat(login),
+				contentType: None,
+				authorization: token.map((t) => t.bearer()),
+				headers: githubHeaders("application/vnd.github+json"),
+				body: None,
+			})
+			// Only a `404` is "no such user"; any other failure is GitHub's.
+			let Ok(r) = sent else { Effect.pure(Err("GitHub couldn't be reached")) }
+			if r.status == 404 {
+				Effect.pure(Ok(None))
+			} else {
+				if r.status != 200 {
+					Effect.pure(Err("GitHub couldn't look up `\(login)` (\(r.status))"))
+				} else {
+					let Ok(user) = Json.decode[UserAnswer](r.body) else {
+						Effect.pure(Err("GitHub's answer couldn't be read"))
+					}
+					Effect.pure(Ok(Some(GitHubUser { id: user.id, login: user.login })))
+				}
+			}
+		}
+	}
+
+	fn repository(fullName: String) -> Effect[Result[Option[RepositoryInfo], String]] {
+		let api <- Secrets.get("GITHUB_API_BASE")
+		let token <- Secrets.get("GITHUB_API_TOKEN")
+		let parts = fullName.split("/")
+		if parts.length() != 2 || !parts.all((p) => isGitHubName(p)) {
+			Effect.pure(Ok(None))
+		} else {
+			let sent <- Fetch.send(Request {
+				method: Get,
+				url: api
+					.map((a) => a.reveal())
+					.getOrElse("https://api.github.com")
+					.concat("/repos/")
+					.concat(fullName),
+				contentType: None,
+				authorization: token.map((t) => t.bearer()),
+				headers: githubHeaders("application/vnd.github+json"),
+				body: None,
+			})
+			// Only a `404` is "no such repository"; any other failure is GitHub's.
+			let Ok(r) = sent else { Effect.pure(Err("GitHub couldn't be reached")) }
+			if r.status == 404 {
+				Effect.pure(Ok(None))
+			} else {
+				if r.status != 200 {
+					Effect.pure(Err("GitHub couldn't look up `\(fullName)` (\(r.status))"))
+				} else {
+					let Ok(repo) = Json.decode[RepositoryAnswer](r.body) else {
+						Effect.pure(Err("GitHub's answer couldn't be read"))
+					}
+					Effect.pure(Ok(Some(RepositoryInfo {
+						id: repo.id.toString(),
+						fullName: repo.full_name,
+					})))
+				}
+			}
+		}
+	}
+}
+
+---
+The headers every GitHub request carries: what it accepts, and the
+`User-Agent` GitHub's API requires.
+---
+fn githubHeaders(accept: String) -> Map[String, String] {
+	let none: Map[String, String] = Map.empty()
+	none.insert("accept", accept).insert("user-agent", "bynk-registry")
+}
+
+---
+A GitHub login: letters, digits and single hyphens, at most 39 characters.
+Checked before it goes into a URL.
+---
+fn isGitHubLogin(s: String) -> Bool {
+	s != ""
+		&& s.length() <= 39
+		&& s
+			.chars()
+			.all((c) => "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-".contains(
+				c
+			))
+}
+
+---
+A GitHub owner or repository name: letters, digits, `-`, `_` and `.`, at most
+100 characters, and not `.` or `..`. Checked before it goes into a URL.
+---
+fn isGitHubName(s: String) -> Bool {
+	s != ""
+		&& s != "."
+		&& s != ".."
+		&& s.length() <= 100
+		&& s
+			.chars()
+			.all(
+				(c) => "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.".contains(
+					c
+				)
+			)
+}
+
+---
+A value safe to put in a form body unescaped: GitHub's device codes are
+hexadecimal, and anything else is refused rather than escaped.
+---
+fn isFormSafe(s: String) -> Bool {
+	s != ""
+		&& s.length() <= 100
+		&& s
+			.chars()
+			.all((c) => "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_".contains(
+				c
+			))
+}
+
+---
+Who an organisation is claimed for: the signed-in person, or, for an
+operator, the GitHub user it names.
+---
+capability Claimants {
+	---
+	`Ok(None)` when an operator names no one GitHub knows; `Err` when GitHub
+	couldn't be asked.
+	---
+	fn claimantOf(
+		who: Principal,
+		owner: Option[String]
+	) -> Effect[Result[Option[GitHubUser], String]]
+}
+
+provides Claimants = GitHubClaimants given GitHub {
+	fn claimantOf(
+		who: Principal,
+		owner: Option[String]
+	) -> Effect[Result[Option[GitHubUser], String]] {
+		match who {
+			Person(u) => Effect.pure(Ok(Some(u))),
+			Operator => match owner {
+				None => Effect.pure(Ok(None)),
+				Some(login) => GitHub.lookup(login),
+			},
+		}
+	}
+}
