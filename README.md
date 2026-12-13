@@ -74,15 +74,15 @@ service is seen there before it is released.
 | `design/` | Design documents; Settled ones record what was decided and when |
 | `tests/` | Unit tests: the key rules, and the read paths against a stubbed bucket |
 | `seed/seed.sh` | Upload a `bynk registry` directory into the bucket |
-| `scripts/check-read-path.sh` | The read path end to end, and its caching headers, as CI runs it. It also states what an upgrade does to archives the older tree stored under `dl/`: nothing, they are left unserved (#49) |
-| `scripts/check-publish.sh` | The publish API end to end, as CI runs it. It also checks the people's index and its rebuild, and states what an upgrade does to archives the older tree stored under `dl/`: nothing, they are left unserved (#49) |
+| `scripts/check-read-path.sh` | The read path end to end, and its caching headers, as CI runs it |
+| `scripts/check-publish.sh` | The publish API end to end, as CI runs it |
 | `scripts/check-publication.sh` | The publication rule end to end, as CI runs it |
 | `scripts/check-accounts.sh` | Accounts end to end, against `scripts/fake-github.py`, as CI runs it |
 | `scripts/check-trusted.sh` | Trusted publishing end to end, against `scripts/fake-oidc.mjs`, as CI runs it |
 | `scripts/check-limits.sh` | The rate limits and the quota end to end, as CI runs it |
 | `scripts/check-export.sh` | The export and a restore drill end to end, as CI runs it |
 | `scripts/check-withdraw.sh` | A takedown and an organisation restore end to end, as CI runs it |
-| `scripts/check-upgrade.sh` | Stored state across an upgrade: the base branch's tree writes accounts, tokens and a trusted publisher, and this tree reads them through its `migrate from` steps, as CI runs it |
+| `scripts/check-upgrade.sh` | Stored state across an upgrade: the base branch's tree writes accounts, tokens and a trusted publisher, and this tree reads them through its `migrate from` steps, as CI runs it. It also checks the people's index and its rebuild, and states what an upgrade does to archives the older tree stored under `dl/`: nothing, they are left unserved (#49) |
 | `scripts/check-deploy-lock.sh`, `scripts/test-check-deploy-lock.sh` | The deploy workflow's first check, and its tests: `bynk.deploy.lock` records the environment's rate limiters, which CI can't allocate |
 | `scripts/deploy-guard.sh`, `scripts/test-deploy-guard.sh` | The deploy workflow's ref guard, and its tests |
 | `scripts/install-release.sh` | Installs a release's `bynk` and admission module for a deploy, checked against its `SHA256SUMS` |
@@ -106,7 +106,7 @@ API (`/_/api/…`), the account API (`/_/account/…`), and the operator and sta
 routes (`/_/operator/…`, `/_/status/…`). An organisation name starts with a
 letter, so none can be `_`, and no route will ever need a name reserved against
 organisations: `account`, `api` and `dl` are ordinary organisations. The old
-root-level paths (`/account/…`, `/api/…`, `/dl/…`, `/_/operator/…`,
+root-level paths (`/account/…`, `/api/…`, `/dl/…`, `/_operator/…`,
 `/_status/…`) are not aliases: each answers what any unknown path does, the
 files service's `404`.
 
@@ -722,11 +722,30 @@ its relative path. It carries no keys: the directory arrives signed.
 **Moving an existing registry to `/_/` (#49).** The deploy that moved every
 route under `/_/` and a `config.json` saying `"dl": "_/dl"` and
 `"api": "_/api"` must ship together, staging first: the clients resolve both
-against `config.json`'s own URL, and need no change. An archive stored under
-`dl/` by an older deploy is not moved by the upgrade, and the service serves it
-at neither `/dl/` nor `/_/dl/`; copy it to `_/dl/` before the deploy if there is
-one (the production bucket holds none, as no organisation has been claimed).
-`scripts/check-upgrade.sh` proves this.
+against `config.json`'s own URL, and need no change. The upgrade does not move
+an archive stored under `dl/` by an older deploy: the service serves it at
+neither `/dl/` nor `/_/dl/`, and the read checks fail on a registry whose
+probe package is still there. `go-live.sh` adds that package for production
+(`bynk-probe/hello`, with `registry add`), so **production has an archive under
+`dl/` if `go-live.sh` has run for it**; staging's archives are the conformance
+publishes of earlier deploys, held only in its bucket, and each deploy
+publishes fresh ones. Before the deploy:
+
+1. Production: in its registry directory (`~/.bynk-registry/production/reg`),
+   `mkdir -p _ && mv dl _/dl`, so that no archive is left under `dl/`
+   (`go-live.sh` refuses a directory that still has one), then rerun
+   `go-live.sh production --only keys`, which sets `"dl": "_/dl"` and
+   `"api": "_/api"` in `config.json`. Seed the directory again (`--only seed`):
+   the probe archive is uploaded under `_/dl/`. Staging: rerun
+   `go-live.sh staging --only keys,seed`, which sets `config.json` the same way.
+2. Delete the old objects under `dl/` (`wrangler r2 object delete
+   <bucket>/dl/sha256/<hex> --remote`): they stay in the bucket, unserved.
+3. Purge the edge's copies of the old archive URLs (`/dl/sha256/<hex>`), or
+   the zone's cache once: they are held for a year (`immutable`), and would
+   otherwise outlive a takedown, which purges only the new path.
+
+`scripts/check-upgrade.sh` proves the behaviour above: the older tree's archive
+is served at neither path after the upgrade.
 
 ## Running it locally
 

@@ -122,9 +122,10 @@ ann="$(sign_in)"
 bob="$(sign_in)"
 echo "check-accounts: ann and bob signed in through the device flow"
 
-# 4b. Who am I (#33). `GET /_/account/me` is two segments, as is the files
-# service's `GET /:org/:package`; the literal route must win, so a refusal here
-# has the account service's body, not the files service's empty 404.
+# 4b. Who am I (#33). A refusal of `GET /_/account/me` has the account
+# service's body, not the files service's empty 404. (Under `/_/` it has three
+# segments and can't be mistaken for `GET /:org/:package`; the old
+# `/account/me` is checked below to be that route's 404.)
 me="$(expect 200 GET /_/account/me "$ann")"
 python3 - "$me" "$ann" <<'PY' || fail "/_/account/me is wrong: $me"
 import json, sys, time
@@ -214,10 +215,9 @@ view="$(expect 200 GET "/_/account/orgs/$org" "$bob")"
 python3 -c 'import json,sys; v=json.loads(sys.argv[1]); assert [m["login"] for m in v["members"]] == ["ann","bob"], v; assert len(v["tokens"]) == 1, v' "$view" ||
   fail "the organisation's view is wrong: $view"
 
-# 6b. The list of a person's organisations (#34). `/_/account/orgs` is two
-# segments, as is the files service's `/:org/:package`: a refusal must be the
-# account service's, not an empty 404. It sits beside `/_/account/orgs/<org>`,
-# which keeps its meaning.
+# 6b. The list of a person's organisations (#34). A refusal of
+# `/_/account/orgs` must be the account service's, not an empty 404. It sits
+# beside `/_/account/orgs/<org>`, which keeps its meaning.
 [[ "$(listing "$ann")" == "$org:owner:false,someone-else:owner:false" ]] || fail "ann's organisations are $(listing "$ann")"
 [[ "$(listing "$bob")" == "$org:member:false" ]] || fail "bob's organisations are $(listing "$bob")"
 for token in - "$operator" bynka_ "bynka_$(printf 'f%.0s' $(seq 64))" "bynk_$(printf 'f%.0s' $(seq 64))"; do

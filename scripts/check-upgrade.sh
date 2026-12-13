@@ -13,10 +13,10 @@
 # tree is the old layout, the check also states and proves what an upgrade does
 # to the archives it stored under `dl/`: nothing. The upgrade doesn't move them,
 # so this tree doesn't serve them, at `dl/` or at `_/dl/`. They stay in the
-# bucket, orphaned, until an operator copies them to `_/dl/` (the production
-# registry holds none: no organisation has been claimed). There is no migration
-# on purpose; the check keeps that honest, and fails if it ever changes
-# silently.
+# bucket, orphaned, until an operator moves them to `_/dl/` (README, "Moving an
+# existing registry": `go-live.sh` adds a probe package to production, so
+# production has one if it has run). There is no migration on purpose; the
+# check keeps that honest, and fails if it ever changes silently.
 #
 #   BYNK=<path to bynk> scripts/check-upgrade.sh [<git ref of the older tree>]
 #
