@@ -1,6 +1,8 @@
 # GitHub web sign-in with a cookie session (#35)
 
-**Status: Proposed.** 13 December 2026. Refs #35, #36. Design only: no service code.
+**Status: Settled.** Decided (13 December 2026). Refs #35, #36. Design only: no service code.
+The maintainer accepted every recommendation below; the section that was "OPEN QUESTIONS"
+now records each decision and its reason, with the options kept briefly as history.
 
 The web UI (production `https://packages.bynk-lang.dev`) signs people in with
 GitHub's redirect flow and keeps them signed in with a cookie. The device flow
@@ -13,6 +15,9 @@ and its 30-day `bynka_…` bearer stay as they are for the CLI.
   24 hours, sliding by re-issue, with an absolute cap of about 30 days.
 - CORS with credentials and exact origins is done (#41, `AppOrigins`).
 - Operator tokens get `401` on the person routes (`/account/me`, `/account/orgs`).
+- #49 is adopted: every non-protocol route moves under `/_/`, so the account API becomes
+  `/_/account/...`. The route paths in this document are the pre-#49 ones; #49's own PR
+  updates them, so read each `/account/...` here as `/_/account/...` once it lands.
 - **This reverses track §5 R3 decision A** ("the OAuth app is public … no client secret
   exists": `github.bynk`'s doc comment and the README's "The GitHub OAuth app"). A
   client secret, `GITHUB_CLIENT_SECRET`, now exists for the web flow; the device flow
@@ -111,71 +116,58 @@ additive and empty at first. `bynk.schema.lock` gains them in slice 2, and
 `check-upgrade.sh` gets a check that the base tree's accounts, tokens and sessions
 still read and that the new agents start empty.
 
-## OPEN QUESTIONS (for the maintainer)
+## Decisions on the open questions (13 December 2026)
 
-1. **Is `SignedCookie`'s built-in check enough, or do we add #41's deferred custom
-   header?** (a) Built-in only. (b) Built-in plus a required custom header on every
-   cookie request. **Recommend (a).** The check already requires an exact credentialed
-   `Origin` (or `same-origin`) on every unsafe method, refuses `null`, and a sibling
-   subdomain not in `APP_ORIGINS` gets `403`. A header adds a preflight but no
-   protection a browser without fetch metadata would not already get from `Origin`.
-   Its cost is a second rule every client must honour. The #35 comment predates the
-   seam. The gaps it leaves are the two `GET` routes, which change nothing but
-   plant a state cookie, and `state` covers the callback.
-2. **Cookie attributes and the API host.** (a) Keep the API on a sibling host, host-only
-   `__Host-session`, `Lax`, `credentials: "include"`. (b) A UI-side proxy. (c) `Strict`.
-   **Recommend (a).** Same-site makes the cookie first-party, and a proxy brings back
-   #35's option-4 problem: every call arrives from the UI Worker, so one 60-a-minute
-   budget is shared by everyone. `Strict` gains nothing, as only unsafe methods matter.
-   Consequence: **a UI on `localhost` against the staging registry is cross-site, so
-   it can't use the cookie**; it uses the device flow, or runs against `bynk dev`
-   (`http://localhost:8787` is same-site with `:5173`, but `Secure` cookies on plain
-   `http` need checking per browser: slice 2 verifies, and Safari may not).
-3. **Where the absolute cap lives.** The handler can't see a cookie's age, and
-   `revokeAll` is per identity. (a) A per-person `signedInAt` in `WebAccount`,
-   reset by any new GitHub sign-in. (b) Put the sign-in time in the identity
-   (`<id>.<epoch>`), which makes the cap per session but breaks `revokeAll`. (c) Ask
-   `bynk-lang/bynk` for an absolute-lifetime option and wait. **Recommend (a)** now,
-   and file (c) as a follow-up. Weakness: signing in on a second device restarts the
-   cap for a cookie someone stole earlier. "Sign out everywhere" is the answer.
-4. **How the session slides.** (a) An explicit `POST /account/session/renew`, which
-   the UI calls on activity at most every 30 minutes, throttled to one per **five**
-   minutes per person (else `{"renewed": false, "retryAfter": <seconds>}`, and the UI
-   retries then). The throttle is per person because the handler can't see a session
-   id, so the guarantee is: a device is refused only when another renewed within the
-   last five minutes, and it retries after `retryAfter`, so 24 hours cannot pass with
-   every attempt refused. At most 288 live sessions a day per person. The old session
-   is **not** ended, so two tabs never log each other out, and it lapses within 24 hours. (b) Re-issue on
-   every request. **Recommend (a).** (b) would add a session record per request and, if
-   it ended the old one, log out a tab whose parallel request still carries it.
-5. **Post-login target.** (a) `APP_HOME` plus a validated path (above). (b) `APP_HOME`
-   only. (c) A request-supplied origin chosen from `AppOrigins`. **Recommend (a).** (c)
-   suits `localhost` UIs but Q2 shows they can't hold the cookie anyway.
-6. **Already signed in at `/account/login/github`.** (a) Redirect to `APP_HOME`, no GitHub
-   round trip. (b) Run the flow again. **Recommend (a).** Switching account means signing
-   out first.
-7. **Should "sign out everywhere" also end CLI tokens?** `Session` is keyed by token
-   digest, so it can't be listed per person. (a) No: web sessions only. (b) Add a
-   per-person index agent. **Recommend (a)**, and say so in the README; (b) is its own issue.
-8. **Where the two HMAC keys come from.** (a) `go-live.sh` generates `WEB_SESSION_KEY`
-   and `LOGIN_STATE_KEY` once (32 random bytes, base64url, as tokens are) into
-   `~/.bynk-registry/<env>` (mode 0700), writes them into the deploy's secrets file and
-   into the GitHub environment as `REGISTRY_WEB_SESSION_KEY` and
-   `REGISTRY_LOGIN_STATE_KEY`, which the deploy workflow passes as `WEB_SESSION_KEY` and
-   `LOGIN_STATE_KEY`. A `--force` rerun then writes the same values back and signs nobody
-   out. (b) Leave them to `bynk deploy`, which mints an unset key; but go-live's
-   `--force` would replace it on every rerun and sign everyone out. **Recommend (a).**
-   Never in git (E3). A deliberate rotation: move the old value to `WEB_SESSION_KEY_PREV`
-   (verification only, chosen by the cookie's `kid`), set a new `WEB_SESSION_KEY`, deploy,
-   and drop `_PREV` after 24 hours (30 days for a full cap). Both rows join the README's
-   Secrets table in slice 1.
-9. **Pre-renewal cookies outliving sign-out.** (a) Accept: sign-out ends the current
-   session; older ones lapse within 24 hours. (b) Sign-out calls `Web.revokeAll(id)`, which
-   also signs out every other device. (c) Renewal ends the old session (`Web.expire()`),
-   so a parallel request still carrying it is refused and a tab can be logged out.
-   **Recommend (a)**, with "sign out everywhere" for a suspected theft. (b) is the cheap
-   way to close the window if the maintainer prefers it, at the price of surprising
-   people with several devices. Either way a replay test pins the choice.
+1. **Built-in cross-site check only, no custom header (a).** It already requires an exact
+   credentialed `Origin` (or `same-origin`) on every unsafe method and refuses `null`; a
+   sibling subdomain not in `APP_ORIGINS` gets `401` through the `Visitor` arm. A header
+   would add a rule every client must honour for no extra protection. The two `GET`
+   routes change nothing but plant a state cookie, and `state` covers the callback.
+   *Options:* (b) built-in plus a required custom header.
+2. **The API stays on a sibling host with a host-only `__Host-session`, `Lax`,
+   `credentials: "include"` (a).** Same-site makes the cookie first-party; a UI proxy
+   would put every call behind one 60-a-minute budget; `Strict` gains nothing. A UI on
+   `localhost` against staging is cross-site and can't use the cookie: it uses the
+   device flow, or `bynk dev` (`:8787` is same-site with `:5173`, but `Secure` cookies on
+   plain `http` need checking per browser; slice 2 verifies, and Safari may not).
+   *Options:* (b) a UI-side proxy; (c) `Strict`.
+3. **The absolute cap is a per-person `signedInAt` in `WebAccount` (a).** The handler can't
+   see a cookie's age and `revokeAll` is per identity. Weakness: a second device's sign-in
+   restarts the cap for a cookie stolen earlier; "sign out everywhere" is the answer. A
+   follow-up asks `bynk-lang/bynk` for an absolute-lifetime option. *Options:* (b) the
+   sign-in time in the identity, which breaks `revokeAll`; (c) wait for the toolchain.
+4. **An explicit `POST /account/session/renew` slides the session (a).** The UI calls it on
+   activity at most every 30 minutes; the server allows one per **five** minutes per person
+   (else `{"renewed": false, "retryAfter": <seconds>}`, and the UI retries then). The
+   throttle is per person because the handler can't see a session id, so a device is
+   refused only when another renewed in the last five minutes and retries after
+   `retryAfter`: 24 hours can't pass with every attempt refused. At most 288 live
+   sessions a day per person. The old session is not ended, so two tabs never log each
+   other out. *Options:* (b) re-issue on every request, which adds a session record per
+   request.
+5. **Post-login target: `APP_HOME` plus a validated path (a).** `localhost` UIs can't hold
+   the cookie anyway (Q2). *Options:* (b) `APP_HOME` only; (c) a request-supplied origin
+   chosen from `AppOrigins`.
+6. **Already signed in at `/account/login/github`: redirect to `APP_HOME` (a).** No GitHub
+   round trip; switching account means signing out first. *Options:* (b) run the flow again.
+7. **"Sign out everywhere" ends web sessions only (a).** `Session` is keyed by token digest
+   and can't be listed per person; slice 3's README Accounts text says so. *Options:* (b) a
+   per-person index agent, which would be its own issue.
+8. **`go-live.sh` generates the two HMAC keys once (a).** `WEB_SESSION_KEY` and
+   `LOGIN_STATE_KEY` (32 random bytes, base64url, as tokens are) go into
+   `~/.bynk-registry/<env>` (mode 0700), the deploy's secrets file and the GitHub
+   environment as `REGISTRY_WEB_SESSION_KEY` and `REGISTRY_LOGIN_STATE_KEY`, which the
+   deploy workflow passes under the shorter names. A `--force` rerun writes the same
+   values back and signs nobody out. Never in git (E3). A deliberate rotation: move the
+   old value to `WEB_SESSION_KEY_PREV` (verification only, chosen by the cookie's `kid`),
+   set a new `WEB_SESSION_KEY`, deploy, and drop `_PREV` after 24 hours (30 days for a
+   full cap). Both rows join the README's Secrets table in slice 1. *Options:* (b) leave
+   them to `bynk deploy`, which mints an unset key, but go-live's `--force` would replace it
+   on every rerun and sign everyone out.
+9. **Sign-out ends the current session only (a).** Older, pre-renewal cookies lapse within
+   24 hours; "sign out everywhere" covers a suspected theft; a replay test pins it.
+   *Options:* (b) sign-out calls `Web.revokeAll(id)`, signing out every device; (c) renewal
+   ends the old session, so a parallel request can log a tab out.
 
 ## Operator steps (outside git)
 
