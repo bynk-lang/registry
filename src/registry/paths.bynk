@@ -81,3 +81,73 @@ fn isReserved(org: String) -> Bool {
 			"root",
 		].any((r) => r == org)
 }
+
+---
+Where the catalogue's per-package rows live (catalogue design, section 3): one
+object per package under this prefix, written by `PackageIndex`. Derived from
+the index files and the organisations, so the export skips it and a seed may
+not carry it.
+---
+const CataloguePrefix: String = "_/catalogue/"
+
+---
+Where the assembled catalogue document is kept. It sits outside
+`CataloguePrefix`, so rewriting it never changes the listing that decides
+whether it is current. Derived, like the rows.
+---
+const ServedPrefix: String = "_/served/"
+
+---
+Where the per-version publish records live (#31). Not derived: they are
+projected from `PackageIndex` agent state, so the export copies them.
+---
+const MetaPrefix: String = "_/meta/"
+
+---
+The marker that the catalogue's rows have been backfilled. The document is
+not written, and `GET /_/catalogue.json` is `404`, until it exists.
+---
+const CatalogueReadyKey: String = "_/catalogue/_ready"
+
+---
+The assembled catalogue document, and the metadata keys it carries: the digest
+of the row listing it was built from, and when.
+---
+const CatalogueDocumentKey: String = "_/served/catalogue.json"
+
+const RowsDigest: String = "rows-digest"
+
+const GeneratedAt: String = "generated"
+
+---
+The key of a package's catalogue row, `None` for a malformed name. Built
+through `isOrg` and `isPackage` like `indexKey`: no handler builds one by hand.
+---
+fn catalogueRowKey(org: String, package: String) -> Option[String] {
+	if isOrg(org) && isPackage(package) { Some("_/catalogue/\(org)/\(package)") } else { None }
+}
+
+---
+The key of an organisation's blocked marker, `None` for a malformed name.
+---
+fn blockedMarkerKey(org: String) -> Option[String] {
+	if isOrg(org) { Some("_/catalogue/_blocked/\(org)") } else { None }
+}
+
+---
+Whether `key` is one the service derives and can rebuild (the catalogue's rows
+and markers, and the served document): the export skips these and a seed
+refuses them.
+---
+fn isDerivedKey(key: String) -> Bool {
+	key.startsWith(CataloguePrefix) || key.startsWith(ServedPrefix)
+}
+
+---
+Whether `key` is one of the service's own first-party objects, derived or
+not: a seed refuses these, since a seeded registry directory holds only
+packages, `config.json` and `_/dl/`.
+---
+fn isFirstPartyKey(key: String) -> Bool {
+	isDerivedKey(key) || key.startsWith(MetaPrefix)
+}

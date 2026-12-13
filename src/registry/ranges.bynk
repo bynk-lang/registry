@@ -132,6 +132,22 @@ fn comparePre(a: String, b: String) -> Int {
 	}
 }
 
+---
+Compare two versions by semver precedence: the core numerically, then the
+pre-release tags (`comparePre`). `-1`, `0` or `1`.
+---
+fn compareVersion(a: Version, b: Version) -> Int {
+	if a.major != b.major {
+		sign(a.major - b.major)
+	} else {
+		if a.minor != b.minor {
+			sign(a.minor - b.minor)
+		} else {
+			if a.patch != b.patch { sign(a.patch - b.patch) } else { comparePre(a.pre, b.pre) }
+		}
+	}
+}
+
 fn exact(v: Version, c: Comparator) -> Bool {
 	v.major == c.major
 		&& c.minor.map((m) => v.minor == m).getOrElse(true)

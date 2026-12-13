@@ -1,0 +1,294 @@
+suite registry.store {
+	consumes registry.admission { Line }
+	consumes bynk { Secret, Secrets }
+	consumes bynk.crypto { Crypto }
+
+	// The catalogue's backfill (#30, `POST /_/operator/catalogue/backfill`),
+	// against the in-memory bucket with the operator token table stubbed (every
+	// token digests to `64`). scripts/check-upgrade.sh runs it under `bynk dev`
+	// on a tree an older build published.
+
+	case "a backfill needs an operator token that can operate, and refuses a bad position before touching anything" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"037aeaeaf4bbf26ddabe7256a8294dc52da48d575a1247b5c2598c47de7aebab\",\"organisations\":[],\"can\":[\"withdraw\"]}]"))
+		let start = BackfillPosition {
+			phase: "packages",
+			cursor: "",
+			offset: 0,
+			failures: 0,
+		}
+		let none <- operator.POST(
+			"/_/operator/catalogue/backfill",
+			start,
+			RequestHeaders.of([])
+		) by Visitor
+		expect none is RawError(401, _, _)
+		let wrong <- operator.POST(
+			"/_/operator/catalogue/backfill",
+			start,
+			RequestHeaders.of(["Authorization: Bearer op"])
+		) by Visitor
+		expect wrong is RawError(403, _, _)
+		let stranger <- operator.POST(
+			"/_/operator/catalogue/backfill",
+			start,
+			RequestHeaders.of(["Authorization: Bearer nope"])
+		) by Visitor
+		expect stranger is RawError(401, _, _)
+		// Nothing was written by any refusal.
+		expect Store.put called 0 times
+		expect Store.putWith called 0 times
+	}
+
+	case "a bad position is 400, and writes nothing" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"037aeaeaf4bbf26ddabe7256a8294dc52da48d575a1247b5c2598c47de7aebab\",\"organisations\":[],\"can\":[\"operate\"]}]"))
+		let headers = RequestHeaders.of(["Authorization: Bearer op"])
+		let phase <- operator.POST(
+			"/_/operator/catalogue/backfill",
+			BackfillPosition {
+				phase: "everything",
+				cursor: "",
+				offset: 0,
+				failures: 0,
+			},
+			headers
+		) by Visitor
+		expect phase is RawError(400, _, _)
+		let offset <- operator.POST(
+			"/_/operator/catalogue/backfill",
+			BackfillPosition {
+				phase: "packages",
+				cursor: "",
+				offset: -1,
+				failures: 0,
+			},
+			headers
+		) by Visitor
+		expect offset is RawError(400, _, _)
+		let failures <- operator.POST(
+			"/_/operator/catalogue/backfill",
+			BackfillPosition {
+				phase: "organisations",
+				cursor: "",
+				offset: 0,
+				failures: -1,
+			},
+			headers
+		) by Visitor
+		expect failures is RawError(400, _, _)
+		expect Store.put called 0 times
+	}
+
+	case "a backfill rebuilds the rows of seeded packages and the markers of blocked organisations, marks ready, and assembles" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"037aeaeaf4bbf26ddabe7256a8294dc52da48d575a1247b5c2598c47de7aebab\",\"organisations\":[],\"can\":[\"operate\"]}]"))
+		let sample = (name: String, version: String, yanked: Bool) => Line {
+			name: name,
+			version: version,
+			checksum: "sha256-\(version)",
+			deps: [],
+			npm: [],
+			toolchain: None,
+			yanked: yanked,
+			withdrawn: None,
+			sig: "c2ln",
+		}
+		// Seeded: index files in the bucket that no `PackageIndex` has seen.
+		let _ <- Store.put("config.json", Bytes.fromUtf8("{}"))
+		let _ <- Store.put(
+			"acme/money",
+			Bytes.fromUtf8(renderIndex([
+				sample("acme/money", "1.0.0", true),
+				sample("acme/money", "1.1.0", false),
+			]))
+		)
+		let _ <- Store.put(
+			"evil/pkg",
+			Bytes.fromUtf8(renderIndex([sample("evil/pkg", "1.0.0", false)]))
+		)
+		let ann = GitHubUser {
+			id: 1,
+			login: "ann",
+		}
+		let _ <- Organisation("acme").claim(ann, false, None)
+		let _ <- Organisation("evil").claim(ann, true, None)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Directory(DirectoryKey).add("evil")
+		let headers = RequestHeaders.of(["Authorization: Bearer op"])
+		// Before the backfill: no document.
+		let before <- files.GET("/_/catalogue.json") by Visitor
+		expect before is NotFound
+		let packages <- operator.POST(
+			"/_/operator/catalogue/backfill",
+			BackfillPosition {
+				phase: "packages",
+				cursor: "",
+				offset: 0,
+				failures: 0,
+			},
+			headers
+		) by Visitor
+		expect packages is Ok(a)
+			&& a.refreshed == 2
+			&& a.failures == 0
+			&& !a.done
+			&& !a.ready
+			&& a.next == BackfillPosition {
+				phase: "organisations",
+				cursor: "",
+				offset: 0,
+				failures: 0,
+			}
+		// The rows exist but the catalogue is not ready, so still no document.
+		let early <- files.GET("/_/catalogue.json") by Visitor
+		expect early is NotFound
+		let orgs <- operator.POST(
+			"/_/operator/catalogue/backfill",
+			BackfillPosition {
+				phase: "organisations",
+				cursor: "",
+				offset: 0,
+				failures: 0,
+			},
+			headers
+		) by Visitor
+		expect orgs is Ok(a) && a.done && a.ready && a.markers == 2 && a.failures == 0
+		let served <- files.GET("/_/catalogue.json") by Visitor
+		expect served is Raw(body, ct)
+			&& ct == "application/json"
+			&& body
+				.decodeUtf8()
+				.map(
+					(t) => t.contains("\"count\":1")
+						&& t.contains(
+							"{\"name\":\"acme/money\",\"latest\":\"1.1.0\",\"versions\":2,\"yanked\":1,\"withdrawn\":0,\"allYanked\":false}"
+						)
+						&& !t.contains("evil")
+				) == Some(true)
+		let marker <- Store.head("_/catalogue/_blocked/evil")
+		expect marker.isSome()
+		let clear <- Store.head("_/catalogue/_blocked/acme")
+		expect clear == None
+		// A second run changes nothing: the same document.
+		let before2 <- Store.get("_/served/catalogue.json")
+		let _ <- operator.POST(
+			"/_/operator/catalogue/backfill",
+			BackfillPosition {
+				phase: "packages",
+				cursor: "",
+				offset: 0,
+				failures: 0,
+			},
+			headers
+		) by Visitor
+		let again <- operator.POST(
+			"/_/operator/catalogue/backfill",
+			BackfillPosition {
+				phase: "organisations",
+				cursor: "",
+				offset: 0,
+				failures: 0,
+			},
+			headers
+		) by Visitor
+		expect again is Ok(a) && a.done && a.ready
+		let after2 <- Store.get("_/served/catalogue.json")
+		expect after2 == before2
+	}
+
+	case "a backfill resumes within a page and across pages" {
+		expect afterPackages(
+			"",
+			0,
+			200,
+			450,
+			None,
+			0
+		) == BackfillPosition {
+			phase: "packages",
+			cursor: "",
+			offset: 200,
+			failures: 0,
+		}
+		expect afterPackages(
+			"",
+			400,
+			50,
+			450,
+			None,
+			0
+		) == BackfillPosition {
+			phase: "organisations",
+			cursor: "",
+			offset: 0,
+			failures: 0,
+		}
+		expect afterPackages(
+			"c1",
+			0,
+			3,
+			3,
+			Some("c2"),
+			2
+		) == BackfillPosition {
+			phase: "packages",
+			cursor: "c2",
+			offset: 0,
+			failures: 2,
+		}
+	}
+
+	case "a failed write is counted, and the catalogue is not marked ready" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"037aeaeaf4bbf26ddabe7256a8294dc52da48d575a1247b5c2598c47de7aebab\",\"organisations\":[],\"can\":[\"operate\"]}]"))
+		stub PackageIndex.refresh() faulted
+		let _ <- Store.put(
+			"acme/money",
+			Bytes.fromUtf8(
+				"{\"name\":\"acme/money\",\"version\":\"1.0.0\",\"checksum\":\"sha256-A\",\"deps\":[],\"npm\":[],\"toolchain\":null,\"yanked\":false,\"sig\":\"c2ln\"}\n"
+			)
+		)
+		let headers = RequestHeaders.of(["Authorization: Bearer op"])
+		let packages <- operator.POST(
+			"/_/operator/catalogue/backfill",
+			BackfillPosition {
+				phase: "packages",
+				cursor: "",
+				offset: 0,
+				failures: 0,
+			},
+			headers
+		) by Visitor
+		expect packages is Ok(a) && a.refreshed == 0 && a.failures == 1 && a.next.failures == 1
+		let orgs <- operator.POST(
+			"/_/operator/catalogue/backfill",
+			BackfillPosition {
+				phase: "organisations",
+				cursor: "",
+				offset: 0,
+				failures: 1,
+			},
+			headers
+		) by Visitor
+		expect orgs is Ok(a) && a.done && !a.ready
+		let ready <- Store.head("_/catalogue/_ready")
+		expect ready == None
+		let served <- files.GET("/_/catalogue.json") by Visitor
+		expect served is NotFound
+	}
+
+	case "a package whose index can't be read is a failure, not a row" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"037aeaeaf4bbf26ddabe7256a8294dc52da48d575a1247b5c2598c47de7aebab\",\"organisations\":[],\"can\":[\"operate\"]}]"))
+		let _ <- Store.put("acme/money", Bytes.fromUtf8("not json\n"))
+		let packages <- operator.POST(
+			"/_/operator/catalogue/backfill",
+			BackfillPosition {
+				phase: "packages",
+				cursor: "",
+				offset: 0,
+				failures: 0,
+			},
+			RequestHeaders.of(["Authorization: Bearer op"])
+		) by Visitor
+		expect packages is Ok(a) && a.refreshed == 0 && a.failures == 1
+		let row <- Store.head("_/catalogue/acme/money")
+		expect row == None
+	}
+}

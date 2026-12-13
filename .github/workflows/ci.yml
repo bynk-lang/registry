@@ -73,6 +73,8 @@ jobs:
         run: scripts/check-export.sh
       - name: Takedowns, end to end (an operator withdraws a version, the client and conformance see it; an organisation restored)
         run: scripts/check-withdraw.sh
+      - name: Catalogue, end to end (the backfill, the document and its headers, the minute tick, a refused seed)
+        run: scripts/check-catalogue.sh
       - name: Stored state across the upgrade (the base branch's tree writes it, this one reads it)
         run: scripts/check-upgrade.sh "origin/${{ github.base_ref || 'main' }}"
 

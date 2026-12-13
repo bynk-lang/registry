@@ -94,6 +94,13 @@ for old in _status/export _operator/takedowns api/conformance-fixture/hello acco
   [[ "$(header cache-control "$url/$old")" == no-store ]] || fail "/$old's 404 can be stored"
 done
 [[ "$(header cache-control "$url/_/status/export")" == no-store ]] || fail "/_/status/export can be stored"
+# The catalogue (#30) is derived and never seeded: a seeded registry has none
+# until the backfill (scripts/check-catalogue.sh), and nothing under its prefixes
+# is served by its key, whatever the bucket holds.
+for path in _/catalogue.json _/status/catalogue/x _/catalogue/conformance-fixture/hello _/catalogue/_ready _/served/catalogue.json; do
+  [[ "$(status "$url/$path")" == 404 ]] || fail "/$path isn't 404 on a seeded registry"
+  [[ "$(header cache-control "$url/$path")" == no-store ]] || fail "/$path's 404 can be stored"
+done
 echo "check-read-path: config.json and the index files are cached for 60s, archives for good, and nothing else"
 
 # CORS (#29): any page may read the public paths. The grant is the literal `*`,

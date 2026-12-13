@@ -20,6 +20,91 @@ suite registry.store {
 		}
 	}
 
+	case "every refusal that needs no GitHub answer is made without asking it" {
+		// `Fetch.send` is deliberately not stubbed: a test never reaches the
+		// network, so any GitHub request here fails the case.
+		stub Secrets.get(_) returns None
+		let _ <- Organisation("held").claim(GitHubUser { id: 9, login: "z" }, false, None)
+		let session <- Accounts.signIn(GitHubUser { id: 7, login: "ann" })
+		let bearer = RequestHeaders.of(["Authorization: Bearer ".concat(session.token)])
+		let named <- account.POST(
+			"/_/account/orgs/:org",
+			"ann",
+			ClaimRequest {
+				block: false,
+				owner: Some("ann"),
+			},
+			bearer
+		) by Visitor
+		expect named is RawError(403, body, _) && body == claimsClosed("ann")
+		let digit <- account.POST(
+			"/_/account/orgs/:org",
+			"7zip",
+			ClaimRequest {
+				block: false,
+				owner: None,
+			},
+			bearer
+		) by Visitor
+		expect digit is RawError(400, body, _) && errorOf(body) == "unmappable"
+		let cased <- account.POST(
+			"/_/account/orgs/:org",
+			"Ann",
+			ClaimRequest {
+				block: true,
+				owner: None,
+			},
+			bearer
+		) by Visitor
+		expect cased is RawError(400, body, _) && errorOf(body) == "unmappable"
+		let long <- account.POST(
+			"/_/account/orgs/:org",
+			"a".repeat(40),
+			ClaimRequest {
+				block: false,
+				owner: None,
+			},
+			bearer
+		) by Visitor
+		expect long is RawError(400, body, _) && errorOf(body) == "unmappable"
+		let reserved <- account.POST(
+			"/_/account/orgs/:org",
+			"npm",
+			ClaimRequest {
+				block: false,
+				owner: None,
+			},
+			bearer
+		) by Visitor
+		expect reserved is RawError(403, body, _) && errorOf(body) == "reserved"
+		let taken <- account.POST(
+			"/_/account/orgs/:org",
+			"held",
+			ClaimRequest {
+				block: true,
+				owner: None,
+			},
+			bearer
+		) by Visitor
+		expect taken is RawError(409, body, _) && errorOf(body) == "taken"
+		let none <- account.POST(
+			"/_/account/orgs/:org",
+			"ann",
+			ClaimRequest {
+				block: false,
+				owner: None,
+			},
+			RequestHeaders.empty()
+		) by Visitor
+		expect none is RawError(401, _, _)
+		let held <- GitHubBindings(7).held()
+		expect held == None
+		let index <- Memberships(7).list()
+		expect index == []
+		let directory <- Directory(DirectoryKey).list()
+		expect directory == []
+	}
+
 	case "a login maps to its lower-cased name, and only to a name the manifest admits" {
 		expect nameForLogin("ann") == Some("ann")
 		expect nameForLogin("Ann") == Some("ann")
@@ -142,7 +227,8 @@ suite registry.store {
 			bearer
 		) by Visitor
 		expect blocking is RawError(403, body, _) && body == claimsClosed("acme-held")
-		// A name that differs only by suffix, or by case, isn't the login.
+		// A name that differs only by suffix isn't the login; one that no login
+		// maps to (upper case here) is refused before GitHub is asked.
 		let suffixed <- account.POST(
 			"/_/account/orgs/:org",
 			"ann-sdk",
@@ -162,7 +248,7 @@ suite registry.store {
 			},
 			bearer
 		) by Visitor
-		expect cased is RawError(403, body, _) && body == claimsClosed("Ann")
+		expect cased is RawError(400, body, _) && errorOf(body) == "unmappable"
 		// Naming an owner is an operator's act, even if it names yourself.
 		let named <- account.POST(
 			"/_/account/orgs/:org",
@@ -188,7 +274,6 @@ suite registry.store {
 
 	case "a login that can't be a name is refused as unmappable, and changes nothing" {
 		stub Secrets.get(_) returns None
-		stub Fetch.send(_) returns Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":7,\"login\":\"7zip\"}" })
 		let session <- Accounts.signIn(GitHubUser { id: 7, login: "7zip" })
 		let bearer = RequestHeaders.of(["Authorization: Bearer ".concat(session.token)])
 		let claimed <- account.POST(
@@ -213,7 +298,6 @@ suite registry.store {
 
 	case "a login that maps to a reserved name is refused, and an operator claims it instead" {
 		stub Secrets.get(_) returns None
-		stub Fetch.send(_) returns Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":7,\"login\":\"Cloudflare\"}" })
 		let session <- Accounts.signIn(GitHubUser { id: 7, login: "Cloudflare" })
 		let bearer = RequestHeaders.of(["Authorization: Bearer ".concat(session.token)])
 		let claimed <- account.POST(
@@ -238,7 +322,6 @@ suite registry.store {
 
 	case "a name someone else holds is 409 taken, and reserves nothing" {
 		stub Secrets.get(_) returns None
-		stub Fetch.send(_) returns Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":7,\"login\":\"ann\"}" })
 		let _ <- Organisation("ann").claim(GitHubUser { id: 9, login: "someone" }, false, None)
 		let session <- Accounts.signIn(GitHubUser { id: 7, login: "ann" })
 		let bearer = RequestHeaders.of(["Authorization: Bearer ".concat(session.token)])
@@ -387,10 +470,9 @@ suite registry.store {
 
 	case "a stale session login claims nothing: the login is fetched by id" {
 		stub Secrets.get(_) returns None
-		// The session still says `foo`; GitHub says the account is `bar` now, and
-		// someone else has taken `foo`.
+		// The session still says `foo`; GitHub says the account is `bar` now, so
+		// `foo` is no longer theirs (it may be someone else's on GitHub).
 		stub Fetch.send(_) returns Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":7,\"login\":\"bar\"}" })
-		let _ <- Organisation("foo").claim(GitHubUser { id: 9, login: "foo" }, false, None)
 		let session <- Accounts.signIn(GitHubUser { id: 7, login: "foo" })
 		let bearer = RequestHeaders.of(["Authorization: Bearer ".concat(session.token)])
 		let stale <- account.POST(
@@ -413,8 +495,8 @@ suite registry.store {
 			bearer
 		) by Visitor
 		expect blocking is RawError(403, body, _) && body == claimsClosed("foo")
-		let theirs <- Organisation("foo").view(Operator)
-		expect theirs.map((v) => v.owner.id) == Some(9)
+		let theirs <- Organisation("foo").status(None)
+		expect theirs.claimed == false
 		let held <- GitHubBindings(7).held()
 		expect held == None
 		let index <- Memberships(7).list()

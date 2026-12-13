@@ -411,7 +411,7 @@ suite registry.store {
 				blocked: true,
 			},
 		])
-		// Bob's claim of a taken name is refused (claims are closed to people) and indexes nothing for him.
+		// Bob's claim of a taken name is refused as taken, before GitHub is asked, and indexes nothing for him.
 		let taken <- account.POST(
 			"/_/account/orgs/:org",
 			"acme",
@@ -421,7 +421,7 @@ suite registry.store {
 			},
 			bobHeaders
 		) by Visitor
-		expect taken is RawError(403, _, _)
+		expect taken is RawError(409, _, _)
 		let bobsIndex <- Memberships(2).list()
 		expect bobsIndex == []
 		// Bob can't add himself: the refused add plants no entry in his index.

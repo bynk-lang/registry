@@ -176,11 +176,13 @@ expect 404 GET "/_/account/orgs/$org" "$ann" >/dev/null
 expect 400 POST "/_/account/orgs/$org" "$operator" '{"block":false}' >/dev/null
 expect 201 POST "/_/account/orgs/$org" "$operator" '{"block":false,"owner":"ann"}' >/dev/null
 expect 409 POST "/_/account/orgs/$org" "$operator" '{"block":false,"owner":"bob"}' >/dev/null
-refused_claim "$org" "$bob" '{"block":false}'
+# A name already held is `taken` to a person, before GitHub is asked.
+[[ "$(field "$(expect 409 POST "/_/account/orgs/$org" "$bob" '{"block":false}')" error)" == taken ]] || fail "a person's claim of a held name wasn't taken"
 expect 201 POST /_/account/orgs/someone-else "$operator" '{"block":false,"owner":"ann"}' >/dev/null
 expect 200 PUT "/_/account/orgs/$org/members/bob" "$ann" >/dev/null
 expect 403 PUT "/_/account/orgs/$org/members/cy" "$bob" >/dev/null
-refused_claim npm "$ann" '{"block":false}'
+# A reserved name is `reserved` to a person, before GitHub is asked.
+[[ "$(field "$(expect 403 POST /_/account/orgs/npm "$ann" '{"block":false}')" error)" == reserved ]] || fail "a person's claim of npm wasn't reserved"
 expect 201 POST /_/account/orgs/npm "$operator" '{"block":true,"owner":"cy"}' >/dev/null
 echo "check-accounts: claims, members and reserved names behave"
 
@@ -252,13 +254,16 @@ error_of npm "$npm" '{"block":false}' 403 reserved
 untouched npm "$npm"
 
 # A stale session claims nothing: eve's session says `eve`; GitHub says `eve2`
-# now. The old name is refused (an operator holds it meanwhile, unbound), the
+# now. The old name is refused (`claims_closed`; and `taken` once an operator holds it), the
 # current one is hers, under her current login.
 eve="$(sign_in_as 107)"
 fake rename '{"id":107,"login":"eve2"}'
-expect 201 POST /_/account/orgs/eve "$operator" '{"block":false,"owner":"ann"}' >/dev/null
 refused_claim eve "$eve" '{"block":false}'
 refused_claim eve "$eve" '{"block":true}'
+untouched eve "$eve"
+# Held by someone else meanwhile, the old name is `taken`, still not hers.
+expect 201 POST /_/account/orgs/eve "$operator" '{"block":false,"owner":"ann"}' >/dev/null
+error_of eve "$eve" '{"block":false}' 409 taken
 python3 -c 'import json,sys; assert json.loads(sys.argv[1])["owner"]["login"] == "ann"' "$(expect 200 GET /_/account/orgs/eve "$ann")" ||
   fail "eve's stale claim moved the name"
 claimed="$(expect 201 POST /_/account/orgs/eve2 "$eve" '{"block":false}')"
