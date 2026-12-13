@@ -570,7 +570,7 @@ suite registry.store {
 		expect before == []
 		let headers = RequestHeaders.of(["Authorization: Bearer op"])
 		let first <- operator.POST(
-			"/_operator/memberships/rebuild",
+			"/_/operator/memberships/rebuild",
 			RebuildRequest { offset: 0 },
 			headers
 		) by Visitor
@@ -580,7 +580,7 @@ suite registry.store {
 		let bobs <- Memberships(2).list()
 		expect bobs == ["acme", "zed"]
 		let again <- operator.POST(
-			"/_operator/memberships/rebuild",
+			"/_/operator/memberships/rebuild",
 			RebuildRequest { offset: 0 },
 			headers
 		) by Visitor
@@ -588,7 +588,7 @@ suite registry.store {
 		let bobsAgain <- Memberships(2).list()
 		expect bobsAgain == ["acme", "zed"]
 		let negative <- operator.POST(
-			"/_operator/memberships/rebuild",
+			"/_/operator/memberships/rebuild",
 			RebuildRequest { offset: -1 },
 			headers
 		) by Visitor
@@ -597,7 +597,7 @@ suite registry.store {
 		let _ <- Organisation("acme").removeMember(Person(ann), 2)
 		let _ <- Memberships(2).remove("acme")
 		let _ <- operator.POST(
-			"/_operator/memberships/rebuild",
+			"/_/operator/memberships/rebuild",
 			RebuildRequest { offset: 0 },
 			headers
 		) by Visitor
@@ -639,7 +639,7 @@ suite registry.store {
 		let _ <- names.traverse((n) => Directory(DirectoryKey).add(n))
 		let headers = RequestHeaders.of(["Authorization: Bearer op"])
 		let first <- operator.POST(
-			"/_operator/memberships/rebuild",
+			"/_/operator/memberships/rebuild",
 			RebuildRequest { offset: 0 },
 			headers
 		) by Visitor
@@ -648,13 +648,13 @@ suite registry.store {
 		expect partial.length() == 20
 		// The same offset again (a call that failed) writes nothing twice.
 		let retried <- operator.POST(
-			"/_operator/memberships/rebuild",
+			"/_/operator/memberships/rebuild",
 			RebuildRequest { offset: 0 },
 			headers
 		) by Visitor
 		expect retried == first
 		let last <- operator.POST(
-			"/_operator/memberships/rebuild",
+			"/_/operator/memberships/rebuild",
 			RebuildRequest { offset: 20 },
 			headers
 		) by Visitor
@@ -662,7 +662,7 @@ suite registry.store {
 		let all <- Memberships(1).list()
 		expect all.length() == 21
 		let past <- operator.POST(
-			"/_operator/memberships/rebuild",
+			"/_/operator/memberships/rebuild",
 			RebuildRequest { offset: 400 },
 			headers
 		) by Visitor
@@ -686,14 +686,14 @@ suite registry.store {
 		let headers = RequestHeaders.of(["Authorization: Bearer op"])
 		// The first call takes the big organisation alone, though it is over budget.
 		let first <- operator.POST(
-			"/_operator/memberships/rebuild",
+			"/_/operator/memberships/rebuild",
 			RebuildRequest { offset: 0 },
 			headers
 		) by Visitor
 		expect first == Ok(RebuildAnswer { organisations: 1, entries: 250, done: false, next: 1 })
 		// Then the two small ones fit together, and that is the end.
 		let second <- operator.POST(
-			"/_operator/memberships/rebuild",
+			"/_/operator/memberships/rebuild",
 			RebuildRequest { offset: 1 },
 			headers
 		) by Visitor
@@ -714,13 +714,13 @@ suite registry.store {
 		let _ <- Organisation("acme").claim(ann, false)
 		let _ <- Directory(DirectoryKey).add("acme")
 		let none <- operator.POST(
-			"/_operator/memberships/rebuild",
+			"/_/operator/memberships/rebuild",
 			RebuildRequest { offset: 0 },
 			RequestHeaders.empty()
 		) by Visitor
 		expect none is RawError(401, _, _)
 		let withdrawOnly <- operator.POST(
-			"/_operator/memberships/rebuild",
+			"/_/operator/memberships/rebuild",
 			RebuildRequest { offset: 0 },
 			RequestHeaders.of(["Authorization: Bearer op"])
 		) by Visitor

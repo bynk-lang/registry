@@ -106,7 +106,7 @@ API (`/_/api/…`), the account API (`/_/account/…`), and the operator and sta
 routes (`/_/operator/…`, `/_/status/…`). An organisation name starts with a
 letter, so none can be `_`, and no route will ever need a name reserved against
 organisations: `account`, `api` and `dl` are ordinary organisations. The old
-root-level paths (`/account/…`, `/api/…`, `/dl/…`, `/_operator/…`,
+root-level paths (`/account/…`, `/api/…`, `/dl/…`, `/_/operator/…`,
 `/_status/…`) are not aliases: each answers what any unknown path does, the
 files service's `404`.
 
@@ -350,7 +350,7 @@ of its own and a run can't stick at it:
 
 ```bash
 # Start at offset 0, then send each answer's `next` until `done` is true.
-curl -X POST https://<registry>/_operator/memberships/rebuild -H "authorization: Bearer $OPERATE" \
+curl -X POST https://<registry>/_/operator/memberships/rebuild -H "authorization: Bearer $OPERATE" \
   -H 'content-type: application/json' -d '{"offset":0}'
 #   200 — {"organisations": 20, "entries": 41, "done": false, "next": 20}
 ```

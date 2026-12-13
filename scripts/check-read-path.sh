@@ -89,6 +89,10 @@ missing="$url/_/dl/sha256/$(printf '0%.0s' $(seq 1 64))"
 # an archive is not served from anywhere but under `_/dl`.
 [[ "$(status "$url/dl/sha256/$hex")" == 404 ]] || fail "the old archive path /dl/sha256/<hex> is still served"
 [[ "$(header cache-control "$url/dl/sha256/$hex")" == no-store ]] || fail "the old archive path's refusal can be stored"
+for old in _status/export _operator/takedowns api/conformance-fixture/hello account/me _/nothing; do
+  [[ "$(status "$url/$old")" == 404 ]] || fail "/$old isn't the files service's 404"
+  [[ "$(header cache-control "$url/$old")" == no-store ]] || fail "/$old's 404 can be stored"
+done
 [[ "$(header cache-control "$url/_/status/export")" == no-store ]] || fail "/_/status/export can be stored"
 echo "check-read-path: config.json and the index files are cached for 60s, archives for good, and nothing else"
 

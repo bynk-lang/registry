@@ -458,7 +458,7 @@ suite registry.store {
 		let _ <- Memberships(2).add("no-such-org")
 		let stale <- account.GET("/_/account/orgs", bobHeaders) by Visitor
 		expect stale == Ok([])
-		// `/account/orgs/<org>` keeps its meaning beside `/account/orgs`.
+		// `/_/account/orgs/<org>` keeps its meaning beside `/_/account/orgs`.
 		let one <- account.GET("/_/account/orgs/:org", "acme", annHeaders) by Visitor
 		expect one is Ok(v) && v.name == "acme"
 		let notMine <- account.GET("/_/account/orgs/:org", "acme", bobHeaders) by Visitor

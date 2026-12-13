@@ -569,7 +569,7 @@ service operator from http {
 	stays where it was. An organisation claimed meanwhile indexes itself.
 	---
 	@rateLimit(AccountLimit, key: clientIp)
-	on POST("/_operator/memberships/rebuild") (body: RebuildRequest, headers: RequestHeaders)
+	on POST("/_/operator/memberships/rebuild") (body: RebuildRequest, headers: RequestHeaders)
 		-> Effect[HttpResult[RebuildAnswer]]
 		by v: Visitor
 		given Operators
