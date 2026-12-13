@@ -11,6 +11,8 @@ consumes bynk.cloudflare { R2, R2Put, R2Condition }
 The backup bucket: a copy of the store bucket's keys (not the derived
 `_/catalogue/` and `_/served/` objects, which a restore rebuilds), plus `agents/packages/`
 (each `PackageIndex`'s lines) and `agents/orgs/` (each organisation's state).
+The pass also repairs what it doesn't copy: each package's catalogue row and
+each organisation's blocked marker are written again from their authorities.
 ---
 capability Backup = R2
 
@@ -227,7 +229,7 @@ capability Exporter {
 	fn tick(now: Int) -> Effect[Ticked]
 }
 
-provides Exporter = BucketExporter given Store, Backup, IndexFiles {
+provides Exporter = BucketExporter given Store, Backup, IndexFiles, CatalogueRows, BlockMarkers {
 	fn tick(now: Int) -> Effect[Ticked] {
 		let at <- ExportRun(ExportRunKey).position()
 		let running <- ExportRun(ExportRunKey).pass()
@@ -277,16 +279,20 @@ provides Exporter = BucketExporter given Store, Backup, IndexFiles {
 					}
 					if same || copied {
 						if isIndexKey(o.key) {
-							let lines <- PackageIndex(o.key).snapshot()
+							// The repair (catalogue design, section 5): the package's lines,
+							// and its row written again from them, so a row that is missing
+							// or stale is put right within a day's pass. A pass can't purge,
+							// so it is the minute tick that serves the repair.
+							let lines <- PackageIndex(o.key).repair()
 							match lines {
-								Ok(ls) => {
+								Repaired(ls, _) => {
 									let _ <- Backup.put(
 										"agents/packages/\(o.key).json",
 										Bytes.fromUtf8(Json.encode(ls))
 									)
 									Effect.pure(exportedObject(copied, true))
 								},
-								Err(_) => Effect.pure(exportFailed(o.key)),
+								RepairUnreadable(_) => Effect.pure(exportFailed(o.key)),
 							}
 						} else {
 							Effect.pure(exportedObject(copied, false))
@@ -324,6 +330,12 @@ provides Exporter = BucketExporter given Store, Backup, IndexFiles {
 				let results <- batch.traverseAll((n) => {
 					let state <- Organisation(n).snapshot()
 					let _ <- Backup.put("agents/orgs/\(n).json", Bytes.fromUtf8(Json.encode(state)))
+					// The blocked marker, set from the organisation's own state: a
+					// marker that is missing is written, and one left over for an
+					// organisation that isn't blocked is removed (catalogue design,
+					// section 5). The state is the authority, as the index file is for
+					// a row.
+					let _ <- Organisation(n).repairMarker()
 					Effect.pure(organisationExported())
 				})
 				let counted = ExportPass {

@@ -42,7 +42,7 @@ suite registry.store {
 		let byMember <- Organisation("acme").addMember(Person(bob), cy)
 		expect byMember is NotOwner
 		let byStranger <- Organisation("acme").setBlocked(Person(cy), true)
-		expect byStranger is NotOwner
+		expect byStranger is BlockRefused(NotOwner)
 		let owner <- Organisation("acme").removeMember(Person(ann), 1)
 		expect owner is OwnerStays
 		let removed <- Organisation("acme").removeMember(Person(ann), 2)
@@ -58,7 +58,7 @@ suite registry.store {
 		}
 		let _ <- Organisation("acme").claim(ann, false, None)
 		let blocked <- Organisation("acme").setBlocked(Operator, true)
-		expect blocked is Done
+		expect blocked is BlockFlipped
 		let status <- Organisation("acme").status(None)
 		expect status.blocked
 	}

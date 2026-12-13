@@ -18,8 +18,27 @@ finished what an interrupted takedown left), and what became of the edge's
 copy (R6.1): `purged` (the archive and the package's index file),
 `purge_failed` (Cloudflare refused the purge, as it does past its rate limit),
 or `kept` (a shared archive, still served; only the index file is purged).
+`catalogue` is what became of the catalogue (#30): `rebuilt`, `stale` (a repeat
+runs the sync and the purge again, as it does for a refused purge) or `none` (the
+rows weren't backfilled yet, or the takedown was logged before the catalogue
+existed).
 ---
 type TakedownRecord = {
+	at: Int,
+	tokenId: String,
+	package: String,
+	version: String,
+	checksum: String,
+	reason: String,
+	archive: String,
+	edge: String,
+	catalogue: String,
+}
+
+---
+A `TakedownRecord` as version 1 stored it, before the catalogue.
+---
+type TakedownRecordV1 = {
 	at: Int,
 	tokenId: String,
 	package: String,
@@ -31,6 +50,13 @@ type TakedownRecord = {
 }
 
 ---
+`Takedowns` as version 1 stored it, for its `migrate from 1` step.
+---
+type TakedownsV1 = {
+	records: List[TakedownRecordV1],
+}
+
+---
 The takedown log: every withdrawal that changed something, oldest first. Read
 by operators only, and exported to the backup.
 ---
@@ -38,6 +64,24 @@ agent Takedowns {
 	key name: String
 
 	store records: Cell[List[TakedownRecord]] = []
+
+	---
+	Version 1 had no `catalogue`: a takedown logged before the catalogue has
+	`none`, which a repeat counts as done, not stale.
+	---
+	migrate from 1 (old: TakedownsV1) {
+		records := old.records.map((r) => TakedownRecord {
+			at: r.at,
+			tokenId: r.tokenId,
+			package: r.package,
+			version: r.version,
+			checksum: r.checksum,
+			reason: r.reason,
+			archive: r.archive,
+			edge: r.edge,
+			catalogue: "none",
+		})
+	}
 
 	on call log(r: TakedownRecord) -> Effect[()] {
 		let _ <- records.update((rs: List[TakedownRecord]) => rs.append(r))
@@ -65,6 +109,21 @@ agent Takedowns {
 		let rs = records
 		rs.any((r) => r.checksum == checksum && r.edge == "purged")
 	}
+
+	---
+	Whether the newest record of a takedown of `package` `version` says its
+	catalogue is `stale`: such a takedown is interrupted, and a repeat finishes
+	it. A later record of it that is `rebuilt` (or `none`) ends that.
+	---
+	on call catalogueStale(package: String, version: String) -> Effect[Bool] {
+		let rs = records
+		rs.fold(false, (stale: Bool, r: TakedownRecord) => if r.package == package
+			&& r.version == version {
+			r.catalogue == "stale"
+		} else {
+			stale
+		})
+	}
 }
 
 ---
@@ -81,7 +140,8 @@ type WithdrawRequest = {
 
 ---
 A withdrawal's answer: the version, the reason its line now carries, what
-became of the archive, and what became of the edge's copy of it.
+became of the archive, what became of the edge's copy of it, and what became of
+the catalogue (`rebuilt`, `stale` or `none`, as the log keeps it).
 ---
 type WithdrawAnswer = {
 	package: String,
@@ -89,6 +149,7 @@ type WithdrawAnswer = {
 	reason: String,
 	archive: String,
 	edge: String,
+	catalogue: String,
 }
 
 ---
@@ -102,7 +163,7 @@ type TakedownList = {
 What a takedown did.
 ---
 type TakedownOutcome =
-	| TookDown(line: Line, archive: String, edge: String)
+	| TookDown(line: Line, archive: String, edge: String, catalogue: String)
 	| AlreadyDown(line: Line)
 	| NoSuchVersionHere
 	| TakedownFailed(why: String)
@@ -233,10 +294,17 @@ provides Operators = SecretOperators given Secrets, Crypto {
 ---
 The takedown itself (track D8): withdraw the line, then delete its archive
 from the store and the backup unless another live version shares the tree,
-purge the edge's copy, give the organisation back the bytes, and log it.
-Final: a version already withdrawn is only finished: its archive deleted if
-an interrupted takedown left it behind, and the edge purged if no takedown of
-it is logged as having purged it.
+give the organisation back the bytes, rebuild the catalogue (#30), purge the
+edge's copy, and log it. Final: a version already withdrawn is only finished:
+its archive deleted if an interrupted takedown left it behind, the edge purged
+if no takedown of it is logged as having purged it, and the catalogue rebuilt
+if the newest record of it says `stale`.
+
+The catalogue comes last and alone: the archive is gone from the origin before
+the sync begins, and a sync that faults, is busy or loses its races is a
+`stale` in the answer and the log, never a refused takedown. It comes before
+the purge only so the purge, which is one call, can include the document's
+prefix: the origin is already right, and the purge is what the edge needs.
 ---
 capability Takedown {
 	fn withdraw(
@@ -248,7 +316,7 @@ capability Takedown {
 	) -> Effect[TakedownOutcome]
 }
 
-provides Takedown = BucketTakedown given Store, Backup, Clock, IndexFiles, CatalogueRows, Edge {
+provides Takedown = BucketTakedown given Store, Backup, Clock, IndexFiles, CatalogueRows, CatalogueSync, Edge {
 	fn withdraw(
 		tokenId: String,
 		org: String,
@@ -259,47 +327,49 @@ provides Takedown = BucketTakedown given Store, Backup, Clock, IndexFiles, Catal
 		let name = "\(org)/\(package)"
 		let done <- PackageIndex(name).withdraw(version, reason)
 		let now <- Clock.now()
-		let logged = (line: Line, archive: String, edge: String) => Takedowns(TakedownsKey).log(
-			TakedownRecord {
-				at: now.toEpochMillis(),
-				tokenId: tokenId,
-				package: name,
-				version: version,
-				checksum: line.checksum,
-				reason: line.withdrawn.getOrElse(reason),
-				archive: archive,
-				edge: edge,
-			}
-		)
+		let logged = (line: Line, archive: String, edge: String, catalogue: String) => Takedowns(
+			TakedownsKey
+		).log(TakedownRecord {
+			at: now.toEpochMillis(),
+			tokenId: tokenId,
+			package: name,
+			version: version,
+			checksum: line.checksum,
+			reason: line.withdrawn.getOrElse(reason),
+			archive: archive,
+			edge: edge,
+			catalogue: catalogue,
+		})
 		// The edge's copy, purged after both deletes so a request between them
 		// can't refill it. Exactly the archive's path: a content address has a
 		// fixed length, so the prefix names no other archive. The package's
 		// index file goes in the same purge, so the withdrawal is seen at once
-		// rather than within its 60 seconds, as a yank's is. A refused purge
-		// (Cloudflare's rate limit) leaves the takedown unfinished, so repeating
-		// it purges both again.
-		let purge = (key: String) => {
-			let accepted <- Edge.purge(["/\(key)", "/\(name)"])
+		// rather than within its 60 seconds, as a yank's is, and so does the
+		// catalogue's document when it was rebuilt. A refused purge (Cloudflare's
+		// rate limit) leaves the takedown unfinished, so repeating it purges
+		// all again.
+		let purge = (key: String, catalogue: String) => {
+			let accepted <- Edge.purge(["/\(key)", "/\(name)"].concat(cataloguePurge(catalogue)))
 			Effect.pure(if accepted { "purged" } else { "purge_failed" })
 		}
 		match done {
 			NotHere => Effect.pure(NoSuchVersionHere),
 			WithdrawUnreadable(why) => Effect.pure(TakedownFailed(why)),
-			WithdrawnNow(line, shared) => match archiveName(line.checksum) {
+			WithdrawnNow(line, shared, row) => match archiveName(line.checksum) {
 				None => Effect.pure(TakedownFailed(
 					"`\(name)` \(version) was withdrawn, but its checksum names no archive: \(line.checksum)"
 				)),
 				Some(key) => if shared {
 					// The archive stays, so only the index file is purged. As with
 					// a yank, a refused purge leaves the 60-second bound.
-					let _ <- Edge.purge(["/\(name)"])
-					let _ <- logged(line, "shared", "kept")
-					Effect.pure(TookDown(line, "shared", "kept"))
+					let catalogue <- CatalogueSync.rebuilt(row)
+					let _ <- Edge.purge(["/\(name)"].concat(cataloguePurge(catalogue)))
+					let _ <- logged(line, "shared", "kept", catalogue)
+					Effect.pure(TookDown(line, "shared", "kept", catalogue))
 				} else {
 					let held <- Store.head(key)
 					let _ <- Store.delete(key)
 					let _ <- Backup.delete(key)
-					let edge <- purge(key)
 					let archive <- match held {
 						Some(o) => {
 							let _ <- OrgUsage(org).release(o.size)
@@ -307,36 +377,56 @@ provides Takedown = BucketTakedown given Store, Backup, Clock, IndexFiles, Catal
 						},
 						None => Effect.pure("missing"),
 					}
-					let _ <- logged(line, archive, edge)
-					Effect.pure(TookDown(line, archive, edge))
+					let catalogue <- CatalogueSync.rebuilt(row)
+					let edge <- purge(key, catalogue)
+					let _ <- logged(line, archive, edge, catalogue)
+					Effect.pure(TookDown(line, archive, edge, catalogue))
 				},
 			},
-			AlreadyWithdrawn(line, shared) => match archiveName(line.checksum) {
+			AlreadyWithdrawn(line, shared, row) => match archiveName(line.checksum) {
 				None => Effect.pure(AlreadyDown(line)),
-				Some(key) => if shared {
-					Effect.pure(AlreadyDown(line))
-				} else {
-					// A takedown interrupted after its index write: finish it. The
-					// bytes are given back after the store's delete, so an archive
-					// still in the store was never refunded; one never logged is
-					// logged now (the export's sweep reads the log); and the edge
-					// is purged unless a purge of this tree is logged.
-					let held <- Store.head(key)
-					let backed <- Backup.head(key)
+				Some(key) => {
 					let known <- Takedowns(TakedownsKey).holds(name, version)
-					let purgedBefore <- Takedowns(TakedownsKey).purged(line.checksum)
-					let _ <- Store.delete(key)
-					let _ <- Backup.delete(key)
-					let _ <- match held {
-						Some(o) => OrgUsage(org).release(o.size),
-						None => Effect.pure(()),
-					}
-					if held.isSome() || backed.isSome() || !known || !purgedBefore {
-						let edge <- purge(key)
-						let _ <- logged(line, "finished", edge)
-						Effect.pure(TookDown(line, "finished", edge))
+					let stale <- Takedowns(TakedownsKey).catalogueStale(name, version)
+					// A catalogue the last attempt left stale, or whose row the repeat
+					// couldn't write either, is unfinished too.
+					let unfinished = stale || !row
+					if shared {
+						if known && unfinished {
+							let catalogue <- CatalogueSync.rebuilt(row)
+							let _ <- Edge.purge(["/\(name)"].concat(cataloguePurge(catalogue)))
+							let _ <- logged(line, "shared", "kept", catalogue)
+							Effect.pure(TookDown(line, "shared", "kept", catalogue))
+						} else {
+							Effect.pure(AlreadyDown(line))
+						}
 					} else {
-						Effect.pure(AlreadyDown(line))
+						// A takedown interrupted after its index write: finish it. The
+						// bytes are given back after the store's delete, so an archive
+						// still in the store was never refunded; one never logged is
+						// logged now (the export's sweep reads the log); and the edge
+						// is purged unless a purge of this tree is logged.
+						let held <- Store.head(key)
+						let backed <- Backup.head(key)
+						let purgedBefore <- Takedowns(TakedownsKey).purged(line.checksum)
+						let _ <- Store.delete(key)
+						let _ <- Backup.delete(key)
+						let _ <- match held {
+							Some(o) => OrgUsage(org).release(o.size),
+							None => Effect.pure(()),
+						}
+						if held.isSome()
+							|| backed.isSome()
+							|| !known
+							|| !purgedBefore
+							|| unfinished {
+							let catalogue <- CatalogueSync.rebuilt(row)
+							let edge <- purge(key, catalogue)
+							let _ <- logged(line, "finished", edge, catalogue)
+							Effect.pure(TookDown(line, "finished", edge, catalogue))
+						} else {
+							Effect.pure(AlreadyDown(line))
+						}
 					}
 				},
 			},
@@ -518,12 +608,13 @@ service operator from http {
 				} else {
 					let done <- Takedown.withdraw(tokenId, org, package, version, reason)
 					match done {
-						TookDown(line, archive, edge) => Ok(WithdrawAnswer {
+						TookDown(line, archive, edge, catalogue) => Ok(WithdrawAnswer {
 							package: line.name,
 							version: line.version,
 							reason: line.withdrawn.getOrElse(reason),
 							archive: archive,
 							edge: edge,
+							catalogue: catalogue,
 						}),
 						AlreadyDown(_) => RawError(
 							Conflict,
@@ -573,7 +664,7 @@ service operator from http {
 	on PUT("/_/operator/orgs/:org") (org: String, body: OrgExport, headers: RequestHeaders)
 		-> Effect[HttpResult[Acknowledged]]
 		by v: Visitor
-		given Operators, NameBindings
+		given Operators, NameBindings, CatalogueSync
 	{
 		let who <- Operators.check(headers.bearer(), "operate")
 		match who {
@@ -656,6 +747,18 @@ service operator from http {
 									None => Effect.pure(()),
 								}
 								let _ <- body.members.forEach((m) => Memberships(m.id).add(org))
+								// A blocked organisation's packages leave the catalogue's document.
+								// A repeat finishes an interrupted restore's sync, and purges
+								// nothing: only the restore that brought the block purges.
+								let _ <- if body.blocked {
+									CatalogueSync.organisationChanged(
+										org,
+										true,
+										restored == RestoredNow
+									)
+								} else {
+									Effect.pure(())
+								}
 								if restored == RestoredNow {
 									Created(Acknowledged { ok: true })
 								} else {

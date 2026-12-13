@@ -1,0 +1,1054 @@
+suite registry.store {
+	consumes registry.admission { Line }
+	consumes bynk { Response, Secret, Secrets, Fetch }
+
+	// The 60-second bound (catalogue design, section 5): a yank, an un-yank, a
+	// takedown, a block, an unblock, a claim that blocks and a restore each put
+	// the change in the catalogue's document before the one purge, which gains
+	// the document's prefix only when the document was rebuilt. A change whose
+	// catalogue can't be rebuilt stands, and says so. The export's pass repairs
+	// a row or a marker that is missing or stale.
+
+	case "a yank and an un-yank are in the document on the next read, and the one purge names it" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"037aeaeaf4bbf26ddabe7256a8294dc52da48d575a1247b5c2598c47de7aebab\",\"organisations\":[\"acme\"],\"can\":[\"yank\"]}]"))
+		let _ <- PackageIndex("acme/money").append(Line {
+			name: "acme/money",
+			version: "1.0.0",
+			checksum: "sha256-AAAA",
+			deps: [],
+			npm: [],
+			toolchain: None,
+			yanked: false,
+			withdrawn: None,
+			sig: "c2ln",
+		})
+		let _ <- CatalogueWriter(MarkerWriter).ready()
+		let first <- Catalogue(CatalogueKey).sync()
+		expect first == Wrote(1)
+		let yanked <- api.POST(
+			"/_/api/:org/:package/:version/yank",
+			"acme",
+			"money",
+			"1.0.0",
+			RequestHeaders.of(["Authorization: Bearer op"])
+		) by Visitor
+		expect yanked is Ok(y) && y.ok
+		// One purge: the index file, and the document's prefix.
+		expect Edge.purge called once with prefixes == ["/acme/money", "/_/catalogue."]
+		let after <- files.GET("/_/catalogue.json") by Visitor
+		expect after is Raw(body, _)
+			&& body.decodeUtf8().map((t) => t.contains("\"latest\":null")
+				&& t.contains("\"yanked\":1")
+				&& t.contains("\"allYanked\":true")) == Some(true)
+		let unyanked <- api.POST(
+			"/_/api/:org/:package/:version/unyank",
+			"acme",
+			"money",
+			"1.0.0",
+			RequestHeaders.of(["Authorization: Bearer op"])
+		) by Visitor
+		expect unyanked is Ok(_)
+		expect Edge.purge called 2 times
+		let back <- files.GET("/_/catalogue.json") by Visitor
+		expect back is Raw(body, _)
+			&& body.decodeUtf8().map((t) => t.contains("\"latest\":\"1.0.0\"")
+				&& t.contains("\"allYanked\":false")) == Some(true)
+	}
+
+	case "a refused purge still leaves the yank in the document" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"037aeaeaf4bbf26ddabe7256a8294dc52da48d575a1247b5c2598c47de7aebab\",\"organisations\":[\"acme\"],\"can\":[\"yank\"]}]"))
+		stub Edge.purge(_) returns false
+		let _ <- PackageIndex("acme/money").append(Line {
+			name: "acme/money",
+			version: "1.0.0",
+			checksum: "sha256-AAAA",
+			deps: [],
+			npm: [],
+			toolchain: None,
+			yanked: false,
+			withdrawn: None,
+			sig: "c2ln",
+		})
+		let _ <- CatalogueWriter(MarkerWriter).ready()
+		let _ <- Catalogue(CatalogueKey).sync()
+		let yanked <- api.POST(
+			"/_/api/:org/:package/:version/yank",
+			"acme",
+			"money",
+			"1.0.0",
+			RequestHeaders.of(["Authorization: Bearer op"])
+		) by Visitor
+		expect yanked is Ok(_)
+		expect Edge.purge called once
+		let after <- Store.get("_/served/catalogue.json")
+		expect after
+			.andThen((b) => b.decodeUtf8())
+			.map((t) => t.contains("\"allYanked\":true")) == Some(true)
+	}
+
+	case "a sync that faults leaves a yank answering as before, with only the index file purged" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"037aeaeaf4bbf26ddabe7256a8294dc52da48d575a1247b5c2598c47de7aebab\",\"organisations\":[\"acme\"],\"can\":[\"yank\"]}]"))
+		stub Catalogue.sync() faulted
+		let _ <- PackageIndex("acme/money").append(Line {
+			name: "acme/money",
+			version: "1.0.0",
+			checksum: "sha256-AAAA",
+			deps: [],
+			npm: [],
+			toolchain: None,
+			yanked: false,
+			withdrawn: None,
+			sig: "c2ln",
+		})
+		let yanked <- api.POST(
+			"/_/api/:org/:package/:version/yank",
+			"acme",
+			"money",
+			"1.0.0",
+			RequestHeaders.of(["Authorization: Bearer op"])
+		) by Visitor
+		expect yanked is Ok(y) && y.ok
+		expect Edge.purge called once with prefixes == ["/acme/money"]
+		let held <- PackageIndex("acme/money").snapshot()
+		expect held is Ok(ls) && ls.map((l) => l.yanked) == [true]
+	}
+
+	case "a yank whose row wasn't written is not called rebuilt, and purges only the index file" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"037aeaeaf4bbf26ddabe7256a8294dc52da48d575a1247b5c2598c47de7aebab\",\"organisations\":[\"acme\"],\"can\":[\"yank\"]}]"))
+		stub CatalogueWriter.row(_) faulted
+		let line = Line {
+			name: "acme/money",
+			version: "1.0.0",
+			checksum: "sha256-AAAA",
+			deps: [],
+			npm: [],
+			toolchain: None,
+			yanked: false,
+			withdrawn: None,
+			sig: "c2ln",
+		}
+		let _ <- PackageIndex("acme/money").append(line)
+		// Every row write faults, so the row the document is built from is put there by hand.
+		let _ <- Store.put(
+			"_/catalogue/acme/money",
+			Bytes.fromUtf8(renderRow(catalogueRow("acme/money", [line])))
+		)
+		let _ <- CatalogueWriter(MarkerWriter).ready()
+		let _ <- Catalogue(CatalogueKey).sync()
+		let yanked <- api.POST(
+			"/_/api/:org/:package/:version/yank",
+			"acme",
+			"money",
+			"1.0.0",
+			RequestHeaders.of(["Authorization: Bearer op"])
+		) by Visitor
+		expect yanked is Ok(_)
+		// The sync found the rows as they were and said so; the yank must not
+		// claim the document has it.
+		expect Edge.purge called once with prefixes == ["/acme/money"]
+		let doc <- Store.get("_/served/catalogue.json")
+		expect doc
+			.andThen((b) => b.decodeUtf8())
+			.map((t) => t.contains("\"allYanked\":false")) == Some(true)
+		let held <- PackageIndex("acme/money").snapshot()
+		expect held is Ok(ls) && ls.map((l) => l.yanked) == [true]
+	}
+
+	case "a refused yank changes no row, marker or document and purges nothing" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"037aeaeaf4bbf26ddabe7256a8294dc52da48d575a1247b5c2598c47de7aebab\",\"organisations\":[\"globex\"],\"can\":[\"yank\"]}]"))
+		let _ <- PackageIndex("acme/money").append(Line {
+			name: "acme/money",
+			version: "1.0.0",
+			checksum: "sha256-AAAA",
+			deps: [],
+			npm: [],
+			toolchain: None,
+			yanked: false,
+			withdrawn: None,
+			sig: "c2ln",
+		})
+		let _ <- CatalogueWriter(MarkerWriter).ready()
+		let _ <- Catalogue(CatalogueKey).sync()
+		let rowBefore <- Store.get("_/catalogue/acme/money")
+		let docBefore <- Store.get("_/served/catalogue.json")
+		let noToken <- api.POST(
+			"/_/api/:org/:package/:version/yank",
+			"acme",
+			"money",
+			"1.0.0",
+			RequestHeaders.empty()
+		) by Visitor
+		expect noToken is RawError(401, _, _)
+		let otherOrg <- api.POST(
+			"/_/api/:org/:package/:version/yank",
+			"acme",
+			"money",
+			"1.0.0",
+			RequestHeaders.of(["Authorization: Bearer op"])
+		) by Visitor
+		expect otherOrg is RawError(403, _, _)
+		let otherUnyank <- api.POST(
+			"/_/api/:org/:package/:version/unyank",
+			"acme",
+			"money",
+			"1.0.0",
+			RequestHeaders.of(["Authorization: Bearer op"])
+		) by Visitor
+		expect otherUnyank is RawError(403, _, _)
+		expect Edge.purge called 0 times
+		let rowAfter <- Store.get("_/catalogue/acme/money")
+		expect rowAfter == rowBefore
+		let docAfter <- Store.get("_/served/catalogue.json")
+		expect docAfter == docBefore
+		let held <- PackageIndex("acme/money").snapshot()
+		expect held is Ok(ls) && ls.map((l) => l.yanked) == [false]
+	}
+
+	case "a withdrawn version can't be un-yanked, and its row doesn't move" {
+		let _ <- PackageIndex("acme/money").append(Line {
+			name: "acme/money",
+			version: "1.0.0",
+			checksum: "sha256-AAAA",
+			deps: [],
+			npm: [],
+			toolchain: None,
+			yanked: false,
+			withdrawn: None,
+			sig: "c2ln",
+		})
+		let _ <- PackageIndex("acme/money").withdraw("1.0.0", "malware")
+		let rowBefore <- Store.get("_/catalogue/acme/money")
+		let r <- PackageIndex("acme/money").setYanked("1.0.0", false)
+		expect r is WithdrawnFinal
+		let rowAfter <- Store.get("_/catalogue/acme/money")
+		expect rowAfter == rowBefore
+	}
+
+	case "a takedown is in the document, then purged with it, and the log says rebuilt" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"037aeaeaf4bbf26ddabe7256a8294dc52da48d575a1247b5c2598c47de7aebab\",\"organisations\":[],\"can\":[\"withdraw\"]}]"))
+		let key = "_/dl/sha256/0000000000000000000000000000000000000000000000000000000000000000"
+		let sample = (name: String) => Line {
+			name: name,
+			version: "1.0.0",
+			checksum: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+			deps: [],
+			npm: [],
+			toolchain: None,
+			yanked: false,
+			withdrawn: None,
+			sig: "c2ln",
+		}
+		let _ <- PackageIndex("acme/money").append(sample("acme/money"))
+		let _ <- PackageIndex("acme/other").append(Line {
+			...sample("acme/other"),
+			checksum: "sha256-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+		})
+		let _ <- Store.put(key, Bytes.fromUtf8("tree"))
+		let _ <- CatalogueWriter(MarkerWriter).ready()
+		let _ <- Catalogue(CatalogueKey).sync()
+		let r <- operator.POST(
+			"/_/operator/withdraw/:org/:package/:version",
+			"acme",
+			"money",
+			"1.0.0",
+			WithdrawRequest { reason: "malware" },
+			RequestHeaders.of(["Authorization: Bearer op"])
+		) by Visitor
+		expect r is Ok(a)
+			&& a.archive == "deleted"
+			&& a.edge == "purged"
+			&& a.catalogue == "rebuilt"
+		expect Edge.purge called once with prefixes == ["/_/dl/sha256/0000000000000000000000000000000000000000000000000000000000000000", "/acme/money", "/_/catalogue."]
+		let doc <- Store.get("_/served/catalogue.json")
+		let text = doc.andThen((b) => b.decodeUtf8()).getOrElse("")
+		expect text.contains("acme/other")
+		expect !text.contains("acme/money")
+		let log <- Takedowns(TakedownsKey).list()
+		expect log.map((t) => t.catalogue) == ["rebuilt"]
+	}
+
+	case "a takedown before the backfill says none, and purges as it always did" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"037aeaeaf4bbf26ddabe7256a8294dc52da48d575a1247b5c2598c47de7aebab\",\"organisations\":[],\"can\":[\"withdraw\"]}]"))
+		let _ <- PackageIndex("acme/money").append(Line {
+			name: "acme/money",
+			version: "1.0.0",
+			checksum: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+			deps: [],
+			npm: [],
+			toolchain: None,
+			yanked: false,
+			withdrawn: None,
+			sig: "c2ln",
+		})
+		let r <- operator.POST(
+			"/_/operator/withdraw/:org/:package/:version",
+			"acme",
+			"money",
+			"1.0.0",
+			WithdrawRequest { reason: "malware" },
+			RequestHeaders.of(["Authorization: Bearer op"])
+		) by Visitor
+		expect r is Ok(a) && a.catalogue == "none"
+		expect Edge.purge called once with prefixes == ["/_/dl/sha256/0000000000000000000000000000000000000000000000000000000000000000", "/acme/money"]
+		// `none` is done, not stale: a repeat is 409 and purges nothing.
+		let again <- operator.POST(
+			"/_/operator/withdraw/:org/:package/:version",
+			"acme",
+			"money",
+			"1.0.0",
+			WithdrawRequest { reason: "malware" },
+			RequestHeaders.of(["Authorization: Bearer op"])
+		) by Visitor
+		expect again is RawError(409, _, _)
+		expect Edge.purge called once
+	}
+
+	case "a takedown whose sync faults has deleted, refunded and logged, answers stale, and a repeat runs the sync again" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"037aeaeaf4bbf26ddabe7256a8294dc52da48d575a1247b5c2598c47de7aebab\",\"organisations\":[],\"can\":[\"withdraw\"]}]"))
+		stub Catalogue.sync() faulted
+		let key = "_/dl/sha256/0000000000000000000000000000000000000000000000000000000000000000"
+		let _ <- PackageIndex("acme/money").append(Line {
+			name: "acme/money",
+			version: "1.0.0",
+			checksum: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+			deps: [],
+			npm: [],
+			toolchain: None,
+			yanked: false,
+			withdrawn: None,
+			sig: "c2ln",
+		})
+		let _ <- Store.put(key, Bytes.fromUtf8("tree"))
+		let _ <- Backup.put(key, Bytes.fromUtf8("tree"))
+		let _ <- OrgUsage("acme").add(10)
+		let r <- operator.POST(
+			"/_/operator/withdraw/:org/:package/:version",
+			"acme",
+			"money",
+			"1.0.0",
+			WithdrawRequest { reason: "malware" },
+			RequestHeaders.of(["Authorization: Bearer op"])
+		) by Visitor
+		expect r is Ok(a) && a.archive == "deleted" && a.edge == "purged" && a.catalogue == "stale"
+		// The catalogue fails last and alone: everything before it was done.
+		let stored <- Store.head(key)
+		expect stored == None
+		let backed <- Backup.head(key)
+		expect backed == None
+		let used <- OrgUsage("acme").used()
+		expect used == 6
+		expect Edge.purge called once with prefixes == ["/_/dl/sha256/0000000000000000000000000000000000000000000000000000000000000000", "/acme/money"]
+		let log <- Takedowns(TakedownsKey).list()
+		expect log.map((t) => t.catalogue) == ["stale"]
+		// Stale is interrupted: a repeat is not a 409, and runs the sync and the purge again.
+		let again <- operator.POST(
+			"/_/operator/withdraw/:org/:package/:version",
+			"acme",
+			"money",
+			"1.0.0",
+			WithdrawRequest { reason: "malware" },
+			RequestHeaders.of(["Authorization: Bearer op"])
+		) by Visitor
+		expect again is Ok(a) && a.archive == "finished" && a.catalogue == "stale"
+		expect Edge.purge called 2 times
+		// The refund is guarded by the store's head, taken before the delete: a repeat
+		// finds nothing there, so it never gives the bytes back twice.
+		let usedAfter <- OrgUsage("acme").used()
+		expect usedAfter == 6
+	}
+
+	case "a repeat of a takedown logged stale rebuilds the catalogue, purges once, then is 409" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"037aeaeaf4bbf26ddabe7256a8294dc52da48d575a1247b5c2598c47de7aebab\",\"organisations\":[],\"can\":[\"withdraw\"]}]"))
+		let sum = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+		let _ <- PackageIndex("acme/money").append(Line {
+			name: "acme/money",
+			version: "1.0.0",
+			checksum: sum,
+			deps: [],
+			npm: [],
+			toolchain: None,
+			yanked: false,
+			withdrawn: None,
+			sig: "c2ln",
+		})
+		let _ <- PackageIndex("acme/other").append(Line {
+			name: "acme/other",
+			version: "1.0.0",
+			checksum: "sha256-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+			deps: [],
+			npm: [],
+			toolchain: None,
+			yanked: false,
+			withdrawn: None,
+			sig: "c2ln",
+		})
+		let _ <- CatalogueWriter(MarkerWriter).ready()
+		let _ <- Catalogue(CatalogueKey).sync()
+		// A takedown that deleted, purged and logged everything, but whose catalogue
+		// couldn't be rebuilt.
+		let _ <- PackageIndex("acme/money").withdraw("1.0.0", "malware")
+		let _ <- Takedowns(TakedownsKey).log(TakedownRecord {
+			at: 1,
+			tokenId: "037aeaeaf4bbf26ddabe7256a8294dc52da48d575a1247b5c2598c47de7aebab",
+			package: "acme/money",
+			version: "1.0.0",
+			checksum: sum,
+			reason: "malware",
+			archive: "deleted",
+			edge: "purged",
+			catalogue: "stale",
+		})
+		let repeat <- operator.POST(
+			"/_/operator/withdraw/:org/:package/:version",
+			"acme",
+			"money",
+			"1.0.0",
+			WithdrawRequest { reason: "malware" },
+			RequestHeaders.of(["Authorization: Bearer op"])
+		) by Visitor
+		expect repeat is Ok(a)
+			&& a.archive == "finished"
+			&& a.edge == "purged"
+			&& a.catalogue == "rebuilt"
+		expect Edge.purge called once with prefixes == ["/_/dl/sha256/0000000000000000000000000000000000000000000000000000000000000000", "/acme/money", "/_/catalogue."]
+		let doc <- Store.get("_/served/catalogue.json")
+		expect doc.andThen((b) => b.decodeUtf8()).map((t) => !t.contains("acme/money")
+			&& t.contains("acme/other")) == Some(true)
+		let done <- operator.POST(
+			"/_/operator/withdraw/:org/:package/:version",
+			"acme",
+			"money",
+			"1.0.0",
+			WithdrawRequest { reason: "malware" },
+			RequestHeaders.of(["Authorization: Bearer op"])
+		) by Visitor
+		expect done is RawError(409, _, _)
+		expect Edge.purge called once
+		let log <- Takedowns(TakedownsKey).list()
+		expect log.map((t) => t.catalogue) == ["stale", "rebuilt"]
+	}
+
+	case "a takedown whose row wasn't written is stale, never rebuilt" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"037aeaeaf4bbf26ddabe7256a8294dc52da48d575a1247b5c2598c47de7aebab\",\"organisations\":[],\"can\":[\"withdraw\"]}]"))
+		stub CatalogueWriter.row(_) faulted
+		let line = Line {
+			name: "acme/money",
+			version: "1.0.0",
+			checksum: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+			deps: [],
+			npm: [],
+			toolchain: None,
+			yanked: false,
+			withdrawn: None,
+			sig: "c2ln",
+		}
+		let _ <- PackageIndex("acme/money").append(line)
+		let _ <- Store.put(
+			"_/catalogue/acme/money",
+			Bytes.fromUtf8(renderRow(catalogueRow("acme/money", [line])))
+		)
+		let _ <- CatalogueWriter(MarkerWriter).ready()
+		let _ <- Catalogue(CatalogueKey).sync()
+		let r <- operator.POST(
+			"/_/operator/withdraw/:org/:package/:version",
+			"acme",
+			"money",
+			"1.0.0",
+			WithdrawRequest { reason: "malware" },
+			RequestHeaders.of(["Authorization: Bearer op"])
+		) by Visitor
+		// The sync finds the rows unchanged and says current; the takedown knows
+		// better, from the failed row write.
+		expect r is Ok(a) && a.catalogue == "stale"
+		expect Edge.purge called once with prefixes == ["/_/dl/sha256/0000000000000000000000000000000000000000000000000000000000000000", "/acme/money"]
+	}
+
+	case "a repeat of a takedown whose row was left stale rewrites it and rebuilds the catalogue" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"037aeaeaf4bbf26ddabe7256a8294dc52da48d575a1247b5c2598c47de7aebab\",\"organisations\":[],\"can\":[\"withdraw\"]}]"))
+		let sample = (version: String, checksum: String) => Line {
+			name: "acme/money",
+			version: version,
+			checksum: checksum,
+			deps: [],
+			npm: [],
+			toolchain: None,
+			yanked: false,
+			withdrawn: None,
+			sig: "c2ln",
+		}
+		let sum = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+		let first = sample("1.0.0", sum)
+		let second = sample("1.0.1", "sha256-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=")
+		let before = [first, second]
+		let _ <- PackageIndex("acme/money").append(first)
+		let _ <- PackageIndex("acme/money").append(second)
+		let _ <- CatalogueWriter(MarkerWriter).ready()
+		let _ <- Catalogue(CatalogueKey).sync()
+		let _ <- PackageIndex("acme/money").withdraw("1.0.0", "malware")
+		// The takedown's row write failed: the row is as it was before it.
+		let _ <- Store.put(
+			"_/catalogue/acme/money",
+			Bytes.fromUtf8(renderRow(catalogueRow("acme/money", before)))
+		)
+		let _ <- Takedowns(TakedownsKey).log(TakedownRecord {
+			at: 1,
+			tokenId: "037aeaeaf4bbf26ddabe7256a8294dc52da48d575a1247b5c2598c47de7aebab",
+			package: "acme/money",
+			version: "1.0.0",
+			checksum: sum,
+			reason: "malware",
+			archive: "deleted",
+			edge: "purged",
+			catalogue: "stale",
+		})
+		let repeat <- operator.POST(
+			"/_/operator/withdraw/:org/:package/:version",
+			"acme",
+			"money",
+			"1.0.0",
+			WithdrawRequest { reason: "malware" },
+			RequestHeaders.of(["Authorization: Bearer op"])
+		) by Visitor
+		expect repeat is Ok(a) && a.archive == "finished" && a.catalogue == "rebuilt"
+		expect Edge.purge called once with prefixes == ["/_/dl/sha256/0000000000000000000000000000000000000000000000000000000000000000", "/acme/money", "/_/catalogue."]
+		let doc <- Store.get("_/served/catalogue.json")
+		expect doc
+			.andThen((b) => b.decodeUtf8())
+			.map((t) => t.contains("\"withdrawn\":1")) == Some(true)
+	}
+
+	case "a repeat of a takedown that was never logged logs it, and rebuilds the catalogue" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"037aeaeaf4bbf26ddabe7256a8294dc52da48d575a1247b5c2598c47de7aebab\",\"organisations\":[],\"can\":[\"withdraw\"]}]"))
+		let sample = (name: String, checksum: String) => Line {
+			name: name,
+			version: "1.0.0",
+			checksum: checksum,
+			deps: [],
+			npm: [],
+			toolchain: None,
+			yanked: false,
+			withdrawn: None,
+			sig: "c2ln",
+		}
+		let _ <- PackageIndex("acme/money").append(sample(
+			"acme/money",
+			"sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+		))
+		let _ <- PackageIndex("acme/other").append(sample(
+			"acme/other",
+			"sha256-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+		))
+		let _ <- CatalogueWriter(MarkerWriter).ready()
+		let _ <- Catalogue(CatalogueKey).sync()
+		// A takedown that withdrew the line and then died: nothing deleted, refunded or logged.
+		let _ <- PackageIndex("acme/money").withdraw("1.0.0", "malware")
+		let repeat <- operator.POST(
+			"/_/operator/withdraw/:org/:package/:version",
+			"acme",
+			"money",
+			"1.0.0",
+			WithdrawRequest { reason: "malware" },
+			RequestHeaders.of(["Authorization: Bearer op"])
+		) by Visitor
+		expect repeat is Ok(a) && a.archive == "finished" && a.catalogue == "rebuilt"
+		expect Edge.purge called once with prefixes == ["/_/dl/sha256/0000000000000000000000000000000000000000000000000000000000000000", "/acme/money", "/_/catalogue."]
+		let log <- Takedowns(TakedownsKey).list()
+		expect log.map((t) => t.catalogue) == ["rebuilt"]
+		let doc <- Store.get("_/served/catalogue.json")
+		expect doc.andThen((b) => b.decodeUtf8()).map((t) => !t.contains("acme/money")
+			&& t.contains("acme/other")) == Some(true)
+	}
+
+	case "a repeat of a yank rewrites a row a failed write left stale, so the document follows" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"037aeaeaf4bbf26ddabe7256a8294dc52da48d575a1247b5c2598c47de7aebab\",\"organisations\":[\"acme\"],\"can\":[\"yank\"]}]"))
+		let line = Line {
+			name: "acme/money",
+			version: "1.0.0",
+			checksum: "sha256-AAAA",
+			deps: [],
+			npm: [],
+			toolchain: None,
+			yanked: false,
+			withdrawn: None,
+			sig: "c2ln",
+		}
+		let _ <- PackageIndex("acme/money").append(line)
+		let _ <- CatalogueWriter(MarkerWriter).ready()
+		let _ <- Catalogue(CatalogueKey).sync()
+		// A yank whose row write failed: the index says yanked, the row says not.
+		let _ <- PackageIndex("acme/money").setYanked("1.0.0", true)
+		let _ <- Store.put(
+			"_/catalogue/acme/money",
+			Bytes.fromUtf8(renderRow(catalogueRow("acme/money", [line])))
+		)
+		let repeat <- api.POST(
+			"/_/api/:org/:package/:version/yank",
+			"acme",
+			"money",
+			"1.0.0",
+			RequestHeaders.of(["Authorization: Bearer op"])
+		) by Visitor
+		expect repeat is Ok(_)
+		expect Edge.purge called once with prefixes == ["/acme/money", "/_/catalogue."]
+		let doc <- Store.get("_/served/catalogue.json")
+		expect doc
+			.andThen((b) => b.decodeUtf8())
+			.map((t) => t.contains("\"allYanked\":true")) == Some(true)
+	}
+
+	case "a takedown of a shared tree rebuilds the catalogue and purges its prefix with the index file" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"037aeaeaf4bbf26ddabe7256a8294dc52da48d575a1247b5c2598c47de7aebab\",\"organisations\":[],\"can\":[\"withdraw\"]}]"))
+		let sample = (version: String) => Line {
+			name: "acme/money",
+			version: version,
+			checksum: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+			deps: [],
+			npm: [],
+			toolchain: None,
+			yanked: false,
+			withdrawn: None,
+			sig: "c2ln",
+		}
+		let _ <- PackageIndex("acme/money").append(sample("1.0.0"))
+		let _ <- PackageIndex("acme/money").append(sample("1.0.1"))
+		let _ <- CatalogueWriter(MarkerWriter).ready()
+		let _ <- Catalogue(CatalogueKey).sync()
+		let r <- operator.POST(
+			"/_/operator/withdraw/:org/:package/:version",
+			"acme",
+			"money",
+			"1.0.0",
+			WithdrawRequest { reason: "legal" },
+			RequestHeaders.of(["Authorization: Bearer op"])
+		) by Visitor
+		expect r is Ok(a) && a.archive == "shared" && a.edge == "kept" && a.catalogue == "rebuilt"
+		expect Edge.purge called once with prefixes == ["/acme/money", "/_/catalogue."]
+		let doc <- Store.get("_/served/catalogue.json")
+		expect doc.andThen((b) => b.decodeUtf8()).map((t) => t.contains("\"withdrawn\":1")
+			&& t.contains("\"latest\":\"1.0.1\"")) == Some(true)
+	}
+
+	case "a block and an unblock are in the document at once, a repeat purges nothing, and the marker follows the state" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"bf044edd3bd826f36317a968e1a05c711df05d28cd49f31bd3583068fdc0c6ea\",\"organisations\":[],\"can\":[\"operate\"]}]"))
+		stub Secrets.get(_) returns None
+		let operatorHeaders = RequestHeaders.of(["Authorization: Bearer bynk_operator-test"])
+		let ann = GitHubUser {
+			id: 1,
+			login: "ann",
+		}
+		let _ <- Organisation("evil").claim(ann, false, None)
+		let sample = (name: String) => Line {
+			name: name,
+			version: "1.0.0",
+			checksum: "sha256-\(name)",
+			deps: [],
+			npm: [],
+			toolchain: None,
+			yanked: false,
+			withdrawn: None,
+			sig: "c2ln",
+		}
+		let _ <- PackageIndex("evil/pkg").append(sample("evil/pkg"))
+		let _ <- PackageIndex("acme/money").append(sample("acme/money"))
+		let _ <- CatalogueWriter(MarkerWriter).ready()
+		let first <- Catalogue(CatalogueKey).sync()
+		expect first == Wrote(2)
+		let blocked <- account.PUT(
+			"/_/account/orgs/:org/blocked",
+			"evil",
+			BlockRequest { blocked: true },
+			operatorHeaders
+		) by Visitor
+		expect blocked is Ok(_)
+		expect Edge.purge called once with prefixes == ["/_/catalogue."]
+		let marker <- Store.head("_/catalogue/_blocked/evil")
+		expect marker.isSome()
+		let doc <- Store.get("_/served/catalogue.json")
+		let text = doc.andThen((b) => b.decodeUtf8()).getOrElse("")
+		expect text.contains("acme/money")
+		expect !text.contains("evil/pkg")
+		// The same block again changes nothing, so it purges nothing.
+		let repeat <- account.PUT(
+			"/_/account/orgs/:org/blocked",
+			"evil",
+			BlockRequest { blocked: true },
+			operatorHeaders
+		) by Visitor
+		expect repeat is Ok(_)
+		expect Edge.purge called once
+		let unblocked <- account.PUT(
+			"/_/account/orgs/:org/blocked",
+			"evil",
+			BlockRequest { blocked: false },
+			operatorHeaders
+		) by Visitor
+		expect unblocked is Ok(_)
+		expect Edge.purge called 2 times
+		let gone <- Store.head("_/catalogue/_blocked/evil")
+		expect gone == None
+		let back <- Store.get("_/served/catalogue.json")
+		expect back.andThen((b) => b.decodeUtf8()).map((t) => t.contains("evil/pkg")) == Some(true)
+	}
+
+	case "a block and an unblock applied in either order leave the marker equal to the agent's state" {
+		let ann = GitHubUser {
+			id: 1,
+			login: "ann",
+		}
+		let _ <- Organisation("evil").claim(ann, false, None)
+		let _ <- Organisation("evil").setBlocked(Operator, true)
+		let _ <- Organisation("evil").setBlocked(Operator, false)
+		let a <- Organisation("evil").status(None)
+		let ma <- Store.head("_/catalogue/_blocked/evil")
+		expect !a.blocked && ma == None
+		let _ <- Organisation("evil").setBlocked(Operator, false)
+		let _ <- Organisation("evil").setBlocked(Operator, true)
+		let b <- Organisation("evil").status(None)
+		let mb <- Store.head("_/catalogue/_blocked/evil")
+		expect b.blocked && mb.isSome()
+	}
+
+	case "a repeat of a block rewrites a marker a failed write left behind, and still purges nothing" {
+		let ann = GitHubUser {
+			id: 1,
+			login: "ann",
+		}
+		let _ <- Organisation("evil").claim(ann, false, None)
+		let first <- Organisation("evil").setBlocked(Operator, true)
+		expect first is BlockFlipped
+		let _ <- Store.delete("_/catalogue/_blocked/evil")
+		let again <- Organisation("evil").setBlocked(Operator, true)
+		expect again is BlockSame
+		let marker <- Store.head("_/catalogue/_blocked/evil")
+		expect marker.isSome()
+	}
+
+	case "a block whose marker write faults stands, and the answer is as before" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"bf044edd3bd826f36317a968e1a05c711df05d28cd49f31bd3583068fdc0c6ea\",\"organisations\":[],\"can\":[\"operate\"]}]"))
+		stub Secrets.get(_) returns None
+		stub CatalogueWriter.marker(_) faulted
+		let ann = GitHubUser {
+			id: 1,
+			login: "ann",
+		}
+		let _ <- Organisation("evil").claim(ann, false, None)
+		let blocked <- account.PUT(
+			"/_/account/orgs/:org/blocked",
+			"evil",
+			BlockRequest { blocked: true },
+			RequestHeaders.of(["Authorization: Bearer bynk_operator-test"])
+		) by Visitor
+		expect blocked is Ok(_)
+		let status <- Organisation("evil").status(None)
+		expect status.blocked
+		// The marker isn't there, so the document can't follow the block: no purge
+		// is spent on a document that still lists the organisation.
+		expect Edge.purge called 0 times
+	}
+
+	case "the export's marker repair is the agent's own, from its current state" {
+		let ann = GitHubUser {
+			id: 1,
+			login: "ann",
+		}
+		let _ <- Organisation("evil").claim(ann, true, None)
+		let _ <- Store.delete("_/catalogue/_blocked/evil")
+		let _ <- Organisation("evil").repairMarker()
+		let back <- Store.head("_/catalogue/_blocked/evil")
+		expect back.isSome()
+		// A block lifted after the pass read the state is what the repair sees.
+		let _ <- Organisation("evil").setBlocked(Operator, false)
+		let _ <- Organisation("evil").repairMarker()
+		let gone <- Store.head("_/catalogue/_blocked/evil")
+		expect gone == None
+	}
+
+	case "a block by someone who isn't the owner changes no marker or document and purges nothing" {
+		let ann = GitHubUser {
+			id: 1,
+			login: "ann",
+		}
+		let cy = GitHubUser {
+			id: 3,
+			login: "cy",
+		}
+		let _ <- Organisation("acme").claim(ann, false, None)
+		let _ <- PackageIndex("acme/money").append(Line {
+			name: "acme/money",
+			version: "1.0.0",
+			checksum: "sha256-AAAA",
+			deps: [],
+			npm: [],
+			toolchain: None,
+			yanked: false,
+			withdrawn: None,
+			sig: "c2ln",
+		})
+		let _ <- CatalogueWriter(MarkerWriter).ready()
+		let _ <- Catalogue(CatalogueKey).sync()
+		let docBefore <- Store.get("_/served/catalogue.json")
+		let cyIn <- Accounts.signIn(cy)
+		let refused <- account.PUT(
+			"/_/account/orgs/:org/blocked",
+			"acme",
+			BlockRequest { blocked: true },
+			RequestHeaders.of(["Authorization: Bearer ".concat(cyIn.token)])
+		) by Visitor
+		expect refused is RawError(_, _, _)
+		let anonymous <- account.PUT(
+			"/_/account/orgs/:org/blocked",
+			"acme",
+			BlockRequest { blocked: true },
+			RequestHeaders.empty()
+		) by Visitor
+		expect anonymous is RawError(401, _, _)
+		expect Edge.purge called 0 times
+		let marker <- Store.head("_/catalogue/_blocked/acme")
+		expect marker == None
+		let docAfter <- Store.get("_/served/catalogue.json")
+		expect docAfter == docBefore
+		let status <- Organisation("acme").status(None)
+		expect !status.blocked
+	}
+
+	case "a claim that blocks takes the name's packages out of the document, once, and one that doesn't purges nothing" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"bf044edd3bd826f36317a968e1a05c711df05d28cd49f31bd3583068fdc0c6ea\",\"organisations\":[],\"can\":[\"operate\"]}]"))
+		stub Secrets.get(_) returns None
+		stub Fetch.send(_) returns Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":3,\"login\":\"cy\"}" })
+		let operatorHeaders = RequestHeaders.of(["Authorization: Bearer bynk_operator-test"])
+		let sample = (name: String) => Line {
+			name: name,
+			version: "1.0.0",
+			checksum: "sha256-\(name)",
+			deps: [],
+			npm: [],
+			toolchain: None,
+			yanked: false,
+			withdrawn: None,
+			sig: "c2ln",
+		}
+		// Packages seeded under names nobody has claimed yet.
+		let _ <- PackageIndex("held/pkg").append(sample("held/pkg"))
+		let _ <- PackageIndex("plain/pkg").append(sample("plain/pkg"))
+		let _ <- CatalogueWriter(MarkerWriter).ready()
+		let _ <- Catalogue(CatalogueKey).sync()
+		let plain <- account.POST(
+			"/_/account/orgs/:org",
+			"plain",
+			ClaimRequest {
+				block: false,
+				owner: Some("cy"),
+			},
+			operatorHeaders
+		) by Visitor
+		expect plain is Created(_)
+		expect Edge.purge called 0 times
+		let held <- account.POST(
+			"/_/account/orgs/:org",
+			"held",
+			ClaimRequest {
+				block: true,
+				owner: Some("cy"),
+			},
+			operatorHeaders
+		) by Visitor
+		expect held is Created(_)
+		expect Edge.purge called once with prefixes == ["/_/catalogue."]
+		let marker <- Store.head("_/catalogue/_blocked/held")
+		expect marker.isSome()
+		let doc <- Store.get("_/served/catalogue.json")
+		let text = doc.andThen((b) => b.decodeUtf8()).getOrElse("")
+		expect text.contains("plain/pkg")
+		expect !text.contains("held/pkg")
+		// A repeat of the claim is the owner's own name again: nothing changes.
+		let again <- account.POST(
+			"/_/account/orgs/:org",
+			"held",
+			ClaimRequest {
+				block: true,
+				owner: Some("cy"),
+			},
+			operatorHeaders
+		) by Visitor
+		expect again is Ok(_)
+		expect Edge.purge called once
+	}
+
+	case "a restore of a blocked organisation takes its packages out of the document, once" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"037aeaeaf4bbf26ddabe7256a8294dc52da48d575a1247b5c2598c47de7aebab\",\"organisations\":[],\"can\":[\"operate\"]}]"))
+		let _ <- PackageIndex("held/pkg").append(Line {
+			name: "held/pkg",
+			version: "1.0.0",
+			checksum: "sha256-AAAA",
+			deps: [],
+			npm: [],
+			toolchain: None,
+			yanked: false,
+			withdrawn: None,
+			sig: "c2ln",
+		})
+		let _ <- CatalogueWriter(MarkerWriter).ready()
+		let _ <- Catalogue(CatalogueKey).sync()
+		let export = OrgExport {
+			name: "held",
+			owner: Some(GitHubUser { id: 3, login: "cy" }),
+			members: [GitHubUser { id: 3, login: "cy" }],
+			blocked: true,
+			trusted: [],
+			github: None,
+		}
+		let restored <- operator.PUT(
+			"/_/operator/orgs/:org",
+			"held",
+			export,
+			RequestHeaders.of(["Authorization: Bearer op"])
+		) by Visitor
+		expect restored is Created(_)
+		expect Edge.purge called once with prefixes == ["/_/catalogue."]
+		let marker <- Store.head("_/catalogue/_blocked/held")
+		expect marker.isSome()
+		let doc <- Store.get("_/served/catalogue.json")
+		expect doc.andThen((b) => b.decodeUtf8()).map((t) => !t.contains("held/pkg")) == Some(true)
+		// Repeating the restore changes nothing and purges nothing.
+		let again <- operator.PUT(
+			"/_/operator/orgs/:org",
+			"held",
+			export,
+			RequestHeaders.of(["Authorization: Bearer op"])
+		) by Visitor
+		expect again is Ok(_)
+		expect Edge.purge called once
+	}
+
+	case "a restore of an organisation that isn't blocked leaves the catalogue and the edge alone" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"037aeaeaf4bbf26ddabe7256a8294dc52da48d575a1247b5c2598c47de7aebab\",\"organisations\":[],\"can\":[\"operate\"]}]"))
+		let restored <- operator.PUT(
+			"/_/operator/orgs/:org",
+			"acme",
+			OrgExport {
+				name: "acme",
+				owner: Some(GitHubUser { id: 3, login: "cy" }),
+				members: [GitHubUser { id: 3, login: "cy" }],
+				blocked: false,
+				trusted: [],
+				github: None,
+			},
+			RequestHeaders.of(["Authorization: Bearer op"])
+		) by Visitor
+		expect restored is Created(_)
+		expect Edge.purge called 0 times
+		let marker <- Store.head("_/catalogue/_blocked/acme")
+		expect marker == None
+	}
+
+	case "the export's pass repairs a missing row, a stale row, and a seeded package that has none" {
+		let sample = (name: String) => Line {
+			name: name,
+			version: "1.0.0",
+			checksum: "sha256-\(name)",
+			deps: [],
+			npm: [],
+			toolchain: None,
+			yanked: false,
+			withdrawn: None,
+			sig: "c2ln",
+		}
+		let _ <- PackageIndex("acme/missing").append(sample("acme/missing"))
+		let _ <- PackageIndex("acme/stale").append(sample("acme/stale"))
+		// A seeded package never passed through a `PackageIndex`: its index file is all
+		// there is.
+		let _ <- Store.put("acme/seeded", Bytes.fromUtf8(renderIndex([sample("acme/seeded")])))
+		let _ <- Store.delete("_/catalogue/acme/missing")
+		let _ <- Store.put(
+			"_/catalogue/acme/stale",
+			Bytes.fromUtf8(renderRow(CatalogueRow {
+				row: 1,
+				name: "acme/stale",
+				latest: Some("0.0.1"),
+				versions: 9,
+				yanked: 9,
+				withdrawn: 0,
+				allYanked: true,
+			}))
+		)
+		let _ <- Store.delete("_/catalogue/acme/seeded")
+		let started <- Exporter.tick(0)
+		expect started is Started
+		let copied <- Exporter.tick(1)
+		expect copied is Copied(3)
+		let done <- Exporter.tick(2)
+		expect done is Finished(p) && p.packages == 3 && p.failures == 0
+		let expected = (name: String) => Some(Bytes.fromUtf8(renderRow(catalogueRow(
+			name,
+			[sample(name)]
+		))))
+		let missing <- Store.get("_/catalogue/acme/missing")
+		expect missing == expected("acme/missing")
+		let stale <- Store.get("_/catalogue/acme/stale")
+		expect stale == expected("acme/stale")
+		let seeded <- Store.get("_/catalogue/acme/seeded")
+		expect seeded == expected("acme/seeded")
+		// Derived objects are repaired, not backed up.
+		let backedRow <- Backup.head("_/catalogue/acme/missing")
+		expect backedRow == None
+	}
+
+	case "the export's pass repairs a missing marker and a stale one, from the organisations" {
+		let ann = GitHubUser {
+			id: 1,
+			login: "ann",
+		}
+		let _ <- Organisation("held").claim(ann, true, None)
+		let _ <- Organisation("open").claim(ann, false, None)
+		let _ <- Directory(DirectoryKey).add("held")
+		let _ <- Directory(DirectoryKey).add("open")
+		// The marker of a blocked organisation is lost, and an unblocked one's is left over.
+		let _ <- Store.delete("_/catalogue/_blocked/held")
+		let _ <- Store.put("_/catalogue/_blocked/open", Bytes.fromUtf8("1"))
+		let _ <- Exporter.tick(0)
+		let _ <- Exporter.tick(1)
+		let done <- Exporter.tick(2)
+		expect done is Finished(p) && p.organisations == 2
+		let held <- Store.head("_/catalogue/_blocked/held")
+		expect held.isSome()
+		let open <- Store.head("_/catalogue/_blocked/open")
+		expect open == None
+		// And what the repair put right is what the document applies.
+		let _ <- PackageIndex("held/pkg").append(Line {
+			name: "held/pkg",
+			version: "1.0.0",
+			checksum: "sha256-AAAA",
+			deps: [],
+			npm: [],
+			toolchain: None,
+			yanked: false,
+			withdrawn: None,
+			sig: "c2ln",
+		})
+		let _ <- CatalogueWriter(MarkerWriter).ready()
+		let synced <- Catalogue(CatalogueKey).sync()
+		expect synced == Wrote(0)
+	}
+
+	case "an export pass whose row repair faults still finishes, and backs the package up" {
+		stub CatalogueWriter.row(_) faulted
+		let line = Line {
+			name: "acme/money",
+			version: "1.0.0",
+			checksum: "sha256-AAAA",
+			deps: [],
+			npm: [],
+			toolchain: None,
+			yanked: false,
+			withdrawn: None,
+			sig: "c2ln",
+		}
+		let _ <- PackageIndex("acme/money").append(line)
+		let _ <- Exporter.tick(0)
+		let _ <- Exporter.tick(1)
+		let done <- Exporter.tick(2)
+		expect done is Finished(p) && p.packages == 1 && p.failures == 0
+		let lines <- Backup.get("agents/packages/acme/money.json")
+		expect lines == Some(Bytes.fromUtf8(Json.encode([line])))
+	}
+}

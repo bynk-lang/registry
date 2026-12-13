@@ -207,7 +207,7 @@ suite registry.store {
 		let r <- PackageIndex("acme/gone").setYanked("0.9.0", false)
 		expect r is WithdrawnFinal
 		let y <- PackageIndex("acme/gone").setYanked("0.9.0", true)
-		expect y is Changed
+		expect y is Changed(_)
 	}
 
 	case "yanking flips the flag, and a missing version is reported" {
@@ -224,7 +224,7 @@ suite registry.store {
 		}
 		let _ <- PackageIndex("acme/money").append(sample("1.0.0", "sha256-AAAA"))
 		let yanked <- PackageIndex("acme/money").setYanked("1.0.0", true)
-		expect yanked is Changed
+		expect yanked is Changed(_)
 		let missing <- PackageIndex("acme/money").setYanked("2.0.0", true)
 		expect missing is NoSuchVersion
 	}

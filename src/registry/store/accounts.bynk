@@ -192,7 +192,7 @@ service account from http {
 	on POST("/_/account/orgs/:org") (org: String, body: ClaimRequest, headers: RequestHeaders)
 		-> Effect[HttpResult[ClaimAnswer]]
 		by v: Visitor
-		given Accounts, Claimants, GitHub, NameBindings, Clock
+		given Accounts, Claimants, GitHub, NameBindings, Clock, CatalogueSync
 	{
 		let who <- Accounts.principal(headers.bearer())
 		match who {
@@ -271,6 +271,13 @@ service account from http {
 									match claimed {
 										ClaimedNow => {
 											let _ <- Directory(DirectoryKey).add(org)
+											// A claim that blocks hides any packages already under the
+											// name from the catalogue's document.
+											let _ <- if body.block {
+												CatalogueSync.organisationChanged(org, true, true)
+											} else {
+												Effect.pure(())
+											}
 											Created(ClaimAnswer {
 												org: org,
 												owner: me.login,
@@ -333,6 +340,13 @@ service account from http {
 						match claimed {
 							ClaimedNow => {
 								let _ <- Directory(DirectoryKey).add(org)
+								// A claim that blocks hides any packages already under the name
+								// from the catalogue's document.
+								let _ <- if body.block {
+									CatalogueSync.organisationChanged(org, true, true)
+								} else {
+									Effect.pure(())
+								}
 								Created(ClaimAnswer {
 									org: org,
 									owner: user.login,
@@ -397,13 +411,22 @@ service account from http {
 		org: String,
 		body: BlockRequest,
 		headers: RequestHeaders
-	) -> Effect[HttpResult[Acknowledged]] by v: Visitor given Accounts {
+	) -> Effect[HttpResult[Acknowledged]] by v: Visitor given Accounts, CatalogueSync {
 		let who <- Accounts.principal(headers.bearer())
 		match who {
 			None => signInFirst[Acknowledged](),
 			Some(p) => {
 				let changed <- Organisation(org).setBlocked(p, body.blocked)
-				changedAnswer(changed, org)
+				match changed {
+					BlockRefused(why) => changedAnswer(why, org),
+					BlockSame => changedAnswer(Done, org),
+					BlockFlipped => {
+						// The document follows the block, and the edge's copy is purged,
+						// only when the block flipped: a repeat purges nothing.
+						let _ <- CatalogueSync.organisationChanged(org, body.blocked, true)
+						changedAnswer(Done, org)
+					},
+				}
 			},
 		}
 	}

@@ -144,6 +144,9 @@ assert a["archive"] == "deleted", a
 # `bynk dev` has no edge cache: the purge is a logged no-op that succeeds.
 assert a["edge"] == "purged", a
 assert a["version"] == "0.1.0" and a["reason"] == sys.argv[2], a
+# This registry was never backfilled, so there is no catalogue to rebuild (the
+# document's own takedown is in check-catalogue.sh).
+assert a["catalogue"] == "none", a
 PY
 [[ "$(withdraw "$withdrawer" 0.1.0 "$reason")" == 409 ]] || fail "a repeated takedown wasn't 409"
 echo "check-withdraw: an operator took $org/greeting 0.1.0 down"
@@ -191,6 +194,7 @@ assert len(log) == 1, log
 t = log[0]
 assert t["package"] == sys.argv[1] and t["version"] == "0.1.0" and t["archive"] == "deleted", t
 assert t["edge"] == "purged", t
+assert t["catalogue"] == "none", t
 assert t["tokenId"] == hashlib.sha256(sys.argv[2].encode()).hexdigest(), t
 ' "$org/greeting" "$withdrawer" || fail "the takedown log is wrong"
 

@@ -543,6 +543,119 @@ service catalogueTick from cron {
 }
 
 ---
+What became of the catalogue after a change to a package or an organisation,
+as a takedown's answer and log say it: `rebuilt` (the document was built from
+rows that include the change, or already was), `stale` (it wasn't: the sync
+faulted, was busy or lost its races, or the package's row wasn't written, so
+the minute tick, a repeat or the export's repair finishes it), or `none` (the
+rows aren't backfilled, so no document is served and there is nothing to
+rebuild). `row` is whether the package's row was written, `true` where the
+change is an organisation's.
+---
+fn catalogueState(row: Bool, done: Option[Assembly]) -> String {
+	match done {
+		Some(NotReady) => "none",
+		Some(Wrote(_)) => if row { "rebuilt" } else { "stale" },
+		Some(Current) => if row { "rebuilt" } else { "stale" },
+		_ => "stale",
+	}
+}
+
+---
+What a change adds to the one purge it already makes, so the edge doesn't keep
+the old document for its 60 seconds: the document's prefix, which matches
+`/_/catalogue.json` and `/_/catalogue.<n>.json` and, as an organisation name
+has no `.`, no index file. Only a document that was rebuilt is purged: a purge
+before it would refill the edge with the old one.
+---
+fn cataloguePurge(state: String) -> List[String] {
+	if state == "rebuilt" { ["/_/catalogue."] } else { [] }
+}
+
+---
+Rebuilds the catalogue's document after a change. `sync` is called with
+`.outcome` (ADR 0944), so a fault, a busy agent or a lost race comes back as a
+`stale` and a warning, never a failed request: the change stands, and the
+minute tick, a repeat or the export's repair finishes the catalogue.
+---
+capability CatalogueSync {
+	fn rebuilt(row: Bool) -> Effect[String]
+	---
+	Rebuild after a change to an organisation (a block, an unblock, a claim
+	that blocks, a restore) to `blocked`: a marker that isn't what `blocked`
+	says (its write failed) makes the rebuild `stale`, and nothing is purged.
+	The one purge, of the document's prefix, is made
+	only when `purge` says the block flipped and only if the document was
+	rebuilt. A repeat of a change passes `false` and purges nothing, so an owner
+	toggling a block can't run the edge's purge budget down (design, section 5).
+	---
+	fn organisationChanged(org: String, blocked: Bool, purge: Bool) -> Effect[()]
+}
+
+provides CatalogueSync = AgentSync given Assembler, Logger, Edge, Store {
+	fn rebuilt(row: Bool) -> Effect[String] {
+		let done <- Catalogue(CatalogueKey).sync.outcome()
+		let state = catalogueState(row, match done {
+			Handled(a) => Some(a),
+			_ => None,
+		})
+		if state == "stale" {
+			let _ <- Logger.warn("the catalogue wasn't rebuilt after a change; the change stands")
+			Effect.pure(state)
+		} else {
+			Effect.pure(state)
+		}
+	}
+
+	fn organisationChanged(org: String, blocked: Bool, purge: Bool) -> Effect[()] {
+		// The marker must be what the organisation's state says, or the document
+		// can't follow it: a marker write that failed is stale, not rebuilt.
+		let none: Option[R2Object] = None
+		let held <- match blockedMarkerKey(org) {
+			Some(key) => Store.head(key),
+			None => Effect.pure(none),
+		}
+		let done <- Catalogue(CatalogueKey).sync.outcome()
+		let state = catalogueState(held.isSome() == blocked, match done {
+			Handled(a) => Some(a),
+			_ => None,
+		})
+		let _ <- if state == "stale" {
+			Logger.warn("the catalogue wasn't rebuilt after a change; the change stands")
+		} else {
+			Effect.pure(())
+		}
+		if purge && state == "rebuilt" {
+			let _ <- Edge.purge(cataloguePurge(state))
+			Effect.pure(())
+		} else {
+			Effect.pure(())
+		}
+	}
+}
+
+---
+An organisation's blocked marker, written inside the `Organisation` agent's own
+call that changes `blocked` (as rows are written inside `PackageIndex`), so
+markers follow the agent's order. `set` swallows a failed write, as a row's is
+(the call is made with `.outcome`): the block stands, and a repeat of it, the
+backfill or the export's reconciliation writes the marker again.
+---
+capability BlockMarkers {
+	fn set(org: String, blocked: Bool) -> Effect[()]
+}
+
+provides BlockMarkers = WriterMarkers given Logger, Store {
+	fn set(org: String, blocked: Bool) -> Effect[()] {
+		let done <- CatalogueWriter(org).marker.outcome(blocked)
+		match done {
+			Handled(_) => Effect.pure(()),
+			_ => Logger.warn("the blocked marker of \(org) wasn't written"),
+		}
+	}
+}
+
+---
 The catalogue's progress, for an operator or an uptime monitor: counts and a
 time only, no package or organisation data. `inSync` is whether the served
 document was built from the rows as they stand now; `rows` approaching

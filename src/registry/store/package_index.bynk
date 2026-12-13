@@ -86,6 +86,23 @@ agent PackageIndex {
 	}
 
 	---
+	The package's lines for the export (R5.2), with its catalogue row rewritten
+	from them: the export's repair of a row that is missing or stale (design,
+	section 5). The agent's own state is left as it is, as `snapshot` leaves it.
+	A failed row write is a `false`, logged, never a failed call.
+	---
+	on call repair() -> Effect[Repaired] given IndexFiles, CatalogueRows {
+		let known <- IndexFiles.known(self.name, adopted, lines)
+		match known {
+			Err(why) => RepairUnreadable(why),
+			Ok(current) => {
+				let row <- CatalogueRows.publish(self.name, current)
+				Repaired(current, row)
+			},
+		}
+	}
+
+	---
 	What appending `version` with `checksum` would do, without doing it: the
 	publish route asks before it stores the archive (R5.1), so an upload the
 	index refuses never reaches the bucket. `append` stays the authority.
@@ -137,8 +154,8 @@ agent PackageIndex {
 						})
 						lines := next
 						let _ <- IndexFiles.write(self.name, next)
-						let _ <- CatalogueRows.publish(self.name, next)
-						Changed
+						let row <- CatalogueRows.publish(self.name, next)
+						Changed(row)
 					} else {
 						NoSuchVersion
 					}
@@ -169,28 +186,41 @@ agent PackageIndex {
 			&& l.checksum == old.checksum
 			&& !l.withdrawn.isSome())
 		if old.withdrawn.isSome() {
-			AlreadyWithdrawn(old, shared)
+			// Rewriting the row repairs one a failed write left behind, so a
+			// repeat of a takedown whose catalogue was left stale can finish it.
+			let row <- CatalogueRows.publish(self.name, current)
+			AlreadyWithdrawn(old, shared, row)
 		} else {
 			let down = withdrawnLine(old, reason)
 			let next = current.map((l) => if l.version == version { down } else { l })
 			lines := next
 			let _ <- IndexFiles.write(self.name, next)
-			let _ <- CatalogueRows.publish(self.name, next)
-			WithdrawnNow(down, shared)
+			let row <- CatalogueRows.publish(self.name, next)
+			WithdrawnNow(down, shared, row)
 		}
 	}
 }
 
 ---
 What withdrawing a version did to the index: withdrew it now, found it
-already withdrawn (each with whether another live version shares its tree),
-found no such version, or couldn't read the index.
+already withdrawn (each with whether another live version shares its tree,
+and whether the package's catalogue row was written: a row that wasn't can't
+be in the document, however current the document is), found no such version,
+or couldn't read the index.
 ---
 type Withdrawal =
-	| WithdrawnNow(line: Line, shared: Bool)
-	| AlreadyWithdrawn(line: Line, shared: Bool)
+	| WithdrawnNow(line: Line, shared: Bool, row: Bool)
+	| AlreadyWithdrawn(line: Line, shared: Bool, row: Bool)
 	| NotHere
 	| WithdrawUnreadable(why: String)
+
+---
+What the export's repair of a package did: its lines, for the backup, and
+whether its catalogue row was written.
+---
+type Repaired =
+	| Repaired(lines: List[Line], row: Bool)
+	| RepairUnreadable(why: String)
 
 ---
 What refreshing a package's catalogue row did.
@@ -249,10 +279,11 @@ fn withdrawnVersion(name: String, version: String) -> HttpResult[Line] {
 }
 
 ---
-What yanking or unyanking a version did.
+What yanking or unyanking a version did: changed it (and whether the package's
+catalogue row was written), found no such version, or refused.
 ---
 type YankResult =
-	| Changed
+	| Changed(row: Bool)
 	| NoSuchVersion
 	| WithdrawnFinal
 	| IndexUnreadable(why: String)
@@ -436,21 +467,25 @@ fn renderLine(l: Line) -> String {
 A package's catalogue row (`catalogue.bynk`), written after each change to its
 lines. `publish` is the last effect of a change and swallows a failed write:
 the call to the `CatalogueWriter` agent is made with `.outcome` (ADR 0944), so
-a fault or an unreachable writer is a logged warning and the change answers as
-it would have. The index file is the authority and the next change, a retry or
+a fault or an unreachable writer is a logged warning, and `false`, and the
+change answers as it would have. A yank and a takedown say, from the `false`,
+that the catalogue is stale rather than rebuilt. The index file is the authority and the next change, a retry or
 the backfill repairs the row. `write` lets a failure surface, for the backfill.
 ---
 capability CatalogueRows {
-	fn publish(name: String, lines: List[Line]) -> Effect[()]
+	fn publish(name: String, lines: List[Line]) -> Effect[Bool]
 	fn write(name: String, lines: List[Line]) -> Effect[()]
 }
 
 provides CatalogueRows = WriterRows given Logger, Store {
-	fn publish(name: String, lines: List[Line]) -> Effect[()] {
+	fn publish(name: String, lines: List[Line]) -> Effect[Bool] {
 		let done <- CatalogueWriter(name).row.outcome(renderRow(catalogueRow(name, lines)))
 		match done {
-			Handled(_) => Effect.pure(()),
-			_ => Logger.warn("the catalogue row of \(name) wasn't written"),
+			Handled(_) => Effect.pure(true),
+			_ => {
+				let _ <- Logger.warn("the catalogue row of \(name) wasn't written")
+				Effect.pure(false)
+			},
 		}
 	}
 

@@ -985,7 +985,7 @@ path = "user?.login"
 type = "String"
 
 [agents."registry.store.Takedowns"]
-version = 1
+version = 2
 floor = 1
 
 [[agents."registry.store.Takedowns".shapes]]
@@ -1013,6 +1013,60 @@ type = "String"
 [[agents."registry.store.Takedowns".shapes.fields.paths]]
 path = "records[].at"
 type = "Int"
+
+[[agents."registry.store.Takedowns".shapes.fields.paths]]
+path = "records[].checksum"
+type = "String"
+
+[[agents."registry.store.Takedowns".shapes.fields.paths]]
+path = "records[].edge"
+type = "String"
+
+[[agents."registry.store.Takedowns".shapes.fields.paths]]
+path = "records[].package"
+type = "String"
+
+[[agents."registry.store.Takedowns".shapes.fields.paths]]
+path = "records[].reason"
+type = "String"
+
+[[agents."registry.store.Takedowns".shapes.fields.paths]]
+path = "records[].tokenId"
+type = "String"
+
+[[agents."registry.store.Takedowns".shapes.fields.paths]]
+path = "records[].version"
+type = "String"
+
+[[agents."registry.store.Takedowns".shapes]]
+version = 2
+additive = false
+
+[[agents."registry.store.Takedowns".shapes.fields]]
+name = "records"
+kind = "Cell"
+type = "List[{archive: String, at: Int, catalogue: String, checksum: String, edge: String, package: String, reason: String, tokenId: String, version: String}]"
+refinement = "List[{archive: String, at: Int, catalogue: String, checksum: String, edge: String, package: String, reason: String, tokenId: String, version: String}]"
+
+[[agents."registry.store.Takedowns".shapes.fields.paths]]
+path = "records"
+type = "List"
+
+[[agents."registry.store.Takedowns".shapes.fields.paths]]
+path = "records[]"
+type = "{}"
+
+[[agents."registry.store.Takedowns".shapes.fields.paths]]
+path = "records[].archive"
+type = "String"
+
+[[agents."registry.store.Takedowns".shapes.fields.paths]]
+path = "records[].at"
+type = "Int"
+
+[[agents."registry.store.Takedowns".shapes.fields.paths]]
+path = "records[].catalogue"
+type = "String"
 
 [[agents."registry.store.Takedowns".shapes.fields.paths]]
 path = "records[].checksum"

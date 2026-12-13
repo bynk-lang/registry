@@ -89,6 +89,16 @@ type Claimed =
 	| Taken
 
 ---
+What setting an organisation's `blocked` did: flipped it (so the catalogue's
+document changes, and the edge's copy of it is purged), left it as it was (a
+repeat, which purges nothing), or was refused.
+---
+type BlockSet =
+	| BlockFlipped
+	| BlockSame
+	| BlockRefused(why: Changed)
+
+---
 What a change to an organisation did, or why it was refused.
 ---
 type Changed = enum { Done, NoSuchOrg, NotOwner, NotMember, NoSuchMember, NoSuchToken, OwnerStays }
@@ -171,18 +181,23 @@ agent Organisation {
 
 	---
 	Claim the name for `who`, who becomes its owner and first member; `block`
-	reserves the name without publishing (claim-blocking). `bound` is what the
+	reserves the name without publishing (claim-blocking). A claim that blocks
+	writes the blocked marker, in this call. `bound` is what the
 	name is bound to on GitHub (`None` for an operator's claim, which proves
 	nothing about GitHub). It is set only by the claim that made the name, so
 	a repeat or a later claim never rebinds or unbinds it.
 	---
-	on call claim(who: GitHubUser, block: Bool, bound: Option[Binding]) -> Effect[Claimed] {
+	on call claim(who: GitHubUser, block: Bool, bound: Option[Binding])
+		-> Effect[Claimed]
+		given BlockMarkers
+	{
 		match owner {
 			Some(o) => if o.id == who.id { AlreadyYours(blocked) } else { Taken },
 			None => {
 				owner := Some(who)
 				let _ <- members.put(who.id, who)
 				blocked := block
+				let _ <- if block { BlockMarkers.set(self.name, true) } else { Effect.pure(()) }
 				github := bound
 				ClaimedNow
 			},
@@ -224,7 +239,7 @@ agent Organisation {
 	may hold its members and publishers in any order, so both sides are sorted
 	by id before they are compared.
 	---
-	on call restore(state: OrgExport) -> Effect[Restored] {
+	on call restore(state: OrgExport) -> Effect[Restored] given BlockMarkers {
 		match owner {
 			Some(o) => {
 				let ms <- members.values.collect()
@@ -234,6 +249,9 @@ agent Organisation {
 					&& blocked == state.blocked
 					&& github == state.github
 					&& ts.sortBy((p) => p.id) == state.trusted.sortBy((p) => p.id) {
+					// Written again, so a restore whose marker write failed is
+					// finished by repeating it.
+					let _ <- BlockMarkers.set(self.name, state.blocked)
 					AlreadyRestored
 				} else {
 					OtherwiseClaimed
@@ -245,17 +263,37 @@ agent Organisation {
 				github := state.github
 				let _ <- state.members.traverse((m) => members.put(m.id, m))
 				let _ <- state.trusted.traverse((p) => trusted.put(p.id, p))
+				// Set either way, so a marker a lost organisation left behind is
+				// not believed.
+				let _ <- BlockMarkers.set(self.name, state.blocked)
 				RestoredNow
 			},
 		}
 	}
 
-	on call setBlocked(who: Principal, block: Bool) -> Effect[Changed] {
+	---
+	Write the blocked marker again from this organisation's own state: the
+	export's repair, made inside the agent so it is ordered with `setBlocked`,
+	`claim` and `restore` and can't undo a block that lands beside it.
+	---
+	on call repairMarker() -> Effect[()] given BlockMarkers {
+		let now = blocked
+		BlockMarkers.set(self.name, now)
+	}
+
+	---
+	Block or unblock the name. The marker is written in this call, after the
+	state, whether or not it flips, so a repeat repairs a marker a failed write
+	left behind; only a flip changes the catalogue, so only a flip is purged.
+	---
+	on call setBlocked(who: Principal, block: Bool) -> Effect[BlockSet] given BlockMarkers {
 		let Changed.Done = ownerCheck(owner, who) else match {
-			refused => refused,
+			refused => BlockRefused(refused),
 		}
+		let was = blocked
 		blocked := block
-		Done
+		let _ <- BlockMarkers.set(self.name, block)
+		if was == block { BlockSame } else { BlockFlipped }
 	}
 
 	---
