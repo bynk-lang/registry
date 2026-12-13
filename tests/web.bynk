@@ -782,4 +782,392 @@ suite registry.store {
 		let gone <- account.GET("/_/account/me", bearer) by Visitor
 		expect gone is RawError(401, _, _)
 	}
+
+	// -- the cookie on the state-changing person routes (slice 3) ----------------
+	//
+	// The Origin cases, the wrong routes and the real seam are held by
+	// scripts/check-web-signin.sh; these are the handlers as a cookie that
+	// passed the seam reaches them.
+
+	fn ownerAnn() -> GitHubUser {
+		GitHubUser {
+			id: 7,
+			login: "ann",
+		}
+	}
+
+	fn tokenRequest() -> TokenRequest {
+		TokenRequest {
+			can: ["publish"],
+			days: 1,
+			note: "ci",
+		}
+	}
+
+	case "a cookie claims the person's own login, and a claim of any other name stays claims_closed" {
+		stub Secrets.get(_) returns None
+		stub Fetch.send(_) returns Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":7,\"login\":\"ann\"}" })
+		let t0 <- Clock.now()
+		let _ <- WebAccount(7).signIn("ann", t0)
+		let other <- account.POST(
+			"/_/account/orgs/:org",
+			"acme",
+			ClaimRequest {
+				block: false,
+				owner: None,
+			},
+			RequestHeaders.empty()
+		) by Web("7")
+		expect other is RawError(403, body, _) && body == claimsClosed("acme")
+		let unseen <- Organisation("acme").view(Operator)
+		expect unseen is None
+		// Naming an owner is an operator's act: a cookie never is one.
+		let named <- account.POST(
+			"/_/account/orgs/:org",
+			"ann",
+			ClaimRequest {
+				block: false,
+				owner: Some("bob"),
+			},
+			RequestHeaders.empty()
+		) by Web("7")
+		expect named is RawError(403, body, _) && body == claimsClosed("ann")
+		let mine <- account.POST(
+			"/_/account/orgs/:org",
+			"ann",
+			ClaimRequest {
+				block: false,
+				owner: None,
+			},
+			RequestHeaders.empty()
+		) by Web("7")
+		expect mine is Created(c) && c.org == "ann" && c.owner == "ann"
+	}
+
+	case "a cookie blocks, adds and removes members, mints and revokes tokens, and registers and removes a trusted publisher, as its person" {
+		stub Secrets.get(_) returns None
+		stub Fetch.send(_) returns each [Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":8,\"login\":\"bob\"}" }), Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":99,\"full_name\":\"acme/money\"}" })]
+		let t0 <- Clock.now()
+		let ann = ownerAnn()
+		let _ <- WebAccount(7).signIn("ann", t0)
+		let _ <- Organisation("acme").claim(ann, false, None)
+		let blocked <- account.PUT(
+			"/_/account/orgs/:org/blocked",
+			"acme",
+			BlockRequest { blocked: true },
+			RequestHeaders.empty()
+		) by Web("7")
+		expect blocked is Ok(_)
+		let view <- Organisation("acme").view(Person(ann))
+		expect view is Some(v) && v.blocked
+		let added <- account.PUT(
+			"/_/account/orgs/:org/members/:login",
+			"acme",
+			"bob",
+			RequestHeaders.empty()
+		) by Web("7")
+		expect added is Ok(_)
+		let bobs <- Memberships(8).list()
+		expect bobs == ["acme"]
+		let removed <- account.DELETE(
+			"/_/account/orgs/:org/members/:id",
+			"acme",
+			"8",
+			RequestHeaders.empty()
+		) by Web("7")
+		expect removed is Ok(_)
+		let minted <- account.POST(
+			"/_/account/orgs/:org/tokens",
+			"acme",
+			tokenRequest(),
+			RequestHeaders.empty()
+		) by Web("7")
+		expect minted is Created(m) && m.info.mintedBy == 7
+		let id = match minted {
+			Created(m) => m.info.id,
+			_ => "",
+		}
+		let revoked <- account.DELETE(
+			"/_/account/orgs/:org/tokens/:id",
+			"acme",
+			id,
+			RequestHeaders.empty()
+		) by Web("7")
+		expect revoked is Ok(_)
+		let after <- Organisation("acme").view(Person(ann))
+		expect after is Some(v) && v.tokens == [] && !v.members.any((m) => m.id == 8)
+		let registered <- trusted.POST(
+			"/_/account/orgs/:org/trusted",
+			"acme",
+			TrustedRequest {
+				repository: "acme/money",
+				workflow: ".github/workflows/release.yml",
+				environment: None,
+				can: ["publish"],
+			},
+			RequestHeaders.empty()
+		) by Web("7")
+		expect registered is Created(_)
+		let pid = match registered {
+			Created(p) => p.id,
+			_ => "",
+		}
+		let gone <- trusted.DELETE(
+			"/_/account/orgs/:org/trusted/:id",
+			"acme",
+			pid,
+			RequestHeaders.empty()
+		) by Web("7")
+		expect gone is Ok(_)
+		let last <- Organisation("acme").view(Person(ann))
+		expect last is Some(v) && v.trusted == []
+	}
+
+	case "a cookie is its person and no more: another person's organisation is refused as it is by a bearer, and changes nothing" {
+		stub Secrets.get(_) returns None
+		stub Fetch.send(_) returns each [Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":8,\"login\":\"bob\"}" }), Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":99,\"full_name\":\"acme/money\"}" })]
+		let t0 <- Clock.now()
+		let _ <- WebAccount(8).signIn("bob", t0)
+		let _ <- Organisation("acme").claim(ownerAnn(), false, None)
+		let blocked <- account.PUT(
+			"/_/account/orgs/:org/blocked",
+			"acme",
+			BlockRequest { blocked: true },
+			RequestHeaders.empty()
+		) by Web("8")
+		let added <- account.PUT(
+			"/_/account/orgs/:org/members/:login",
+			"acme",
+			"bob",
+			RequestHeaders.empty()
+		) by Web("8")
+		let minted <- account.POST(
+			"/_/account/orgs/:org/tokens",
+			"acme",
+			tokenRequest(),
+			RequestHeaders.empty()
+		) by Web("8")
+		let registered <- trusted.POST(
+			"/_/account/orgs/:org/trusted",
+			"acme",
+			TrustedRequest {
+				repository: "acme/money",
+				workflow: ".github/workflows/release.yml",
+				environment: None,
+				can: ["publish"],
+			},
+			RequestHeaders.empty()
+		) by Web("8")
+		expect blocked is RawError(403, _, _)
+		expect added is RawError(403, _, _)
+		expect minted is RawError(404, _, _)
+		expect registered is RawError(403, _, _)
+		let view <- Organisation("acme").view(Person(ownerAnn()))
+		expect view is Some(v)
+			&& !v.blocked
+			&& !v.members.any((m) => m.id == 8)
+			&& v.tokens == []
+			&& v.trusted == []
+		let bobs <- Memberships(8).list()
+		expect bobs == []
+	}
+
+	case "a cookie with no live web sign-in is 401 on every state-changing route, and changes nothing" {
+		stub Secrets.get(_) returns None
+		stub Fetch.send(_) returns Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":7,\"login\":\"ann\"}" })
+		let t0 <- Clock.now()
+		// Never signed in, and (below) signed in but past the 30-day cap.
+		let _ <- WebAccount(7).signIn("ann", t0)
+		let _ <- Organisation("acme").claim(ownerAnn(), false, None)
+		advance Clock by 31.days
+		let claim <- account.POST(
+			"/_/account/orgs/:org",
+			"ann",
+			ClaimRequest {
+				block: false,
+				owner: None,
+			},
+			RequestHeaders.empty()
+		) by Web("7")
+		let blocked <- account.PUT(
+			"/_/account/orgs/:org/blocked",
+			"acme",
+			BlockRequest { blocked: true },
+			RequestHeaders.empty()
+		) by Web("7")
+		let minted <- account.POST(
+			"/_/account/orgs/:org/tokens",
+			"acme",
+			tokenRequest(),
+			RequestHeaders.empty()
+		) by Web("7")
+		let never <- account.PUT(
+			"/_/account/orgs/:org/blocked",
+			"acme",
+			BlockRequest { blocked: true },
+			RequestHeaders.empty()
+		) by Web("9")
+		let anon <- account.PUT(
+			"/_/account/orgs/:org/blocked",
+			"acme",
+			BlockRequest { blocked: true },
+			RequestHeaders.empty()
+		) by Visitor
+		expect claim is RawError(401, _, _)
+		expect blocked is RawError(401, _, _)
+		expect minted is RawError(401, _, _)
+		expect never is RawError(401, _, _)
+		expect anon is RawError(401, _, _)
+		let view <- Organisation("acme").view(Person(ownerAnn()))
+		expect view is Some(v) && !v.blocked && v.tokens == []
+	}
+
+	case "a bearer decides on the state-changing routes: its person acts, not the cookie's, and an invalid one is 401 with a valid cookie beside it" {
+		stub Secrets.get(_) returns None
+		let t0 <- Clock.now()
+		let _ <- WebAccount(7).signIn("ann", t0)
+		let _ <- Organisation("acme").claim(ownerAnn(), false, None)
+		let bobIn <- Accounts.signIn(GitHubUser { id: 8, login: "bob" })
+		let bob = RequestHeaders.of(["Authorization: Bearer ".concat(bobIn.token)])
+		// Ann's cookie and Bob's bearer: Bob acts, and Bob owns nothing.
+		let asBob <- account.PUT(
+			"/_/account/orgs/:org/blocked",
+			"acme",
+			BlockRequest { blocked: true },
+			bob
+		) by Web("7")
+		expect asBob is RawError(403, _, _)
+		let mintBob <- account.POST(
+			"/_/account/orgs/:org/tokens",
+			"acme",
+			tokenRequest(),
+			bob
+		) by Web("7")
+		expect mintBob is RawError(404, _, _)
+		// An invalid bearer is never passed over for the cookie beside it.
+		let bogus = RequestHeaders.of(["Authorization: Bearer bynka_00ff"])
+		let bad <- account.PUT(
+			"/_/account/orgs/:org/blocked",
+			"acme",
+			BlockRequest { blocked: true },
+			bogus
+		) by Web("7")
+		let badMint <- account.POST(
+			"/_/account/orgs/:org/tokens",
+			"acme",
+			tokenRequest(),
+			bogus
+		) by Web("7")
+		let badTrusted <- trusted.DELETE(
+			"/_/account/orgs/:org/trusted/:id",
+			"acme",
+			"x",
+			bogus
+		) by Web("7")
+		let publishToken = RequestHeaders.of(["Authorization: Bearer bynk_00ff"])
+		let notAccount <- account.PUT(
+			"/_/account/orgs/:org/blocked",
+			"acme",
+			BlockRequest { blocked: true },
+			publishToken
+		) by Web("7")
+		expect bad is RawError(401, _, _)
+		expect badMint is RawError(401, _, _)
+		expect badTrusted is RawError(401, _, _)
+		expect notAccount is RawError(401, _, _)
+		let view <- Organisation("acme").view(Person(ownerAnn()))
+		expect view is Some(v) && !v.blocked && v.tokens == []
+		// And Ann's own cookie, alone, does act.
+		let asAnn <- account.PUT(
+			"/_/account/orgs/:org/blocked",
+			"acme",
+			BlockRequest { blocked: true },
+			RequestHeaders.empty()
+		) by Web("7")
+		expect asAnn is Ok(_)
+	}
+
+	case "a cookie is never an operator: an operator token beside it stays the operator, and the cookie alone claims for no one" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"bf044edd3bd826f36317a968e1a05c711df05d28cd49f31bd3583068fdc0c6ea\",\"organisations\":[],\"can\":[\"operate\"]}]"))
+		stub Secrets.get(_) returns None
+		stub Fetch.send(_) returns Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":8,\"login\":\"bob\"}" })
+		let t0 <- Clock.now()
+		let _ <- WebAccount(7).signIn("ann", t0)
+		let alone <- Accounts.principalOrWeb(None, Some(7))
+		expect alone == Some(Person(GitHubUser { id: 7, login: "ann" }))
+		let both <- Accounts.principalOrWeb(Some("bynk_operator-test"), Some(7))
+		expect both == Some(Operator)
+		let bogus <- Accounts.principalOrWeb(Some("bynk_other"), Some(7))
+		expect bogus is None
+		let nobody <- Accounts.principalOrWeb(None, None)
+		expect nobody is None
+		let operator = RequestHeaders.of(["Authorization: Bearer bynk_operator-test"])
+		let claim <- account.POST(
+			"/_/account/orgs/:org",
+			"acme",
+			ClaimRequest {
+				block: false,
+				owner: None,
+			},
+			operator
+		) by Web("7")
+		// The operator path: naming no owner is `bad_request`, not a person's claim.
+		expect claim is RawError(400, _, _)
+	}
+
+	// -- sign out everywhere ------------------------------------------------------
+
+	case "sign out everywhere ends every web session of the person, and no other person's or device-flow token" {
+		stub Secrets.get(_) returns None
+		let t0 <- Clock.now()
+		let exp = (t0 + 24.hours).toEpochMillis()
+		let _ <- WebAccount(7).signIn("ann", t0)
+		let _ <- WebAccount(8).signIn("bob", t0)
+		let _ <- WebSessions("7").add("tab-a", exp, t0.toEpochMillis())
+		let _ <- WebSessions("7").add("tab-b", exp, t0.toEpochMillis())
+		let _ <- WebSessions("8").add("bobs", exp, t0.toEpochMillis())
+		let device <- Accounts.signIn(ownerAnn())
+		let bearer = RequestHeaders.of(["Authorization: Bearer ".concat(device.token)])
+		let out <- account.DELETE("/_/account/sessions", RequestHeaders.empty()) by Web("7")
+		expect out is NoContent
+		expect out.cookies().map((c) => c.name) == ["__Host-session"]
+		expect out.cookies().get(0).map((c) => c.value == "").getOrElse(false)
+		let now <- Clock.now()
+		let a <- WebSessions("7").isLive("tab-a", now.toEpochMillis())
+		let b <- WebSessions("7").isLive("tab-b", now.toEpochMillis())
+		let bobs <- WebSessions("8").isLive("bobs", now.toEpochMillis())
+		expect !a
+		expect !b
+		expect bobs
+		// The device-flow account token of the same person is not a web session.
+		let me <- account.GET("/_/account/me", bearer) by Visitor
+		expect me is Ok(m) && m.id == 7
+		let again <- account.DELETE("/_/account/sessions", RequestHeaders.empty()) by Web("7")
+		expect again is NoContent
+	}
+
+	case "sign out everywhere is cookie only: a bearer, a visitor, an unknown person and a capped session are 401, and end nothing" {
+		stub Secrets.get(_) returns None
+		let t0 <- Clock.now()
+		let exp = (t0 + 24.hours).toEpochMillis()
+		let _ <- WebAccount(7).signIn("ann", t0)
+		let _ <- WebSessions("7").add("tab-a", exp, t0.toEpochMillis())
+		let device <- Accounts.signIn(ownerAnn())
+		let bearer = RequestHeaders.of(["Authorization: Bearer ".concat(device.token)])
+		let withBearer <- account.DELETE("/_/account/sessions", bearer) by Web("7")
+		let visitor <- account.DELETE("/_/account/sessions", RequestHeaders.empty()) by Visitor
+		let unknown <- account.DELETE("/_/account/sessions", RequestHeaders.empty()) by Web("9")
+		expect withBearer is RawError(401, _, _)
+		expect withBearer.cookies() == []
+		expect visitor is RawError(401, _, _)
+		expect visitor.cookies() == []
+		expect unknown is RawError(401, _, _)
+		let live <- WebSessions("7").isLive("tab-a", t0.toEpochMillis())
+		expect live
+		let still <- account.GET("/_/account/me", bearer) by Visitor
+		expect still is Ok(_)
+		advance Clock by 31.days
+		let capped <- account.DELETE("/_/account/sessions", RequestHeaders.empty()) by Web("7")
+		expect capped is RawError(401, _, _)
+	}
 }

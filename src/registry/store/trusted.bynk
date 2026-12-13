@@ -389,13 +389,22 @@ service trusted from http {
 	to GitHub's numeric id, which is what an exchange matches.
 	---
 	@rateLimit(AccountLimit, key: clientIp)
+	@cache(noStore: true)
 	on POST("/_/account/orgs/:org/trusted") (
 		org: String,
 		body: TrustedRequest,
 		headers: RequestHeaders
-	) -> Effect[HttpResult[TrustedPublisher]] by v: Visitor given Accounts, TrustedPublishing {
-		let who <- Accounts.principal(headers.bearer())
-		match who {
+	)
+		-> Effect[HttpResult[TrustedPublisher]]
+		by who: Web | Visitor
+		given Accounts, TrustedPublishing
+	{
+		let web: Option[Int] = match who {
+			Web(w) => Int.parse(w),
+			Visitor => None,
+		}
+		let caller <- Accounts.principalOrWeb(headers.bearer(), web)
+		match caller {
 			None => signInFirst[TrustedPublisher](),
 			Some(p) => {
 				let registered <- TrustedPublishing.register(p, org, body)
@@ -414,13 +423,18 @@ service trusted from http {
 	}
 
 	@rateLimit(AccountLimit, key: clientIp)
+	@cache(noStore: true)
 	on DELETE("/_/account/orgs/:org/trusted/:id") (org: String, id: String, headers: RequestHeaders)
 		-> Effect[HttpResult[Acknowledged]]
-		by v: Visitor
+		by who: Web | Visitor
 		given Accounts, TrustedPublishing
 	{
-		let who <- Accounts.principal(headers.bearer())
-		match who {
+		let web: Option[Int] = match who {
+			Web(w) => Int.parse(w),
+			Visitor => None,
+		}
+		let caller <- Accounts.principalOrWeb(headers.bearer(), web)
+		match caller {
 			None => signInFirst[Acknowledged](),
 			Some(p) => {
 				let removed <- TrustedPublishing.remove(p, org, id)

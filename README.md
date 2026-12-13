@@ -81,7 +81,8 @@ service is seen there before it is released.
 | `scripts/check-publish.sh` | The publish API end to end, as CI runs it |
 | `scripts/check-publication.sh` | The publication rule end to end, as CI runs it |
 | `scripts/check-accounts.sh` | Accounts end to end, against `scripts/fake-github.py`, as CI runs it |
-| `scripts/check-web-signin.sh` | The web sign-in end to end under `bynk dev`: the redirect flow and its refusals, the cookie seam with cookies the script signs, the Origin cases, renew and sign-out, a key rotation, and each unusable key or missing client secret, as CI runs it |
+| `scripts/check-web-signin.sh` | The web sign-in end to end under `bynk dev`: the redirect flow and its refusals, the cookie seam with cookies the script signs, the Origin cases (on renew, sign-out and every state-changing person route), renew, sign-out and sign-out-everywhere, a key rotation, and each unusable key or missing client secret, as CI runs it |
+| `scripts/check-cookie-routes.sh`, `scripts/test-check-cookie-routes.sh` | The cookie guard (#35): lists, by route, the only routes that may take a web cookie, and fails CI if any other (the publish API, the trusted exchange, the operator routes, an unlisted account route) gains one; the test proves it catches each kind, as CI runs it |
 | `scripts/check-trusted.sh` | Trusted publishing end to end, against `scripts/fake-oidc.mjs`, as CI runs it |
 | `scripts/check-limits.sh` | The rate limits and the quota end to end, as CI runs it |
 | `scripts/check-export.sh` | The export and a restore drill end to end, as CI runs it. It also checks that a pass repairs a lost catalogue row, a lost blocked marker and a stale one, that the backup holds no catalogue object, that the backup holds the publish records, and that a restore plus a backfill gives the same catalogue and the same precise publish time |
@@ -551,15 +552,16 @@ curl -X POST https://<registry>/_/account/orgs/acme/tokens -H "authorization: Be
 | `GET /_/account/login/github`, `GET /_/account/login/github/callback` | anyone | the web sign-in (see "Signing in from the web UI"); `?return=/path` is where it lands |
 | `POST /_/account/session/renew` | the web session | slide a web session: `{"renewed": true, "retryAfter": 0}` and a fresh cookie, or, within five minutes of a renewal, `{"renewed": false, "retryAfter": <seconds>}` and none; `401` past the absolute cap |
 | `DELETE /_/account/session` | the session | sign out: an account token's session, or this browser's current web session and its cookie. `401` with neither |
+| `DELETE /_/account/sessions` | the web session | **sign out everywhere**: ends every web session of the person (this browser's included) and deletes its cookie, `204`. Cookie only: a bearer is `401`. It ends **web sessions only**: a device-flow account token (`bynka_…`, what `bynk login` holds) is keyed by its digest and can't be listed per person, so it stays until it lapses or `DELETE /_/account/session` with it ends it |
 | `GET /_/account/me` | the session | who is signed in: `{"id", "login", "expiresAt"}` (`expiresAt` in epoch milliseconds, as at sign-in; for a web session it is the end of the 30-day cap, the latest it can last). `401` for no credential, a malformed or unknown token, a lapsed or signed-out session and an operator token: it is about people, and doesn't say what kind of credential it was given. Never echoes either; `no-store` |
-| `POST /_/account/orgs/<org>` `{"block", "owner"?}` | a person, for their own GitHub login's name only (any other name is `403 claims_closed`); an operator, for someone (`owner`) | claim a free name; `block: true` holds it without publishing. A person's claim is bound to their GitHub account (see above): `201` with `github`, or `400 unmappable`, `403 reserved`, `409 taken`, `409 already_bound`, `409 github_changed`, `502 github`. An operator's is unbound |
+| `POST /_/account/orgs/<org>` `{"block", "owner"?}` | a person (an account token or a web session), for their own GitHub login's name only (any other name is `403 claims_closed`); an operator, for someone (`owner`) | claim a free name; `block: true` holds it without publishing. A person's claim is bound to their GitHub account (see above): `201` with `github`, or `400 unmappable`, `403 reserved`, `409 taken`, `409 already_bound`, `409 github_changed`, `502 github`. An operator's is unbound |
 | `GET /_/account/orgs` | the session | the organisations the person owns or belongs to: `[{"name", "role": "owner" \| "member", "blocked"}]`, by name. An operator token, as no credential, is `401`; `no-store` |
 | `GET /_/account/orgs/<org>` | members | the owner, members, whether it is blocked, its tokens (never the tokens themselves), its trusted publishers, and `github`: what the name is bound to, if anything |
-| `PUT /_/account/orgs/<org>/blocked` `{"blocked"}` | the owner | block or unblock; the catalogue's document follows on the next read (see "Catalogue") |
-| `PUT /_/account/orgs/<org>/members/<login>` | the owner | add a member (stored by GitHub's numeric id) |
-| `DELETE /_/account/orgs/<org>/members/<id>` | the owner | remove a member (the owner stays) |
-| `POST /_/account/orgs/<org>/tokens` `{"can", "days", "note"}` | members | mint a publish token for 1 to 365 days |
-| `DELETE /_/account/orgs/<org>/tokens/<id>` | the owner; the member who minted it | revoke it |
+| `PUT /_/account/orgs/<org>/blocked` `{"blocked"}` | the owner (token or web session) | block or unblock; the catalogue's document follows on the next read (see "Catalogue") |
+| `PUT /_/account/orgs/<org>/members/<login>` | the owner (token or web session) | add a member (stored by GitHub's numeric id) |
+| `DELETE /_/account/orgs/<org>/members/<id>` | the owner (token or web session) | remove a member (the owner stays) |
+| `POST /_/account/orgs/<org>/tokens` `{"can", "days", "note"}` | members (token or web session) | mint a publish token for 1 to 365 days |
+| `DELETE /_/account/orgs/<org>/tokens/<id>` | the owner; the member who minted it (token or web session) | revoke it |
 
 **Signing in from the web UI (#35).** The web UI (production
 `https://packages.bynk-lang.dev`, which calls this API cross-origin but
@@ -607,26 +609,41 @@ its 30-day `bynka_…` token are unchanged for the CLI.
 - **Sign-out** (`DELETE /_/account/session`) ends *this browser's current*
   session and deletes its cookie. A cookie the browser held before its last
   renewal, or one stolen then, stays valid until it lapses (at most 24 hours):
-  accepted. "Sign out everywhere" (`DELETE /_/account/sessions`, slice 3 of #35)
-  ends them all.
-- **A cookie is for people, and for these routes.** Only `GET /_/account/me`,
-  `GET /_/account/orgs`, `POST /_/account/session/renew` and `DELETE
-  /_/account/session` read it. Every other route, the publish API, the
-  trusted-publishing exchange, the operator and status routes included, declares
-  no cookie, so a cookie there is never read and the request is `401` as before.
-  A cookie only ever names a person: an operator comes only from a bearer. **A
-  bearer decides**: if the request carries one, an invalid bearer is `401` with no
-  fall-back to a cookie beside it, and an operator token is `401` on the person
-  routes. The two unsafe methods are checked before the cookie is read: a request
-  must be `Sec-Fetch-Site: same-origin`, or carry an `Origin` exactly equal to one
-  of `APP_ORIGINS` (never `null`, a sibling subdomain not listed, or another
-  scheme or port). **What a refused request answers differs by route**, and
-  nothing changes in either case: `DELETE /_/account/session` only reads the
-  cookie, so a request the check refuses falls to the anonymous arm and is `401`
-  (a valid bearer admits it); `POST /_/account/session/renew` issues a cookie, so
-  the seam checks the route itself before the body runs and answers **`403`**
-  whatever arm would have resolved. The design text expected `401` for both.
-  `scripts/check-web-signin.sh` holds each case.
+  accepted. "Sign out everywhere" (`DELETE /_/account/sessions`) ends them all
+  (web sessions only: see the table).
+- **A cookie is for people, and for these routes.** `GET /_/account/me`,
+  `GET /_/account/orgs`, `POST /_/account/session/renew`, `DELETE
+  /_/account/session` and `DELETE /_/account/sessions` read it, and so do the
+  routes where a person changes something: claim, `blocked`, members, publish
+  tokens, and trusted publishers (register and delete). On those, a cookie acts
+  as its person exactly as that person's account token would: a person's claim is
+  still only their own login's name (any other is `403 claims_closed`, whatever
+  the credential), and naming an `owner` is an operator's act, which a cookie
+  never is. Every other route, the publish API and its yank, the trusted-publishing
+  exchange, the operator and status routes, the public reads and `GET
+  /_/account/orgs/<org>`, declares no cookie, so a cookie there is never read and
+  the request is answered as if it had none (`401` where a credential is needed).
+  `scripts/check-cookie-routes.sh` holds the list by route, and CI fails when a
+  route outside it gains a cookie arm (`scripts/test-check-cookie-routes.sh`
+  proves it catches one, on the publish API, the exchange, an operator route and
+  a route that is merely not on the list). A cookie only ever names a person: an
+  operator comes only from a bearer. **A bearer decides**: if the request carries
+  one, an invalid bearer is `401` with no fall-back to a cookie beside it, a valid
+  one is its own person (or operator), and an operator token is `401` on the
+  person-only reads. Every unsafe method (`POST`, `PUT`, `DELETE`) is checked
+  before the cookie is read: a request must be `Sec-Fetch-Site: same-origin`, or
+  carry an `Origin` exactly equal to one of `APP_ORIGINS` (never `null`, a sibling
+  subdomain not listed, or another scheme or port). **What a refused request
+  answers differs by route**, and nothing changes in either case: a route that
+  only reads the cookie (sign-out, sign-out everywhere, claim, blocked, members,
+  tokens and trusted publishers) sends a request the check refuses to the anonymous
+  arm, which is `401` (a valid bearer admits it, as no cookie was needed);
+  `POST /_/account/session/renew` issues a cookie, so the seam checks the route
+  itself before the body runs and answers **`403`** whatever arm would have
+  resolved. The design text expected `401` for both. A cookie request with an
+  unusable `WEB_SESSION_KEY` faults at the seam (`500`), still failing closed.
+  `scripts/check-web-signin.sh` holds each case, the Origin cases on every
+  state-changing route among them.
 
 **When GitHub fails.** Adding a member, a claim (a person's, to fetch their
 current login by id; an operator's, with `owner`) and registering a trusted
@@ -647,8 +664,14 @@ the build-time variable `APP_ORIGINS` in `bynk.toml`: production allows
 `http://localhost:5173` and `:8787` for development. Each is an exact origin
 (`scheme://host[:port]`, no trailing slash), never `*`, which the compiler
 refuses with credentials. A preflight is answered before the account limit, so
-it doesn't use up the 60 a minute. The publish API and the operator routes
-stay same-origin.
+it doesn't use up the 60 a minute. The credentials are the `Authorization`
+header and, for a browser signed in on the web, the `__Host-session` cookie (a
+credentialed request needs `credentials: "include"` and an `Origin` in
+`APP_ORIGINS`: an unsafe method from any other origin is refused before the
+cookie is read). The cookie is read only by the account and trusted-publisher
+routes of "Signing in from the web UI", never by the publish API, the
+trusted-publishing exchange or the operator routes, which stay same-origin and
+take no cookie.
 
 **A person's organisations.** `GET /_/account/orgs` reads a per-person index (the
 `Memberships` agent, keyed by GitHub id), because agents can't be listed. It is
