@@ -1,0 +1,172 @@
+suite registry.store {
+	consumes bynk { Response, Secret, Secrets, Fetch, Random, FetchError }
+	consumes bynk.crypto { Crypto, Digest }
+
+	// The web sign-in's GitHub half (#35, slice 1): the authorise URL with its
+	// PKCE challenge, the code exchange, and the refusals. No route calls it yet.
+
+	case "the authorise URL carries state and an S256 challenge, and no secret or scope" {
+		stub Secrets.get("GITHUB_CLIENT_ID") returns Some(Secret.of("Ov23liAbc"))
+		stub Secrets.get("GITHUB_CLIENT_SECRET") returns Some(Secret.of("s3cretvalue0123"))
+		stub Secrets.get(_) returns None
+		stub Random.bytes(_) returns Bytes.fromUtf8("0123456789abcdef0123456789abcdef")
+		stub Crypto.digest(_, _) returns Bytes.fromUtf8("digest-bytes")
+		let r <- GitHub.webBegin()
+		expect r is Some(s)
+			&& s.state == Bytes.fromUtf8("0123456789abcdef0123456789abcdef").toBase64Url()
+			&& s.verifier == s.state
+			&& s.verifier.length() == 43
+			&& s.url == "https://github.com/login/oauth/authorize?client_id=Ov23liAbc&state="
+				.concat(s.state)
+				.concat("&code_challenge=")
+				.concat(Bytes.fromUtf8("digest-bytes").toBase64Url())
+				.concat("&code_challenge_method=S256")
+			&& !s.url.contains("s3cretvalue0123")
+			&& !s.url.contains("client_secret")
+			&& !s.url.contains("scope")
+			&& !s.url.contains("code_verifier")
+		expect Crypto.digest called once with algorithm == Sha256
+	}
+
+	case "the challenge is the S256 of the verifier (RFC 7636 appendix B)" {
+		stub Secrets.get("GITHUB_CLIENT_ID") returns Some(Secret.of("cid"))
+		stub Secrets.get("GITHUB_CLIENT_SECRET") returns Some(Secret.of("sec"))
+		stub Secrets.get(_) returns None
+		let r <- GitHub.webBegin()
+		expect r is Some(s)
+			&& s.url.contains("&code_challenge_method=S256")
+			&& s.verifier.length() == 43
+			&& s.state != s.verifier
+		let d <- Crypto.digest(
+			Sha256,
+			Bytes.fromUtf8("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+		)
+		expect d.toBase64Url() == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+	}
+
+	case "two sign-ins start with different state and verifier" {
+		stub Secrets.get("GITHUB_CLIENT_ID") returns Some(Secret.of("cid"))
+		stub Secrets.get("GITHUB_CLIENT_SECRET") returns Some(Secret.of("sec"))
+		stub Secrets.get(_) returns None
+		let a <- GitHub.webBegin()
+		let b <- GitHub.webBegin()
+		expect a is Some(x) && b is Some(y) && x.state != y.state && x.verifier != y.verifier
+	}
+
+	case "without GITHUB_CLIENT_SECRET the web flow is unavailable, and nothing is asked of GitHub" {
+		stub Secrets.get("GITHUB_CLIENT_ID") returns Some(Secret.of("cid"))
+		stub Secrets.get(_) returns None
+		let begun <- GitHub.webBegin()
+		expect begun == None
+		let ended <- GitHub.webExchange("abc123", "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+		expect ended is WebUnavailable
+		expect Fetch.send called 0 times
+	}
+
+	case "an empty secret, or an unsafe client id, is unavailable too" {
+		stub Secrets.get("GITHUB_CLIENT_ID") returns Some(Secret.of("cid"))
+		stub Secrets.get("GITHUB_CLIENT_SECRET") returns Some(Secret.of(""))
+		stub Secrets.get(_) returns None
+		let begun <- GitHub.webBegin()
+		expect begun == None
+		let ended <- GitHub.webExchange("abc123", "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+		expect ended is WebUnavailable
+		expect Fetch.send called 0 times
+	}
+
+	case "a whitespace-only secret (an unset GitHub secret deploys as empty) is unavailable" {
+		stub Secrets.get("GITHUB_CLIENT_ID") returns Some(Secret.of("cid"))
+		stub Secrets.get("GITHUB_CLIENT_SECRET") returns Some(Secret.of("  "))
+		stub Secrets.get(_) returns None
+		let begun <- GitHub.webBegin()
+		expect begun == None
+		let ended <- GitHub.webExchange("abc123", "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+		expect ended is WebUnavailable
+		expect Fetch.send called 0 times
+	}
+
+	case "an unsafe client id is never put in a URL" {
+		stub Secrets.get("GITHUB_CLIENT_ID") returns Some(Secret.of("cid&scope=repo"))
+		stub Secrets.get("GITHUB_CLIENT_SECRET") returns Some(Secret.of("sec"))
+		stub Secrets.get(_) returns None
+		let begun <- GitHub.webBegin()
+		expect begun == None
+	}
+
+	case "the exchange sends the code, verifier and secret, then asks who signed in" {
+		stub Secrets.get("GITHUB_CLIENT_ID") returns Some(Secret.of("cid"))
+		stub Secrets.get("GITHUB_CLIENT_SECRET") returns Some(Secret.of("s3cretvalue0123"))
+		stub Secrets.get(_) returns None
+		stub Fetch.send(_) returns each [Ok(Response { status: 200, headers: Map.empty(), body: "{\"access_token\":\"gho_tok\",\"token_type\":\"bearer\"}" }), Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":101,\"login\":\"ann\"}" })]
+		let r <- GitHub.webExchange("code123", "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+		expect r is WebSignedIn(u) && u.id == 101 && u.login == "ann"
+		expect Fetch.send called once with req.url == "https://github.com/login/oauth/access_token" && req.body == Some("client_id=cid&client_secret=s3cretvalue0123&code=code123&code_verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+		expect Fetch.send called once with req.url == "https://api.github.com/user" && req.headers.get("authorization") == Some("Bearer gho_tok")
+	}
+
+	case "GitHub refusing the code is a rejection, and its text is not repeated" {
+		stub Secrets.get("GITHUB_CLIENT_ID") returns Some(Secret.of("cid"))
+		stub Secrets.get("GITHUB_CLIENT_SECRET") returns Some(Secret.of("s3cretvalue0123"))
+		stub Secrets.get(_) returns None
+		stub Fetch.send(_) returns Ok(Response { status: 200, headers: Map.empty(), body: "{\"error\":\"bad_verification_code\",\"error_description\":\"EVIL-REFLECTED s3cretvalue0123\"}" })
+		let r <- GitHub.webExchange("code123", "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+		expect r is WebRejected
+		expect Fetch.send called once
+	}
+
+	case "any other GitHub error is a failure that carries neither its text nor the secret" {
+		stub Secrets.get("GITHUB_CLIENT_ID") returns Some(Secret.of("cid"))
+		stub Secrets.get("GITHUB_CLIENT_SECRET") returns Some(Secret.of("s3cretvalue0123"))
+		stub Secrets.get(_) returns None
+		stub Fetch.send(_) returns each [Ok(Response { status: 200, headers: Map.empty(), body: "{\"error\":\"incorrect_client_credentials\",\"error_description\":\"EVIL-REFLECTED s3cretvalue0123\"}" }), Ok(Response { status: 500, headers: Map.empty(), body: "echo s3cretvalue0123" }), Ok(Response { status: 200, headers: Map.empty(), body: "not json s3cretvalue0123" }), Ok(Response { status: 200, headers: Map.empty(), body: "{\"access_token\":\"gho_tok\"}" }), Ok(Response { status: 401, headers: Map.empty(), body: "s3cretvalue0123" })]
+		let v = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+		let a <- GitHub.webExchange("code123", v)
+		let b <- GitHub.webExchange("code123", v)
+		let c <- GitHub.webExchange("code123", v)
+		let d <- GitHub.webExchange("code123", v)
+		expect a is WebFailed(w) && !w.contains("EVIL") && !w.contains("s3cretvalue0123")
+		expect b is WebFailed(w) && w == "GitHub refused the code exchange (500)"
+		expect c is WebFailed(w) && !w.contains("s3cretvalue0123")
+		expect d is WebFailed(w) && w == "GitHub wouldn't say who signed in (401)"
+	}
+
+	case "an unreachable GitHub is a failure, not a rejection" {
+		stub Secrets.get("GITHUB_CLIENT_ID") returns Some(Secret.of("cid"))
+		stub Secrets.get("GITHUB_CLIENT_SECRET") returns Some(Secret.of("s3cretvalue0123"))
+		stub Secrets.get(_) returns None
+		stub Fetch.send(_) returns Err(Timeout)
+		let r <- GitHub.webExchange("code123", "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+		expect r is WebFailed(w) && w == "GitHub couldn't be reached"
+	}
+
+	case "a code or verifier that isn't safe in a form is refused before GitHub is asked" {
+		stub Secrets.get("GITHUB_CLIENT_ID") returns Some(Secret.of("cid"))
+		stub Secrets.get("GITHUB_CLIENT_SECRET") returns Some(Secret.of("s3cretvalue0123"))
+		stub Secrets.get(_) returns None
+		let v = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+		let a <- GitHub.webExchange("a&client_secret=x", v)
+		let b <- GitHub.webExchange("", v)
+		let c <- GitHub.webExchange("code123", "short")
+		let d <- GitHub.webExchange("code123", "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjX&")
+		expect a is WebRejected
+		expect b is WebRejected
+		expect c is WebRejected
+		expect d is WebRejected
+		expect Fetch.send called 0 times
+	}
+
+	case "GITHUB_BASE and GITHUB_API_BASE redirect the web flow to a fake" {
+		stub Secrets.get("GITHUB_CLIENT_ID") returns Some(Secret.of("cid"))
+		stub Secrets.get("GITHUB_CLIENT_SECRET") returns Some(Secret.of("sec"))
+		stub Secrets.get("GITHUB_BASE") returns Some(Secret.of("http://127.0.0.1:9"))
+		stub Secrets.get("GITHUB_API_BASE") returns Some(Secret.of("http://127.0.0.1:9/api"))
+		stub Fetch.send(_) returns each [Ok(Response { status: 200, headers: Map.empty(), body: "{\"access_token\":\"gho_t\"}" }), Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":1,\"login\":\"a\"}" })]
+		let begun <- GitHub.webBegin()
+		expect begun is Some(s)
+			&& s.url.startsWith("http://127.0.0.1:9/login/oauth/authorize?client_id=cid&state=")
+		let r <- GitHub.webExchange("code123", "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+		expect r is WebSignedIn(_)
+		expect Fetch.send called once with req.url == "http://127.0.0.1:9/login/oauth/access_token"
+		expect Fetch.send called once with req.url == "http://127.0.0.1:9/api/user"
+	}
+}

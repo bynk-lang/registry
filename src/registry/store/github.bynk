@@ -3,7 +3,8 @@
 // organisation is claimed for.
 context registry.store
 
-consumes bynk { Secrets, Fetch, Request, Method }
+consumes bynk { Secrets, Fetch, Request, Method, Random }
+consumes bynk.crypto { Crypto, Digest }
 
 ---
 A device authorisation GitHub started: the code a person enters at
@@ -30,6 +31,31 @@ type PollOutcome =
 	| GitHubFailed(why: String)
 
 ---
+A web sign-in the registry started: GitHub's authorise `url` to send the browser
+to, the random `state` (the callback must return it, bound to the browser that
+started the sign-in) and the PKCE `verifier` (kept server-side, in the signed
+state cookie; only its S256 challenge is in `url`).
+---
+type WebStart = {
+	url: String,
+	state: String,
+	verifier: String,
+}
+
+---
+The end of a web sign-in's code exchange. `WebUnavailable` is the `503`: the
+web flow's `GITHUB_CLIENT_SECRET` (or the client id) isn't set. `WebRejected` is
+GitHub declining the code or verifier (a bad, used or foreign code); the caller
+answers a fixed code and never repeats GitHub's text. `WebFailed` is GitHub
+being down or unreadable.
+---
+type WebOutcome =
+	| WebSignedIn(user: GitHubUser)
+	| WebUnavailable
+	| WebRejected
+	| WebFailed(why: String)
+
+---
 GitHub's answers, as much of them as the registry reads.
 ---
 type DeviceCodeAnswer = {
@@ -53,8 +79,9 @@ type UserAnswer = {
 
 ---
 GitHub's OAuth device flow and user lookups (track §5, R3 decision A). The
-registry's OAuth app is public: its `GITHUB_CLIENT_ID` is the only setting it
-needs, and no client secret exists. `GITHUB_BASE` and `GITHUB_API_BASE`
+device flow uses only `GITHUB_CLIENT_ID`: the app is public there. The web
+sign-in (redirect) flow is different: it also needs `GITHUB_CLIENT_SECRET`, and
+answers `WebUnavailable` without it (web sign-in design, #35). `GITHUB_BASE` and `GITHUB_API_BASE`
 default to github.com and api.github.com, and point at a fake in tests.
 ---
 capability GitHub {
@@ -84,6 +111,21 @@ capability GitHub {
 	`Err` when GitHub couldn't be asked or wouldn't answer, as for `lookup`.
 	---
 	fn repository(fullName: String) -> Effect[Result[Option[RepositoryInfo], String]]
+	---
+	Begins a web sign-in: a fresh random `state` and PKCE verifier, and the
+	authorise URL carrying `state` and the verifier's S256 challenge (no scope:
+	the app asks for nothing beyond who the person is). `None` when
+	`GITHUB_CLIENT_ID` or `GITHUB_CLIENT_SECRET` isn't set (or isn't safe to send):
+	the web flow is then unavailable, and no device-flow fallback is made.
+	---
+	fn webBegin() -> Effect[Option[WebStart]]
+	---
+	Ends a web sign-in: exchanges the callback's `code` with the verifier and the
+	client secret, then asks who the access token belongs to. The token is used
+	once and never kept. The secret is read only here, and never appears in an
+	answer.
+	---
+	fn webExchange(code: String, verifier: String) -> Effect[WebOutcome]
 }
 
 ---
@@ -99,7 +141,7 @@ type RepositoryAnswer = {
 	full_name: String,
 }
 
-provides GitHub = DeviceFlow given Secrets, Fetch {
+provides GitHub = DeviceFlow given Secrets, Fetch, Random, Crypto {
 	fn start() -> Effect[Result[DeviceStart, String]] {
 		let clientId <- Secrets.get("GITHUB_CLIENT_ID")
 		let base <- Secrets.get("GITHUB_BASE")
@@ -308,6 +350,112 @@ provides GitHub = DeviceFlow given Secrets, Fetch {
 			}
 		}
 	}
+
+	fn webBegin() -> Effect[Option[WebStart]] {
+		let clientId <- Secrets.get("GITHUB_CLIENT_ID")
+		let secret <- Secrets.get("GITHUB_CLIENT_SECRET")
+		let base <- Secrets.get("GITHUB_BASE")
+		let Some(id) = clientId else { Effect.pure(None) }
+		let Some(s) = secret else { Effect.pure(None) }
+		if !isClientIdSafe(id.reveal()) || !isFormSafe(s.reveal()) {
+			Effect.pure(None)
+		} else {
+			let stateBytes <- Random.bytes(32)
+			let verifierBytes <- Random.bytes(32)
+			let state = stateBytes.toBase64Url()
+			let verifier = verifierBytes.toBase64Url()
+			let digest <- Crypto.digest(Sha256, Bytes.fromUtf8(verifier))
+			Effect.pure(Some(WebStart {
+				url: base
+					.map((b) => b.reveal())
+					.getOrElse("https://github.com")
+					.concat("/login/oauth/authorize?client_id=")
+					.concat(id.reveal())
+					.concat("&state=")
+					.concat(state)
+					.concat("&code_challenge=")
+					.concat(digest.toBase64Url())
+					.concat("&code_challenge_method=S256"),
+				state: state,
+				verifier: verifier,
+			}))
+		}
+	}
+
+	fn webExchange(code: String, verifier: String) -> Effect[WebOutcome] {
+		let clientId <- Secrets.get("GITHUB_CLIENT_ID")
+		let secret <- Secrets.get("GITHUB_CLIENT_SECRET")
+		let base <- Secrets.get("GITHUB_BASE")
+		let api <- Secrets.get("GITHUB_API_BASE")
+		let Some(id) = clientId else { Effect.pure(WebUnavailable) }
+		let Some(s) = secret else { Effect.pure(WebUnavailable) }
+		if !isClientIdSafe(id.reveal()) || !isFormSafe(s.reveal()) {
+			Effect.pure(WebUnavailable)
+		} else {
+			if !isFormSafe(code) || !isPkceVerifier(verifier) {
+				Effect.pure(WebRejected)
+			} else {
+				let sent <- Fetch.send(Request {
+					method: Post,
+					url: base
+						.map((b) => b.reveal())
+						.getOrElse("https://github.com")
+						.concat("/login/oauth/access_token"),
+					contentType: Some("application/x-www-form-urlencoded"),
+					authorization: None,
+					headers: githubHeaders("application/json"),
+					body: Some("client_id="
+						.concat(id.reveal())
+						.concat("&client_secret=")
+						.concat(s.reveal())
+						.concat("&code=")
+						.concat(code)
+						.concat("&code_verifier=")
+						.concat(verifier)),
+				})
+				let Ok(r) = sent else { Effect.pure(WebFailed("GitHub couldn't be reached")) }
+				if r.status != 200 {
+					Effect.pure(WebFailed("GitHub refused the code exchange (\(r.status))"))
+				} else {
+					let Ok(a) = Json.decode[TokenAnswer](r.body) else {
+						Effect.pure(WebFailed("GitHub's answer couldn't be read"))
+					}
+					let Some(token) = a.access_token else {
+						// GitHub answers `200` with an `error` for a bad, used or foreign
+						// code: refused, and its text is never repeated.
+						Effect.pure(if a.error.getOrElse("") == "bad_verification_code" {
+							WebRejected
+						} else {
+							WebFailed("GitHub refused the code exchange")
+						})
+					}
+					let who <- Fetch.send(Request {
+						method: Get,
+						url: api
+							.map((b) => b.reveal())
+							.getOrElse("https://api.github.com")
+							.concat("/user"),
+						contentType: None,
+						authorization: None,
+						headers: githubHeaders("application/vnd.github+json").insert(
+							"authorization",
+							"Bearer ".concat(token)
+						),
+						body: None,
+					})
+					let Ok(u) = who else { Effect.pure(WebFailed("GitHub couldn't be reached")) }
+					if u.status != 200 {
+						Effect.pure(WebFailed("GitHub wouldn't say who signed in (\(u.status))"))
+					} else {
+						let Ok(user) = Json.decode[UserAnswer](u.body) else {
+							Effect.pure(WebFailed("GitHub's answer couldn't be read"))
+						}
+						Effect.pure(WebSignedIn(GitHubUser { id: user.id, login: user.login }))
+					}
+				}
+			}
+		}
+	}
 }
 
 ---
@@ -363,6 +511,30 @@ fn isFormSafe(s: String) -> Bool {
 			.all((c) => "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_".contains(
 				c
 			))
+}
+
+---
+An OAuth client id as it goes into a URL or form unescaped: letters, digits,
+`-`, `_` and `.` (GitHub App ids are `Iv1.…`), at most 100 characters.
+---
+fn isClientIdSafe(s: String) -> Bool {
+	s != ""
+		&& s.length() <= 100
+		&& s
+			.chars()
+			.all(
+				(c) => "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.".contains(
+					c
+				)
+			)
+}
+
+---
+A PKCE verifier (RFC 7636): 43 to 128 unreserved characters. The registry's
+own are 43 (32 random bytes, base64url); anything else is refused, not escaped.
+---
+fn isPkceVerifier(s: String) -> Bool {
+	s.length() >= 43 && s.length() <= 128 && isFormSafe(s)
 }
 
 ---

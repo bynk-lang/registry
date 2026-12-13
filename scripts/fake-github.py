@@ -1,10 +1,19 @@
 #!/usr/bin/env python3
-"""A stand-in for GitHub's OAuth device flow and user API (R3, #2363), for
-scripts/check-accounts.sh. Each device authorisation signs in the next user of
+"""A stand-in for GitHub's OAuth device and web flows and user API (R3, #2363;
+web sign-in, #35), for scripts/check-accounts.sh. Each device authorisation signs in the next user of
 a fixed list: the first poll of a code is `authorization_pending`, the next
 answers an access token for that user. Looking up the user `outage` or the
 repository `conformance-fixture/outage` answers 500, as GitHub does when it is
 down, so the checks can tell an outage from a name GitHub doesn't have.
+
+The web flow: `GET /login/oauth/authorize` needs `client_id`, `state` and an
+S256 `code_challenge`, and answers `302` to `http://localhost/callback?code=…&state=…`
+(the checks read the `Location`, they don't follow it); the next user of the
+list is signed in by that code. `POST /login/oauth/access_token` with a `code`
+needs `client_id`, a non-empty `client_secret` and the `code_verifier` whose
+S256 is the challenge; a code works once. A wrong verifier or a spent code is
+`bad_verification_code`; no secret is `incorrect_client_credentials`. Neither
+answer repeats what was sent.
 
 `GET /user/{id}` answers an account by its numeric id, as GitHub does, with
 its login as it is now. A script bends it through `POST /_fake/<what>` with a
@@ -23,10 +32,12 @@ JSON body naming the account's `id`:
 
 It listens on a free localhost port and writes it to <port-file>.
 """
+import base64
+import hashlib
 import json
 import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlparse
 
 USERS = [
     {"id": 101, "login": "ann"},
@@ -50,6 +61,7 @@ EVERYONE = USERS + EXTRA
 queued = []  # ids the next device authorisations sign in, first to last
 cycled = [0]  # device authorisations that took the next of USERS
 codes = {}  # device_code -> {"user": ..., "polled": int}
+web_codes = {}  # web code -> {"user": ..., "challenge": str, "spent": bool}
 REPOSITORIES = {
     "conformance-fixture/widgets": 777,
     "conformance-fixture/gadgets": 888,
@@ -116,6 +128,20 @@ class Fake(BaseHTTPRequestHandler):
                 "expires_in": 900,
                 "interval": 1,
             })
+        if self.path == "/login/oauth/access_token" and "code" in form:
+            if not form.get("client_id") or not form.get("client_secret"):
+                return self.answer(200, {"error": "incorrect_client_credentials"})
+            entry = web_codes.get(form["code"])
+            verifier = form.get("code_verifier", "")
+            challenge = base64.urlsafe_b64encode(
+                hashlib.sha256(verifier.encode()).digest()
+            ).rstrip(b"=").decode()
+            if entry is None or entry["spent"] or challenge != entry["challenge"]:
+                return self.answer(200, {"error": "bad_verification_code"})
+            entry["spent"] = True
+            token = "web_" + form["code"]
+            codes[token] = {"user": entry["user"], "polled": 0}
+            return self.answer(200, {"access_token": "gho_" + token, "token_type": "bearer"})
         if self.path == "/login/oauth/access_token":
             entry = codes.get(form.get("device_code", ""))
             if entry is None:
@@ -127,6 +153,24 @@ class Fake(BaseHTTPRequestHandler):
         self.answer(404, {"message": "Not Found"})
 
     def do_GET(self):
+        if self.path.startswith("/login/oauth/authorize"):
+            query = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
+            if (not query.get("client_id") or not query.get("state")
+                    or not query.get("code_challenge")
+                    or query.get("code_challenge_method") != "S256"):
+                return self.answer(400, {"message": "bad authorize request"})
+            n = len(web_codes)
+            code = f"wc{n}"
+            web_codes[code] = {
+                "user": USERS[n % len(USERS)],
+                "challenge": query["code_challenge"],
+                "spent": False,
+            }
+            self.send_response(302)
+            self.send_header("location", f"http://localhost/callback?code={code}&state={query['state']}")
+            self.send_header("content-length", "0")
+            self.end_headers()
+            return
         if self.path == "/user":
             token = (self.headers.get("authorization") or "").removeprefix("Bearer ")
             entry = codes.get(token.removeprefix("gho_"))

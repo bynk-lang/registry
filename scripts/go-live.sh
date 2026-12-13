@@ -296,6 +296,23 @@ token() { # token <name>: a token, minted once
   [[ -s "$file" ]] || printf 'bynk_%s' "$(python3 -c 'import secrets; print(secrets.token_hex(32))')" >"$file"
   tr -d '\r\n' <"$file"
 }
+# The web sign-in's two HMAC keys (web sign-in design, decision 8): 32 random
+# bytes, base64url, minted once and then read back, so a rerun (even --force)
+# writes the same values and signs nobody out. A rotation is by hand: move the
+# old value to WEB_SESSION_KEY_PREV (see README, "Secrets").
+session_key() { # session_key <name>: a key, minted once
+  local file="$state/$1"
+  [[ -s "$file" ]] || python3 -c 'import secrets; print(secrets.token_urlsafe(32), end="")' >"$file"
+  tr -d '\r\n' <"$file"
+}
+# The web flow's OAuth client secret: asked for once, with a terminal. Without
+# one (no terminal, or an empty answer) it is empty and left out, and the
+# registry answers 503 on the web sign-in until it is set.
+github_client_secret() {
+  if [[ -s "$state/github-client-secret" || -t 0 ]]; then
+    secret_file github-client-secret "The client secret of $env_name's GitHub OAuth app, for web sign-in (empty to skip for now)" 1
+  fi
+}
 tokens_json="$state/registry-tokens.json"
 if wants tokens || [[ ! -f "$tokens_json" ]]; then
   say "Tokens"
@@ -365,9 +382,12 @@ deploy_secrets="$work/deploy-secrets.env"
 write_deploy_secrets() {
   # Asked for and checked first: anything printed inside the block below would
   # land in the file.
-  local api_token
+  local api_token client_secret web_key login_key
   api_token="$(secret_file github-api-token "A GitHub token for user and repository lookups (classic with no scopes, or fine-grained owned by ${repository%%/*})" 0)"
   check_github_token "$api_token"
+  client_secret="$(github_client_secret)"
+  web_key="$(session_key web-session-key)"
+  login_key="$(session_key login-state-key)"
   {
     printf 'REGISTRY_SIGNING_KEY=%s\n' "$(b64 "$delegate_key")"
     printf 'REGISTRY_SIGNING_PUBLIC=%s\n' "$delegate_public"
@@ -378,6 +398,9 @@ write_deploy_secrets() {
     # lookups (Workers share Cloudflare's addresses, and so the anonymous rate
     # limit), and then an operator's claim and a trusted publisher both fail.
     printf 'GITHUB_API_TOKEN=%s\n' "$api_token"
+    printf 'WEB_SESSION_KEY=%s\n' "$web_key"
+    printf 'LOGIN_STATE_KEY=%s\n' "$login_key"
+    [[ -z "$client_secret" ]] || printf 'GITHUB_CLIENT_SECRET=%s\n' "$client_secret"
   } >"$deploy_secrets"
   # Every line a `NAME=value`, as `bynk deploy` reads it.
   ! grep -vqE '^[A-Z_]+=.' "$deploy_secrets" || die "the deploy's secrets file has a line that isn't NAME=value (a bug in this script)"
@@ -522,7 +545,7 @@ if wants github; then
     die "$repo_slug has no environment $github_env: create it (Settings, Environments), with a main-only branch rule"
   put_secret() { printf '%s' "$2" | gh secret set "$1" --env "$github_env" --repo "$repo_slug" >/dev/null; ok "secret $1"; }
   put_var() { gh variable set "$1" --env "$github_env" --repo "$repo_slug" --body "$2" >/dev/null; ok "variable $1 = $2"; }
-  want_secrets="CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID REGISTRY_SIGNING_KEY REGISTRY_SIGNING_PUBLIC REGISTRY_TOKENS REGISTRY_QUOTAS REGISTRY_GITHUB_CLIENT_ID"
+  want_secrets="CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID REGISTRY_SIGNING_KEY REGISTRY_SIGNING_PUBLIC REGISTRY_TOKENS REGISTRY_QUOTAS REGISTRY_GITHUB_CLIENT_ID REGISTRY_WEB_SESSION_KEY REGISTRY_LOGIN_STATE_KEY"
   put_secret CLOUDFLARE_API_TOKEN "$(secret_file cloudflare-api-token "Cloudflare API token for $env_name (Workers, R2, rate limiting)" 0)"
   put_secret CLOUDFLARE_ACCOUNT_ID "$account_id"
   put_secret REGISTRY_SIGNING_KEY "$(b64 "$delegate_key")"
@@ -530,6 +553,12 @@ if wants github; then
   put_secret REGISTRY_TOKENS "$(cat "$tokens_json")"
   put_secret REGISTRY_QUOTAS "$(cat "$state/registry-quotas.json" 2>/dev/null || echo '[]')"
   put_secret REGISTRY_GITHUB_CLIENT_ID "$client_id"
+  put_secret REGISTRY_WEB_SESSION_KEY "$(session_key web-session-key)"
+  put_secret REGISTRY_LOGIN_STATE_KEY "$(session_key login-state-key)"
+  client_secret="$(github_client_secret)"
+  if [[ -n "$client_secret" ]]; then
+    put_secret REGISTRY_GITHUB_CLIENT_SECRET "$client_secret"; want_secrets="$want_secrets REGISTRY_GITHUB_CLIENT_SECRET"
+  fi
   api_token="$(secret_file github-api-token "A GitHub token for user and repository lookups (classic with no scopes, or fine-grained owned by ${repository%%/*})" 0)"
   if [[ -n "$api_token" ]]; then
     put_secret REGISTRY_GITHUB_API_TOKEN "$api_token"; want_secrets="$want_secrets REGISTRY_GITHUB_API_TOKEN"

@@ -421,6 +421,8 @@ on the first call; a line there that doesn't parse is refused, never dropped.
 | `REGISTRY_SIGNING_PUBLIC` | Its public half, `ed25519:…` (what `delegate` prints) |
 | `REGISTRY_TOKENS` | The operator tokens, as JSON: `[{"sha256", "organisations", "can"}]` (optional) |
 | `GITHUB_CLIENT_ID` | The registry's GitHub OAuth app (see "Accounts") |
+| `GITHUB_CLIENT_SECRET` | The OAuth app's client secret, for the web sign-in only (the device flow uses none). Read only in the code exchange, never logged or echoed. Unset, empty or blank, the web sign-in answers `503 web_sign_in_unavailable`, with no device-flow fallback. `bynk deploy` sets a secret only if absent and takes an empty value from the environment as real: create `REGISTRY_GITHUB_CLIENT_SECRET` (and the two keys) in the GitHub environment **before** the first deploy of this code. If an empty value was already deployed, deploy once with `--force` or run `wrangler secret put GITHUB_CLIENT_SECRET` |
+| `WEB_SESSION_KEY`, `LOGIN_STATE_KEY` | The HMAC keys of the web session cookie and of the short-lived sign-in state cookie: 32 random bytes, base64url, generated once by `go-live.sh` and never in git. To rotate, move the old value to `WEB_SESSION_KEY_PREV` (or `LOGIN_STATE_KEY_PREV`), which verifies only, set a new one, deploy, and drop the `_PREV` after 24 hours (30 days for a full session cap) |
 | `GITHUB_BASE`, `GITHUB_API_BASE` | GitHub's sign-in and API origins; default `https://github.com` and `https://api.github.com` (tests point them at a fake) |
 | `REGISTRY_OIDC_TRUST` | Optional, never in production: another OIDC issuer for the `Workload` actor (see "Trusted publishing") |
 | `GITHUB_API_TOKEN` | A GitHub token for looking users and repositories up (a fine-grained token with no permissions is enough). Optional for `bynk dev`; needed in a deployment, where GitHub refuses anonymous lookups from Cloudflare's shared addresses. A missing or bad token shows as `502 github` on adding a member, an operator's claim and registering a trusted publisher, not as a missing name |
@@ -942,6 +944,8 @@ gh release create v0.1.0 --target main --title v0.1.0 --notes "…"
 | secret | `REGISTRY_SIGNING_KEY`, `REGISTRY_SIGNING_PUBLIC` | That environment's online delegate (see "Secrets") |
 | secret | `REGISTRY_TOKENS`, `REGISTRY_QUOTAS` | Operator tokens and raised quotas (optional) |
 | secret | `REGISTRY_GITHUB_CLIENT_ID`, `REGISTRY_GITHUB_API_TOKEN` | The environment's GitHub OAuth app, and its API token; deployed as `GITHUB_CLIENT_ID` and `GITHUB_API_TOKEN` |
+| secret | `REGISTRY_GITHUB_CLIENT_SECRET` | The same OAuth app's client secret, for web sign-in (optional until it is enabled); deployed as `GITHUB_CLIENT_SECRET` |
+| secret | `REGISTRY_WEB_SESSION_KEY`, `REGISTRY_LOGIN_STATE_KEY` | The web sign-in's two HMAC keys, generated once by `go-live.sh`; deployed as `WEB_SESSION_KEY` and `LOGIN_STATE_KEY` |
 | secret | `REGISTRY_CONFORMANCE_TOKEN`, `REGISTRY_NARROW_TOKEN` | Staging only: publish tokens for the conformance organisation, and a narrow one for another |
 | secret | `REGISTRY_WITHDRAW_TOKEN` | Staging only: an operator token that can `withdraw` and nothing else, listed in staging's `REGISTRY_TOKENS`, for the purge check. Never production's |
 | variable | `REGISTRY_URL` | The environment's registry origin |
