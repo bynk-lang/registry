@@ -1,0 +1,152 @@
+// The refusals every service shares (#27): the protocol's `{"error",
+// "message"}` body, and the answers the publish, account, trusted and operator
+// APIs give a refused token, a missing session or organisation, a refused
+// change and a GitHub that couldn't answer.
+context registry.store
+
+---
+Why a request's token can't do what it asks.
+---
+type Denied =
+	| NoToken
+	| UnknownToken
+	| WrongOrganisation(org: String)
+	| CannotDo(can: String)
+	| BadTable(why: String)
+	| Dead
+	| Blocked(org: String)
+
+---
+The protocol's refusal body.
+---
+type Problem = {
+	error: String,
+	message: String,
+}
+
+---
+A refusal body, `{"error": code, "message": message}`.
+---
+fn problem(code: String, message: String) -> Bytes {
+	Bytes.fromUtf8(Json.encode(Problem { error: code, message: message }))
+}
+
+---
+A `500` for a fault of this service's own (its configuration, or a module
+answer it can't use), so a publisher sees why.
+---
+fn problemAt500[T](message: String) -> HttpResult[T] {
+	RawError(ServerError, problem("internal", message), "application/json")
+}
+
+---
+A token refusal, as the reference server answers it: `401` for no token or an
+unknown one, `403` for one that can't act here.
+---
+fn denial[T](d: Denied) -> HttpResult[T] {
+	match d {
+		NoToken => RawError(
+			Unauthorized,
+			problem("unauthorised", "this registry needs a publish token"),
+			"application/json"
+		),
+		UnknownToken => RawError(
+			Unauthorized,
+			problem("unauthorised", "the token isn't known to this registry"),
+			"application/json"
+		),
+		WrongOrganisation(org) => RawError(
+			Forbidden,
+			problem("forbidden", "the token can't act for the organisation `\(org)`"),
+			"application/json"
+		),
+		BadTable(why) => RawError(ServerError, problem("internal", why), "application/json"),
+		Dead => RawError(
+			Unauthorized,
+			problem("unauthorised", "the token has expired or been revoked"),
+			"application/json"
+		),
+		Blocked(org) => RawError(
+			Forbidden,
+			problem(
+				"blocked",
+				"`\(org)` is blocked: its name is held, and nothing is published to it"
+			),
+			"application/json"
+		),
+		CannotDo(can) => RawError(
+			Forbidden,
+			problem("forbidden", "the token can't `\(can)`"),
+			"application/json"
+		),
+	}
+}
+
+---
+An acknowledgement, `{"ok": true}`.
+---
+type Acknowledged = {
+	ok: Bool,
+}
+
+---
+A `502` for a lookup GitHub couldn't answer: GitHub's fault, not the
+request's, so a client may try again. The same `github` code as a sign-in
+GitHub fails.
+---
+fn githubUnavailable[T](why: String) -> HttpResult[T] {
+	RawError(BadGateway, problem("github", why), "application/json")
+}
+
+fn signInFirst[T]() -> HttpResult[T] {
+	RawError(
+		Unauthorized,
+		problem("unauthorised", "sign in first: POST /account/login"),
+		"application/json"
+	)
+}
+
+fn noSuchOrg[T](org: String) -> HttpResult[T] {
+	RawError(
+		NotFound,
+		problem("not_found", "no organisation `\(org)` you can see"),
+		"application/json"
+	)
+}
+
+---
+A refused change, with the status its reason has. A non-member is told the
+organisation isn't there, so membership isn't revealed.
+---
+fn refusedChange[T](c: Changed, org: String) -> HttpResult[T] {
+	match c {
+		NotOwner => RawError(
+			Forbidden,
+			problem("forbidden", "only the owner of `\(org)` can do that"),
+			"application/json"
+		),
+		NoSuchMember => RawError(
+			NotFound,
+			problem("not_found", "`\(org)` has no such member"),
+			"application/json"
+		),
+		NoSuchToken => RawError(
+			NotFound,
+			problem("not_found", "`\(org)` has no such token"),
+			"application/json"
+		),
+		OwnerStays => RawError(
+			Conflict,
+			problem("owner_stays", "the owner can't be removed from `\(org)`"),
+			"application/json"
+		),
+		_ => noSuchOrg[T](org),
+	}
+}
+
+fn changedAnswer(c: Changed, org: String) -> HttpResult[Acknowledged] {
+	match c {
+		Done => Ok(Acknowledged { ok: true }),
+		_ => refusedChange[Acknowledged](c, org),
+	}
+}
