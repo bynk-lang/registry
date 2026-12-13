@@ -198,7 +198,7 @@ type Minted = {
 }
 
 ---
-A day, in milliseconds.
+A day: the unit a publish token's lifetime is asked in.
 ---
 const Day: Duration = 1.day
 
