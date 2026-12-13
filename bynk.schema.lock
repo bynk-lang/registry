@@ -2,6 +2,24 @@ version = 2
 
 [events]
 
+[agents."registry.store.CatalogueWriter"]
+version = 1
+floor = 1
+
+[[agents."registry.store.CatalogueWriter".shapes]]
+version = 1
+additive = false
+
+[[agents."registry.store.CatalogueWriter".shapes.fields]]
+name = "unused"
+kind = "Cell"
+type = "Bool"
+refinement = "Bool"
+
+[[agents."registry.store.CatalogueWriter".shapes.fields.paths]]
+path = "unused"
+type = "Bool"
+
 [agents."registry.store.Directory"]
 version = 1
 floor = 1

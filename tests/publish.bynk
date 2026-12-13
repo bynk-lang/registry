@@ -26,6 +26,32 @@ suite registry.store {
 		expect again is Retry(l) && l.sig == line.sig
 	}
 
+	case "SPIKE: a faulting catalogue row write still publishes" {
+		stub CatalogueWriter.row(_) faulted
+		let line = Line {
+			name: "acme/money", version: "1.0.0", checksum: "sha256-AAAA", deps: [], npm: [],
+			toolchain: None, yanked: false, withdrawn: None, sig: "c2ln",
+		}
+		let r <- PackageIndex("acme/money").append(line)
+		expect r is Fresh(_)
+		expect Store.put called 1 times
+	}
+
+	case "SPIKE: an unreachable catalogue writer still publishes" {
+		stub CatalogueWriter.row(_) unreachable
+		let line = Line {
+			name: "acme/money", version: "1.0.0", checksum: "sha256-AAAA", deps: [], npm: [],
+			toolchain: None, yanked: false, withdrawn: None, sig: "c2ln",
+		}
+		let r <- PackageIndex("acme/money").append(line)
+		expect r is Fresh(_)
+	}
+
+	case "SPIKE: control, a plain faulting call does fault" {
+		stub CatalogueWriter.row(_) faulted
+		expect CatalogueWriter("acme/money").row("{}") faults
+	}
+
 	case "an upload's minimum toolchain is carried into its line, and written as the protocol says" {
 		let admitted = (toolchain: Option[String]) => Admitted {
 			name: "acme/money",

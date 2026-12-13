@@ -5,6 +5,7 @@ context registry.store
 
 uses registry.paths
 consumes registry.admission { Line, Admitted }
+consumes bynk { CallOutcome, Logger }
 
 ---
 One package's index: its lines, in publish order. The single writer (track
@@ -24,7 +25,7 @@ agent PackageIndex {
 	index file is rewritten here, inside the call, so writes land in the order
 	the appends were decided.
 	---
-	on call append(line: Line) -> Effect[Appended] given IndexFiles {
+	on call append(line: Line) -> Effect[Appended] given IndexFiles, Logger {
 		let known <- IndexFiles.known(self.name, adopted, lines)
 		let Ok(current) = known else match {
 			Err(why) => Unreadable(why),
@@ -51,6 +52,11 @@ agent PackageIndex {
 				let next = current.append(line)
 				lines := next
 				let _ <- IndexFiles.write(self.name, next)
+				let row <- CatalogueWriter(self.name).row.outcome("{}")
+				let _ <- match row {
+					Handled(_) => Effect.pure(()),
+					_ => Logger.warn("the catalogue row of \(self.name) wasn't written"),
+				}
 				Fresh(line)
 			},
 		}
@@ -394,4 +400,28 @@ fn renderLine(l: Line) -> String {
 		.concat(",\"sig\":")
 		.concat(Json.encode(l.sig))
 		.concat("}")
+}
+
+
+---
+SPIKE: a stateless writer of one catalogue row.
+---
+agent CatalogueWriter {
+	key name: String
+
+	store unused: Cell[Bool] = false
+
+	on call row(body: String) -> Effect[()] given Store {
+		match catalogueKey(self.name) {
+			None => Effect.pure(()),
+			Some(key) => {
+				let _ <- Store.put(key, Bytes.fromUtf8(body))
+				Effect.pure(())
+			},
+		}
+	}
+}
+
+fn catalogueKey(name: String) -> Option[String] {
+	Some("_/catalogue/\(name)")
 }
