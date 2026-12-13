@@ -1,6 +1,6 @@
 # Organisation claims bound to GitHub (refs #34)
 
-**Status: Draft** · 13 December 2026 · Lane G1 · Refs #34 · Design only: no service code.
+**Status: Draft** (answers recorded below; awaiting confirmation of Q8's two new numbers) · 13 December 2026 · Lane G1 · Refs #34 · Design only: no service code.
 
 Today any signed-in person can claim any free organisation name, first come. The maintainer's concern is squatting, and their proposal is that a claim must be made against a GitHub organisation (or a person's own GitHub login) that the claimant really controls, since identity here is already GitHub. This document works out how to prove that control, what it changes for members, renames, operators and the web sign-in, and in what slices to build it. It ends with numbered open questions for the maintainer; nothing here is decided until they are answered.
 
@@ -53,7 +53,8 @@ From GitHub's REST description (`github/rest-api-description`, read 13 December 
 
 ### D1. Proof of control: A1, the App with a key held by the server (Q1)
 
-Options and trade-offs are in Section 4. **Leaning A1**, falling back to A2 if S0 shows the Worker can't sign RS256.
+Options and trade-offs are in Section 4. **A1**, with A2 as the recorded fallback if S0 shows the App's calls don't behave as Section 4 says.
+- **RS256 is available.** The coordinator reports `bynk.crypto` at v0.940.0 has `Signature.RsaPkcs1Sha256` (RSASSA-PKCS1-v1_5 with SHA-256); I did not read `bynk-lang/bynk` myself. The registry already imports a base64 PKCS#8 key this way for its delegate key (`signing.bynk`: `Bytes.fromBase64`, then `Crypto.importSigningKey(<algorithm>, der)`, whose Ed25519 form needs a `pkcs8v1` adapter), so **S2 confirms by building** that an RSA PKCS#8 key imports the same way. GitHub hands out an App key as a **PKCS#1 PEM**, so the operator step is `openssl pkcs8 -topk8 -nocrypt -in app.pem | base64`, stored base64 as `REGISTRY_SIGNING_KEY` is; `GITHUB_APP_PRIVATE_KEY` holds that, not the PEM.
 
 - **Why A1.** The person does one thing outside the registry (an owner installs the App on their organisation) and then claims as today; the registry needs no token from the person; and the same mechanism does the re-checks that D4, D5 and D9 need (A2 can't, B needs a kept token). The App is the explicit, revocable act of the organisation's owner: "the owner has allowed this registry to read who the owners are".
 - **What it holds.** Two new secrets, `GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY`, and a build variable `GITHUB_APP_SLUG` for the install link. They come from the deploy's GitHub environments, not git (E3), one App per environment (staging and production), generated and entered by the maintainer (Section 11); `go-live.sh` and the README Secrets table gain rows. The private key reads only in the signing step and is never logged or echoed, as `GITHUB_CLIENT_SECRET` is in the web design. **Unset: claims of GitHub organisations answer `503 {"error": "github_app_unavailable"}`**; personal claims (D3) still work.
@@ -189,7 +190,7 @@ Unit (stubbed GitHub): the name mapping (case, digit-leading, length, hyphens), 
 
 | # | Slice | Acceptance |
 |---|---|---|
-| **S0** | **Spike, no merge.** On a throwaway GitHub organisation and App (created by the maintainer): the three calls in Section 4's A1 (and A2 as the fallback) return what this document says; *Members: read* is enough; a no-repository installation is visible; RS256 JWT signing works in the Worker, or `bynk-lang/bynk` is asked for the capability first (the pin rule in README "Building"); the team API under an installation token | The findings are written into this document's PR and Q1 is finalised; the choice between A1 and A2 is made on facts |
+| **S0** | **Spike, no merge.** On a throwaway GitHub organisation and App (created by the maintainer): the three calls in Section 4's A1 (and A2 as the fallback) return what this document says; *Members: read* is enough; a no-repository installation is visible; `GET /user/{id}` answers for an organisation; `GET /app/installations/{id}` and `GET /organizations/{org_id}/memberships/{username}` answer as D4 says; the team API under an installation token | The findings are recorded here before S2 is built, using `scripts/spike-github-app.sh` (on the unmerged branch `claude/g1-s0-spike`; the maintainer runs it against the sandbox only); A1 stays unless a check fails, when A2 is the recorded fallback |
 | **S1** | **The binding and personal namespaces.** `Binding`, `GitHubBindings`, the mapping function, `GitHub.userById`, the claim's new rule for a person's own login, `block` under it, unbound grandfathering, the view's `github` field, export and restore, schema lock, README | Unit tests of Section 8 that don't need the App; `check-upgrade.sh` as above; organisation claims of someone else's name are refused until S2 (so S1 isn't released alone) |
 | **S2** | **Organisation claims through the App.** The App secrets and `go-live.sh` and README Secrets rows; JWT, installation token and membership check in `github.bynk`; the claim and `bind`, the id-matching rule and `GitHubCheckLimit`; the fake App in `fake-github.py`; the refusals of D9 for claim time | Every row of Section 8's end-to-end claim list; nothing GitHub-shaped logged; the key never in an answer |
 | **S3** | **Lifecycle.** `verify`, lazy freshness, adoption through `verify`, `app = Missing`, `ownerLapsed` and `account = Gone`, the daily sweep and its token ending, rename refresh, the operator `bind` and `owner` routes | The owner-removed, App-uninstalled, rename and delete-and-re-register cases of Section 8; publishing keeps working through each lapse; the sweep is idempotent and bounded per tick |
@@ -202,7 +203,7 @@ Unit (stubbed GitHub): the name mapping (case, digit-leading, length, hyphens), 
 
 ## 11. What I could not do from here
 
-I can't create a GitHub App or an OAuth app, and I won't touch the live accounts or credentials (my brief forbids both), so S0 is the maintainer's. Every statement about GitHub's behaviour in Section 4 is from its published API description and docs, not from a live call; the cells marked **S0** are the ones I'm least sure of. Maven Central's page was unreachable (Section 3).
+I can't create a GitHub App or an OAuth app, and I won't touch the live accounts or credentials (my brief forbids both), so S0 is the maintainer's. The maintainer creates the sandbox. Every statement about GitHub's behaviour in Section 4 is from its published API description and docs, not from a live call; the cells marked **S0** are the ones I'm least sure of. Maven Central's page was unreachable (Section 3).
 
 ---
 
@@ -251,3 +252,26 @@ Each has options and a recommendation.
 
 **Q14. Should the App also replace the OAuth app for sign-in?**
 (a) No: two apps, each minimal. (b) One GitHub App for both, so one consent and one install. **Recommend (a)**: it keeps the Settled web sign-in untouched, and a sign-in app mustn't depend on an installation.
+
+---
+
+## Decided (13 December 2026)
+
+The maintainer accepted the recommendation of each of Q1 to Q14, with one exception still being put to them. Each answer, in one line:
+
+1. **A GitHub App, installed by an owner, its key held by the registry (A1);** A2 is the recorded fallback if S0 disagrees with Section 4.
+2. **Active owners only.**
+3. **One registry owner; a current GitHub owner adopts a lapsed name through `verify`;** the operators may transfer.
+4. **Members stay an explicit list;** teams are the opt-in way to follow GitHub.
+5. **Exactly the lower-cased login;** a digit-leading login only by an operator.
+6. **Existing names are grandfathered unbound;** an owner may bind; operators bind and transfer; no automatic transfer.
+7. **`block` needs the same proof as a claim.**
+8. **(a): a lazy re-check older than 24 hours and a daily sweep that ends a lapsed owner's tokens. The 7-day grace for an uninstalled App and (d), suspending trusted exchange and member minting after an unadopted lapse, are pending the maintainer's answer.** The status stays Draft until they are given.
+9. **A per-person claim limit of 20 and a cap of 100 on `GET /_/account/orgs`,** in S4.
+10. **Teams as a membership source for a bound organisation,** built last (S5).
+11. **No webhooks now;** the sweep is the authority.
+12. **Personal namespaces: yes.**
+13. **A deleted GitHub organisation keeps working,** marked `Gone`, adoptable by no one.
+14. **Two applications:** the OAuth app for sign-in and the App for claims.
+
+**S0 still stands before S2 is built:** that *Members: read* is enough, that a no-repository installation is visible, that `GET /user/{id}` answers for organisations, and what the team API does under an installation token. A2 is the fallback if any of these fails.
