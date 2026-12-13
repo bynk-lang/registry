@@ -46,7 +46,7 @@ suite registry.store {
 			id: 2,
 			login: "bob",
 		}
-		let _ <- Organisation("acme").claim(ann, false)
+		let _ <- Organisation("acme").claim(ann, false, None)
 		let _ <- Organisation("acme").addMember(Person(ann), bob)
 		let request = TrustedRequest {
 			repository: "acme/money",
@@ -68,7 +68,7 @@ suite registry.store {
 			id: 1,
 			login: "ann",
 		}
-		let _ <- Organisation("acme").claim(ann, false)
+		let _ <- Organisation("acme").claim(ann, false, None)
 		let _ <- TrustedPublishing.register(Person(ann), "acme", TrustedRequest {
 			repository: "acme/money",
 			workflow: ".github/workflows/release.yml",
@@ -125,7 +125,7 @@ suite registry.store {
 			id: 1,
 			login: "ann",
 		}
-		let _ <- Organisation("acme").claim(ann, false)
+		let _ <- Organisation("acme").claim(ann, false, None)
 		let registered <- TrustedPublishing.register(Person(ann), "acme", TrustedRequest {
 			repository: "acme/money",
 			workflow: ".github/workflows/release.yml",
@@ -172,7 +172,7 @@ suite registry.store {
 			id: 1,
 			login: "ann",
 		}
-		let _ <- Organisation("acme").claim(ann, false)
+		let _ <- Organisation("acme").claim(ann, false, None)
 		let _ <- TrustedPublishing.register(Person(ann), "acme", TrustedRequest {
 			repository: "acme/money",
 			workflow: ".github/workflows/release.yml",
@@ -221,7 +221,7 @@ suite registry.store {
 			id: 1,
 			login: "ann",
 		}
-		let _ <- Organisation("acme").claim(ann, false)
+		let _ <- Organisation("acme").claim(ann, false, None)
 		let _ <- Organisation("acme").issue(
 			Person(ann),
 			TokenInfo {
@@ -265,7 +265,7 @@ suite registry.store {
 			id: 1,
 			login: "ann",
 		}
-		let _ <- Organisation("acme").claim(ann, false)
+		let _ <- Organisation("acme").claim(ann, false, None)
 		let session <- Accounts.signIn(ann)
 		let bearer = RequestHeaders.of(["Authorization: Bearer ".concat(session.token)])
 		let request = TrustedRequest {

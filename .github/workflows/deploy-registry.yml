@@ -138,7 +138,15 @@ jobs:
       # with none, as a consumer does.
       # The archive of the version conformance just published: a second
       # anonymous fetch must be an edge hit; a takedown must purge it, so the
-      # next fetch is the origin's 404, not the cached bytes.
+      # next fetch is the origin's 404, not the cached bytes. The catalogue's
+      # document (#30) is held to the same: a hit, then the takedown's one purge
+      # names its prefix, so the next read is fresh and no longer lists the
+      # package as installable. A catalogue that has never been backfilled
+      # (`/_/status/catalogue` says no document was ever written) is skipped
+      # with a warning naming the backfill: the first deploy of the catalogue
+      # can't have been backfilled before this step runs. Once it has been, the
+      # document must be served and must pass, and a `404` or a stale document
+      # fails.
       - name: The edge cache, anonymously (a hit, then a takedown purges it)
         env:
           URL: ${{ vars.REGISTRY_URL }}
@@ -168,16 +176,51 @@ jobs:
           done
           [[ -n "$hit" ]] || { echo "a repeated anonymous fetch of $archive was \`${seen:-no cf-cache-status}\`, not HIT" >&2; exit 1; }
           echo "an anonymous fetch of $package 0.0.1's archive is an edge hit"
+          catalogue="$base/_/catalogue.json"
+          catalogue_state="$(curl -sf "$base/_/status/catalogue" | jq -r 'if (.generated | type) == "object" then .generated.kind elif .generated == null then "None" else "Some" end')" ||
+            { echo "$base/_/status/catalogue isn't served" >&2; exit 1; }
+          catalogue_ready=
+          if [[ "$catalogue_state" == Some ]]; then
+            catalogue_ready=1
+          else
+            echo "::warning title=The catalogue was never backfilled::$catalogue was not checked: run the backfill (POST /_/operator/catalogue/backfill with an operate token, README \"Catalogue\"), then deploy again"
+          fi
+          catalogue_status() { curl -s -o /dev/null -D - "$catalogue" | tr -d '\r' | awk 'tolower($1) == "cf-cache-status:" { print toupper($2) }'; }
+          if [[ -n "$catalogue_ready" ]]; then
+            [[ "$(curl -s -o /dev/null -w '%{http_code}' "$catalogue")" == 200 ]] ||
+              { echo "the catalogue was backfilled, but $catalogue isn't served" >&2; exit 1; }
+            hit=
+            for _ in 1 2 3; do
+              seen="$(catalogue_status)"
+              [[ "$seen" == HIT ]] && { hit=1; break; }
+              sleep 2
+            done
+            [[ -n "$hit" ]] || { echo "a repeated anonymous fetch of $catalogue was \`${seen:-no cf-cache-status}\`, not HIT" >&2; exit 1; }
+            echo "an anonymous fetch of the catalogue is an edge hit"
+          fi
           status="$(curl -s -o takedown.json -w '%{http_code}' -X POST "$base/_/operator/withdraw/$package/0.0.1" \
             -H "Authorization: Bearer $WITHDRAW" -H 'content-type: application/json' \
             --data '{"reason":"Withdrawn by the staging deploy check of the edge cache"}')"
-          [[ "$status" == 200 && "$(jq -r .edge takedown.json)" == purged ]] ||
+          want_catalogue=none
+          [[ -z "$catalogue_ready" ]] || want_catalogue=rebuilt
+          [[ "$status" == 200 && "$(jq -r .edge takedown.json)" == purged && "$(jq -r .catalogue takedown.json)" == "$want_catalogue" ]] ||
             { echo "the takedown was $status: $(jq -c . takedown.json)" >&2; exit 1; }
           rm -f takedown.json
           after="$(curl -s -o /dev/null -D - -w 'status:%{http_code}\n' "$archive" | tr -d '\r')"
           grep -q '^status:404$' <<<"$after" || { echo "after the takedown, $archive was still served: $after" >&2; exit 1; }
           if grep -qi '^cf-cache-status: *HIT' <<<"$after"; then echo "after the takedown, the edge still answered for $archive" >&2; exit 1; fi
           echo "the takedown purged it: the next fetch is the origin's 404"
+          # The first read after the takedown is the origin's, not the edge's copy
+          # of the old document, and the document no longer offers the package
+          # (every version of it withdrawn, or the entry counting the withdrawal).
+          if [[ -n "$catalogue_ready" ]]; then
+            status="$(curl -s -o "$RUNNER_TEMP/catalogue.json" -D "$RUNNER_TEMP/catalogue.headers" -w '%{http_code}' "$catalogue")"
+            [[ "$status" == 200 ]] || { echo "after the takedown, $catalogue was $status" >&2; exit 1; }
+            if grep -qi '^cf-cache-status: *HIT' "$RUNNER_TEMP/catalogue.headers"; then echo "after the takedown, the edge still answered for $catalogue" >&2; exit 1; fi
+            jq -e --arg p "$package" '[.packages[] | select(.name == $p)] | all(.withdrawn >= 1)' "$RUNNER_TEMP/catalogue.json" >/dev/null ||
+              { echo "after the takedown, $catalogue still lists $package as live" >&2; exit 1; }
+            echo "the takedown's purge reached the catalogue: the next read is fresh and no longer lists $package as live"
+          fi
       - name: Trusted publishing, with this job's own OIDC token
         env:
           URL: ${{ vars.REGISTRY_URL }}

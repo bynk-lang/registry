@@ -3,6 +3,8 @@
 // and the publish tokens and trusted publishers an organisation lists.
 context registry.store
 
+uses registry.paths
+
 ---
 A GitHub user, by GitHub's numeric id (stable) and login (for display: a
 login can be renamed and reused, an id can't).
@@ -10,6 +12,64 @@ login can be renamed and reused, an id can't).
 type GitHubUser = {
 	id: Int,
 	login: String,
+}
+
+---
+What a GitHub account is: a person (`User`) or an organisation (`Org`).
+---
+type GitHubKind = enum { User, Org }
+
+---
+Whether the GitHub App is still installed on a bound organisation (S2 and
+later): `Missing` once it was removed or suspended. A personal binding is
+always `Installed`: it needs no App.
+---
+type AppState = enum { Installed, Missing }
+
+---
+Whether the bound GitHub account still exists: `Gone` once it was deleted.
+---
+type AccountState = enum { Present, Gone }
+
+---
+What an organisation's name is bound to on GitHub (design 2026-12-13, D4): the
+account's numeric id (never its name: a login can be renamed and reused, an id
+can't), its login at the last check (for display only), the installation that
+proves it (organisations only), when it was last verified (epoch milliseconds,
+as `expiresAt` is) and what the checks last found. An organisation with no
+binding is unbound: claimed by an operator, or before claims were bound.
+---
+type Binding = {
+	kind: GitHubKind,
+	id: Int,
+	login: String,
+	installationId: Option[Int],
+	verifiedAt: Int,
+	app: AppState,
+	account: AccountState,
+	appMissingSince: Option[Int],
+}
+
+---
+The binding as the claim's answer shows it.
+---
+type GitHubRef = {
+	kind: String,
+	id: Int,
+	login: String,
+}
+
+---
+The binding as `GET /_/account/orgs/<org>` shows it: `state` is `current`,
+`app_missing` (the App was removed) or `gone` (the GitHub account was
+deleted). The view's `null` is an unbound organisation.
+---
+type GitHubView = {
+	kind: String,
+	id: Int,
+	login: String,
+	verifiedAt: Int,
+	state: String,
 }
 
 ---
@@ -29,6 +89,16 @@ type Claimed =
 	| Taken
 
 ---
+What setting an organisation's `blocked` did: flipped it (so the catalogue's
+document changes, and the edge's copy of it is purged), left it as it was (a
+repeat, which purges nothing), or was refused.
+---
+type BlockSet =
+	| BlockFlipped
+	| BlockSame
+	| BlockRefused(why: Changed)
+
+---
 What a change to an organisation did, or why it was refused.
 ---
 type Changed = enum { Done, NoSuchOrg, NotOwner, NotMember, NoSuchMember, NoSuchToken, OwnerStays }
@@ -43,6 +113,7 @@ type OrgView = {
 	blocked: Bool,
 	tokens: List[TokenInfo],
 	trusted: List[TrustedPublisher],
+	github: Option[GitHubView],
 }
 
 ---
@@ -64,6 +135,7 @@ type OrgExport = {
 	members: List[GitHubUser],
 	blocked: Bool,
 	trusted: List[TrustedPublisher],
+	github: Option[Binding],
 }
 
 ---
@@ -94,6 +166,7 @@ agent Organisation {
 	store blocked: Cell[Bool] = false
 	store tokens: Map[String, TokenInfo] @indexed(by: mintedBy)
 	store trusted: Map[String, TrustedPublisher]
+	store github: Cell[Option[Binding]] = None
 
 	---
 	Version 2 kept each collection as one list in one record; each is now a
@@ -108,15 +181,24 @@ agent Organisation {
 
 	---
 	Claim the name for `who`, who becomes its owner and first member; `block`
-	reserves the name without publishing (claim-blocking).
+	reserves the name without publishing (claim-blocking). A claim that blocks
+	writes the blocked marker, in this call. `bound` is what the
+	name is bound to on GitHub (`None` for an operator's claim, which proves
+	nothing about GitHub). It is set only by the claim that made the name, so
+	a repeat or a later claim never rebinds or unbinds it.
 	---
-	on call claim(who: GitHubUser, block: Bool) -> Effect[Claimed] {
+	on call claim(who: GitHubUser, block: Bool, bound: Option[Binding])
+		-> Effect[Claimed]
+		given BlockMarkers
+	{
 		match owner {
 			Some(o) => if o.id == who.id { AlreadyYours(blocked) } else { Taken },
 			None => {
 				owner := Some(who)
 				let _ <- members.put(who.id, who)
 				blocked := block
+				let _ <- if block { BlockMarkers.set(self.name, true) } else { Effect.pure(()) }
+				github := bound
 				ClaimedNow
 			},
 		}
@@ -129,13 +211,24 @@ agent Organisation {
 	on call snapshot() -> Effect[OrgExport] {
 		let ms <- members.values.collect()
 		let ts <- trusted.values.collect()
+		let bound = github
 		OrgExport {
 			name: self.name,
 			owner: owner,
 			members: ms,
 			blocked: blocked,
 			trusted: ts,
+			github: bound,
 		}
+	}
+
+	---
+	Whether the name is bound to the GitHub account `id`: what decides if a
+	reservation in `GitHubBindings` is still earned.
+	---
+	on call boundTo(id: Int) -> Effect[Bool] {
+		let b = github
+		b.map((x) => x.id == id).getOrElse(false)
 	}
 
 	---
@@ -146,7 +239,7 @@ agent Organisation {
 	may hold its members and publishers in any order, so both sides are sorted
 	by id before they are compared.
 	---
-	on call restore(state: OrgExport) -> Effect[Restored] {
+	on call restore(state: OrgExport) -> Effect[Restored] given BlockMarkers {
 		match owner {
 			Some(o) => {
 				let ms <- members.values.collect()
@@ -154,7 +247,11 @@ agent Organisation {
 				if Some(o) == state.owner
 					&& ms.sortBy((m) => m.id) == state.members.sortBy((m) => m.id)
 					&& blocked == state.blocked
+					&& github == state.github
 					&& ts.sortBy((p) => p.id) == state.trusted.sortBy((p) => p.id) {
+					// Written again, so a restore whose marker write failed is
+					// finished by repeating it.
+					let _ <- BlockMarkers.set(self.name, state.blocked)
 					AlreadyRestored
 				} else {
 					OtherwiseClaimed
@@ -163,19 +260,40 @@ agent Organisation {
 			None => {
 				owner := state.owner
 				blocked := state.blocked
+				github := state.github
 				let _ <- state.members.traverse((m) => members.put(m.id, m))
 				let _ <- state.trusted.traverse((p) => trusted.put(p.id, p))
+				// Set either way, so a marker a lost organisation left behind is
+				// not believed.
+				let _ <- BlockMarkers.set(self.name, state.blocked)
 				RestoredNow
 			},
 		}
 	}
 
-	on call setBlocked(who: Principal, block: Bool) -> Effect[Changed] {
+	---
+	Write the blocked marker again from this organisation's own state: the
+	export's repair, made inside the agent so it is ordered with `setBlocked`,
+	`claim` and `restore` and can't undo a block that lands beside it.
+	---
+	on call repairMarker() -> Effect[()] given BlockMarkers {
+		let now = blocked
+		BlockMarkers.set(self.name, now)
+	}
+
+	---
+	Block or unblock the name. The marker is written in this call, after the
+	state, whether or not it flips, so a repeat repairs a marker a failed write
+	left behind; only a flip changes the catalogue, so only a flip is purged.
+	---
+	on call setBlocked(who: Principal, block: Bool) -> Effect[BlockSet] given BlockMarkers {
 		let Changed.Done = ownerCheck(owner, who) else match {
-			refused => refused,
+			refused => BlockRefused(refused),
 		}
+		let was = blocked
 		blocked := block
-		Done
+		let _ <- BlockMarkers.set(self.name, block)
+		if was == block { BlockSame } else { BlockFlipped }
 	}
 
 	---
@@ -357,6 +475,7 @@ agent Organisation {
 		let ms <- members.values.collect()
 		let ts <- tokens.values.collect()
 		let ps <- trusted.values.collect()
+		let bound = github
 		Some(OrgView {
 			name: self.name,
 			owner: o,
@@ -364,6 +483,7 @@ agent Organisation {
 			blocked: blocked,
 			tokens: ts,
 			trusted: ps,
+			github: bound.map(githubView),
 		})
 	}
 
@@ -384,6 +504,178 @@ agent Organisation {
 			blocked: blocked,
 			listed: listed,
 		}
+	}
+}
+
+---
+The registry name for a GitHub login, or `None` if there is none (design
+2026-12-13, D4): exactly the lower-cased login. GitHub logins are
+case-insensitively unique, so this is one to one. A login that starts with a
+digit, or one the manifest's rule for an organisation otherwise refuses, has no
+name; an operator may claim such a name for its owner.
+---
+fn nameForLogin(login: String) -> Option[String] {
+	let lowered = login.toLower()
+	if isGitHubLogin(login) && isOrg(lowered) { Some(lowered) } else { None }
+}
+
+---
+Whether an export binds a personal name (a `User` binding) to anyone but its
+owner: a personal name is its owner's own login, so such an export is
+refused rather than restored.
+---
+fn bindingMismatch(state: OrgExport) -> Bool {
+	match state.github {
+		None => false,
+		Some(b) => b.kind == User && state.owner.map((o) => o.id != b.id).getOrElse(true),
+	}
+}
+
+fn githubKindName(kind: GitHubKind) -> String {
+	match kind {
+		User => "user",
+		Org => "org",
+	}
+}
+
+fn githubRef(b: Binding) -> GitHubRef {
+	GitHubRef {
+		kind: githubKindName(b.kind),
+		id: b.id,
+		login: b.login,
+	}
+}
+
+fn githubView(b: Binding) -> GitHubView {
+	GitHubView {
+		kind: githubKindName(b.kind),
+		id: b.id,
+		login: b.login,
+		verifiedAt: b.verifiedAt,
+		state: if b.account == Gone {
+			"gone"
+		} else {
+			if b.app == Missing { "app_missing" } else { "current" }
+		},
+	}
+}
+
+---
+The registry name a GitHub account holds, if any (design 2026-12-13, D4): one
+GitHub account holds at most one name, and a lookup by id finds it. Unlike
+`Memberships`, this agent enforces a rule, so a stale entry would block that
+account's later claim: an entry is trusted only while the organisation it
+names is bound to the account (`boundTo`), and is never released blindly.
+---
+agent GitHubBindings {
+	key id: Int
+
+	store name: Cell[Option[String]] = None
+
+	---
+	The name held, if any: what a claim, a restore or a test reads back.
+	---
+	on call held() -> Effect[Option[String]] {
+		name
+	}
+
+	---
+	Hold `org` for the account: the same name again is idempotent, a free
+	entry is taken, and any other name is reported back, unchanged.
+	---
+	on call reserve(org: String) -> Effect[Reservation] {
+		match name {
+			None => {
+				name := Some(org)
+				Reserved
+			},
+			Some(n) => if n == org { Reserved } else { HeldFor(n) },
+		}
+	}
+
+	---
+	Replace the stale entry `stale` with `org`: only if that is still what is
+	held, so two racing replacements don't overwrite each other.
+	---
+	on call replace(stale: String, org: String) -> Effect[Reservation] {
+		match name {
+			None => {
+				name := Some(org)
+				Reserved
+			},
+			Some(n) => if n == org || n == stale {
+				name := Some(org)
+				Reserved
+			} else {
+				HeldFor(n)
+			},
+		}
+	}
+
+	---
+	Let go of `org`, if that is what is held: another name is left alone.
+	---
+	on call release(org: String) -> Effect[()] {
+		let current = name
+		if current == Some(org) {
+			name := None
+			Effect.pure(())
+		} else {
+			Effect.pure(())
+		}
+	}
+}
+
+---
+What reserving a name for a GitHub account found: it is held now, or the
+account already holds another name.
+---
+type Reservation =
+	| Reserved
+	| HeldFor(other: String)
+
+---
+Reserving a name for a GitHub account, before the claim or restore that binds
+it, and giving the reservation back after one that didn't (design 2026-12-13,
+D4).
+---
+capability NameBindings {
+	---
+	Reserve `org` for the GitHub account `id`. `HeldFor(other)` when the
+	account holds `other` and that organisation is still bound to it; an entry
+	whose organisation isn't bound to the account is stale and is replaced.
+	Repeating it for the same name is idempotent, so an interrupted claim is
+	finished by repeating it.
+	---
+	fn reserve(id: Int, org: String) -> Effect[Reservation]
+	---
+	Give a reservation back after a claim or restore that didn't bind the name
+	to the account, unless the name turns out to be bound to it after all: two
+	owners of one GitHub account claiming at once both reserve one name, one
+	wins, and the loser must not delete the winner's entry.
+	---
+	fn releaseUnlessBound(id: Int, org: String) -> Effect[()]
+}
+
+provides NameBindings = AgentNameBindings {
+	fn reserve(id: Int, org: String) -> Effect[Reservation] {
+		let reserved <- GitHubBindings(id).reserve(org)
+		match reserved {
+			Reserved => Effect.pure(Reserved),
+			HeldFor(other) => {
+				let bound <- Organisation(other).boundTo(id)
+				if bound {
+					Effect.pure(HeldFor(other))
+				} else {
+					GitHubBindings(id).replace(other, org)
+				}
+			},
+		}
+	}
+
+	fn releaseUnlessBound(id: Int, org: String) -> Effect[()] {
+		let bound <- Organisation(org).boundTo(id)
+		if bound { Effect.pure(()) } else { GitHubBindings(id).release(org) }
 	}
 }
 

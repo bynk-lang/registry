@@ -194,6 +194,28 @@ type = "variant"
 path = "phase|Organisations.offset"
 type = "Int"
 
+[agents."registry.store.GitHubBindings"]
+version = 1
+floor = 1
+
+[[agents."registry.store.GitHubBindings".shapes]]
+version = 1
+additive = false
+
+[[agents."registry.store.GitHubBindings".shapes.fields]]
+name = "name"
+kind = "Cell"
+type = "Option[String]"
+refinement = "Option[String]"
+
+[[agents."registry.store.GitHubBindings".shapes.fields.paths]]
+path = "name"
+type = "Option"
+
+[[agents."registry.store.GitHubBindings".shapes.fields.paths]]
+path = "name?"
+type = "String"
+
 [agents."registry.store.Memberships"]
 version = 1
 floor = 1
@@ -235,7 +257,7 @@ path = "bytes"
 type = "Int"
 
 [agents."registry.store.Organisation"]
-version = 3
+version = 4
 floor = 1
 
 [[agents."registry.store.Organisation".shapes]]
@@ -421,6 +443,226 @@ refinement = "Bool"
 [[agents."registry.store.Organisation".shapes.fields.paths]]
 path = "blocked"
 type = "Bool"
+
+[[agents."registry.store.Organisation".shapes.fields]]
+name = "members"
+kind = "Map"
+type = "Int, {id: Int, login: String}"
+refinement = "Int, {id: Int, login: String}"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "members#0"
+type = "Int"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "members#1"
+type = "{}"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "members#1.id"
+type = "Int"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "members#1.login"
+type = "String"
+
+[[agents."registry.store.Organisation".shapes.fields]]
+name = "owner"
+kind = "Cell"
+type = "Option[{id: Int, login: String}]"
+refinement = "Option[{id: Int, login: String}]"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "owner"
+type = "Option"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "owner?"
+type = "{}"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "owner?.id"
+type = "Int"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "owner?.login"
+type = "String"
+
+[[agents."registry.store.Organisation".shapes.fields]]
+name = "tokens"
+kind = "Map"
+type = "String, {can: List[String], expiresAt: Int, id: String, mintedBy: Int, note: String}"
+refinement = "String, {can: List[String], expiresAt: Int, id: String, mintedBy: Int, note: String}"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "tokens#0"
+type = "String"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "tokens#1"
+type = "{}"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "tokens#1.can"
+type = "List"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "tokens#1.can[]"
+type = "String"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "tokens#1.expiresAt"
+type = "Int"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "tokens#1.id"
+type = "String"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "tokens#1.mintedBy"
+type = "Int"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "tokens#1.note"
+type = "String"
+
+[[agents."registry.store.Organisation".shapes.fields]]
+name = "trusted"
+kind = "Map"
+type = "String, {can: List[String], environment: Option[String], id: String, repository: String, repositoryId: String, workflow: String}"
+refinement = "String, {can: List[String], environment: Option[String], id: String, repository: String, repositoryId: String, workflow: String}"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "trusted#0"
+type = "String"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "trusted#1"
+type = "{}"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "trusted#1.can"
+type = "List"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "trusted#1.can[]"
+type = "String"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "trusted#1.environment"
+type = "Option"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "trusted#1.environment?"
+type = "String"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "trusted#1.id"
+type = "String"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "trusted#1.repository"
+type = "String"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "trusted#1.repositoryId"
+type = "String"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "trusted#1.workflow"
+type = "String"
+
+[[agents."registry.store.Organisation".shapes]]
+version = 4
+additive = true
+
+[[agents."registry.store.Organisation".shapes.fields]]
+name = "blocked"
+kind = "Cell"
+type = "Bool"
+refinement = "Bool"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "blocked"
+type = "Bool"
+
+[[agents."registry.store.Organisation".shapes.fields]]
+name = "github"
+kind = "Cell"
+type = "Option[{account: |Gone|Present, app: |Installed|Missing, appMissingSince: Option[Int], id: Int, installationId: Option[Int], kind: |Org|User, login: String, verifiedAt: Int}]"
+refinement = "Option[{account: |Gone|Present, app: |Installed|Missing, appMissingSince: Option[Int], id: Int, installationId: Option[Int], kind: |Org|User, login: String, verifiedAt: Int}]"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "github"
+type = "Option"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "github?"
+type = "{}"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "github?.account"
+type = "|"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "github?.account|Gone"
+type = "variant"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "github?.account|Present"
+type = "variant"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "github?.app"
+type = "|"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "github?.appMissingSince"
+type = "Option"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "github?.appMissingSince?"
+type = "Int"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "github?.app|Installed"
+type = "variant"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "github?.app|Missing"
+type = "variant"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "github?.id"
+type = "Int"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "github?.installationId"
+type = "Option"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "github?.installationId?"
+type = "Int"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "github?.kind"
+type = "|"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "github?.kind|Org"
+type = "variant"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "github?.kind|User"
+type = "variant"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "github?.login"
+type = "String"
+
+[[agents."registry.store.Organisation".shapes.fields.paths]]
+path = "github?.verifiedAt"
+type = "Int"
 
 [[agents."registry.store.Organisation".shapes.fields]]
 name = "members"
@@ -743,7 +985,7 @@ path = "user?.login"
 type = "String"
 
 [agents."registry.store.Takedowns"]
-version = 1
+version = 2
 floor = 1
 
 [[agents."registry.store.Takedowns".shapes]]
@@ -771,6 +1013,60 @@ type = "String"
 [[agents."registry.store.Takedowns".shapes.fields.paths]]
 path = "records[].at"
 type = "Int"
+
+[[agents."registry.store.Takedowns".shapes.fields.paths]]
+path = "records[].checksum"
+type = "String"
+
+[[agents."registry.store.Takedowns".shapes.fields.paths]]
+path = "records[].edge"
+type = "String"
+
+[[agents."registry.store.Takedowns".shapes.fields.paths]]
+path = "records[].package"
+type = "String"
+
+[[agents."registry.store.Takedowns".shapes.fields.paths]]
+path = "records[].reason"
+type = "String"
+
+[[agents."registry.store.Takedowns".shapes.fields.paths]]
+path = "records[].tokenId"
+type = "String"
+
+[[agents."registry.store.Takedowns".shapes.fields.paths]]
+path = "records[].version"
+type = "String"
+
+[[agents."registry.store.Takedowns".shapes]]
+version = 2
+additive = false
+
+[[agents."registry.store.Takedowns".shapes.fields]]
+name = "records"
+kind = "Cell"
+type = "List[{archive: String, at: Int, catalogue: String, checksum: String, edge: String, package: String, reason: String, tokenId: String, version: String}]"
+refinement = "List[{archive: String, at: Int, catalogue: String, checksum: String, edge: String, package: String, reason: String, tokenId: String, version: String}]"
+
+[[agents."registry.store.Takedowns".shapes.fields.paths]]
+path = "records"
+type = "List"
+
+[[agents."registry.store.Takedowns".shapes.fields.paths]]
+path = "records[]"
+type = "{}"
+
+[[agents."registry.store.Takedowns".shapes.fields.paths]]
+path = "records[].archive"
+type = "String"
+
+[[agents."registry.store.Takedowns".shapes.fields.paths]]
+path = "records[].at"
+type = "Int"
+
+[[agents."registry.store.Takedowns".shapes.fields.paths]]
+path = "records[].catalogue"
+type = "String"
 
 [[agents."registry.store.Takedowns".shapes.fields.paths]]
 path = "records[].checksum"

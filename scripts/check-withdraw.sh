@@ -144,6 +144,9 @@ assert a["archive"] == "deleted", a
 # `bynk dev` has no edge cache: the purge is a logged no-op that succeeds.
 assert a["edge"] == "purged", a
 assert a["version"] == "0.1.0" and a["reason"] == sys.argv[2], a
+# This registry was never backfilled, so there is no catalogue to rebuild (the
+# document's own takedown is in check-catalogue.sh).
+assert a["catalogue"] == "none", a
 PY
 [[ "$(withdraw "$withdrawer" 0.1.0 "$reason")" == 409 ]] || fail "a repeated takedown wasn't 409"
 echo "check-withdraw: an operator took $org/greeting 0.1.0 down"
@@ -191,6 +194,7 @@ assert len(log) == 1, log
 t = log[0]
 assert t["package"] == sys.argv[1] and t["version"] == "0.1.0" and t["archive"] == "deleted", t
 assert t["edge"] == "purged", t
+assert t["catalogue"] == "none", t
 assert t["tokenId"] == hashlib.sha256(sys.argv[2].encode()).hexdigest(), t
 ' "$org/greeting" "$withdrawer" || fail "the takedown log is wrong"
 
@@ -202,7 +206,9 @@ echo "check-withdraw: the backup's copy is gone"
 
 # 9. Restore an organisation from an export, as an operator: restore one into
 # a fresh registry, export it, then restore the export's very bytes into
-# another fresh registry.
+# another fresh registry. The organisation is bound to its owner's GitHub
+# account (S1): its export carries the binding, and the restore keeps it, and
+# holds the account's one name.
 persist="$work/orgs"
 (cd "$work" && "$here/seed/seed.sh" "$work/reg" --bucket registry-store-store --local --persist-to "$persist") >/dev/null
 start_dev
@@ -210,13 +216,24 @@ restore() { # restore <token> <org> <curl data argument>: the status
   curl -s -o "$work/restore.json" -w '%{http_code}' -X PUT "$url/_/operator/orgs/$2" \
     -H "authorization: Bearer $1" -H 'content-type: application/json' --data-binary "$3"
 }
-state='{"name":"restored-org","owner":{"id":1,"login":"ann"},"members":[{"id":1,"login":"ann"},{"id":2,"login":"bob"}],"blocked":false,"trusted":[{"id":"p1","repository":"ann/money","repositoryId":"4242","workflow":".github/workflows/release.yml","environment":"release","can":["publish"]}]}'
+state='{"name":"restored-org","owner":{"id":1,"login":"ann"},"members":[{"id":1,"login":"ann"},{"id":2,"login":"bob"}],"blocked":false,"trusted":[{"id":"p1","repository":"ann/money","repositoryId":"4242","workflow":".github/workflows/release.yml","environment":"release","can":["publish"]}],"github":{"kind":"User","id":1,"login":"ann","installationId":null,"verifiedAt":1234,"app":"Installed","account":"Present","appMissingSince":null}}'
 [[ "$(restore "$withdrawer" restored-org "$state")" == 403 ]] || fail "a withdraw token restored an organisation"
 status="$(restore "$operator" restored-org "$state")"
 [[ "$status" == 201 ]] || fail "the restore answered $status: $(cat "$work/restore.json")"
 [[ "$(restore "$operator" restored-org "$state")" == 200 ]] || fail "repeating a restore of the same state wasn't 200"
 [[ "$(restore "$operator" restored-org "${state/\"blocked\":false/\"blocked\":true}")" == 409 ]] ||
   fail "a restore overwrote a claimed organisation"
+# The account holds that one name: a second name for it is refused, and
+# nothing of it is restored.
+other="${state/\"name\":\"restored-org\"/\"name\":\"restored-two\"}"
+[[ "$(restore "$operator" restored-two "$other")" == 409 ]] ||
+  fail "a restore gave one GitHub account a second name: $(cat "$work/restore.json")"
+[[ "$(curl -s -o /dev/null -w '%{http_code}' "$url/_/account/orgs/restored-two" -H "authorization: Bearer $operator")" == 404 ]] ||
+  fail "a refused restore left an organisation behind"
+# A personal name bound to anyone but its owner is refused.
+elsewhere="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); d["name"]="restored-three"; d["github"]["id"]=99; print(json.dumps(d))' "$state")"
+[[ "$(restore "$operator" restored-three "$elsewhere")" == 400 ]] ||
+  fail "a restore bound a personal name to someone else"
 export_pass
 stop_dev
 "${wrangler[@]}" r2 object get "registry-store-backup/agents/orgs/restored-org.json" --local --persist-to "$persist" \
@@ -230,6 +247,9 @@ curl -s "$url/_/account/orgs/restored-org" -H "authorization: Bearer $operator" 
 import json, sys
 v = json.load(sys.stdin)
 assert v["owner"]["login"] == "ann" and [m["login"] for m in v["members"]] == ["ann", "bob"], v
+# The binding came back with the exported bytes, with its verifiedAt kept.
+g = v["github"]["value"]
+assert (g["kind"], g["id"], g["login"], g["verifiedAt"], g["state"]) == ("user", 1, "ann", 1234, "current"), v
 [p] = v["trusted"]
 assert p["id"] == "p1" and p["repositoryId"] == "4242" and p["workflow"] == ".github/workflows/release.yml", v
 ' || fail "the organisation restored from its export isn't as exported"

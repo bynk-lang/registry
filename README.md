@@ -59,9 +59,9 @@ service is seen there before it is released.
 | `src/registry/ranges.bynk` | `commons registry.ranges`: whether a dependency's range admits a version, as Cargo reads ranges |
 | `src/registry/store/trusted.bynk` | Trusted publishing: the `Workload` actor (GitHub Actions OIDC), trusted publishers, and the exchange |
 | `src/registry/store/accounts.bynk` | The account API: the `account` service and its requests and answers |
-| `src/registry/store/organisations.bynk` | Organisations: `GitHubUser`, `Principal`, and the `Organisation` agent that decides claims, members and blocks |
+| `src/registry/store/organisations.bynk` | Organisations: `GitHubUser`, `Principal`, the `Organisation` agent that decides claims, members and blocks, its `Binding` to a GitHub account, `GitHubBindings` (one name per account) and the name a login maps to |
 | `src/registry/store/account_tokens.bynk` | Account and publish tokens: the `Session` and `PublishToken` agents, and `Accounts`, which signs people in and mints and revokes publish tokens |
-| `src/registry/store/github.bynk` | GitHub: the device flow, the user and repository lookups, and `Claimants` |
+| `src/registry/store/github.bynk` | GitHub: the device flow, the lookups of a user (by login, or by id), and of a repository, and `Claimants` |
 | `src/registry/store/problems.bynk` | The refusals every service shares: the protocol's `{"error", "message"}` body, and the answers for a refused token, a missing session or organisation, a refused change and GitHub failing |
 | `src/registry/store/operator.bynk` | The operator routes: the takedown, its `Takedowns` log, and restoring an organisation, the rebuild of the people's index (`/_/operator/memberships/rebuild`), and the catalogue's backfill (`/_/operator/catalogue/backfill`) |
 | `src/registry/store/catalogue.bynk` | The package catalogue (#30): a package's row, the document assembled from the rows, the `CatalogueWriter` and `Catalogue` agents, the minute tick and `GET /_/status/catalogue` (see "Catalogue") |
@@ -73,7 +73,7 @@ service is seen there before it is released.
 | `src/registry/paths.bynk` | `commons registry.paths`: the object keys, and the name rules that guard them |
 | `review/` | Dated snapshots written for the maintainer (for example an issue triage). Their line references go stale, and they are not the specification |
 | `design/` | Design documents; Settled ones record what was decided and when |
-| `tests/` | Unit tests: the key rules, and the read paths against a stubbed bucket |
+| `tests/` | Unit tests: the key rules, and the read paths against a stubbed bucket; `claims.bynk` is the claims bound to GitHub (the name mapping, a person's claim and each refusal, `block`, a stale login, export and restore of a binding) |
 | `seed/seed.sh` | Upload a `bynk registry` directory into the bucket, refusing one that holds the service's own objects (see "Seeding") |
 | `scripts/check-read-path.sh` | The read path end to end, and its caching headers, as CI runs it |
 | `scripts/check-publish.sh` | The publish API end to end, as CI runs it |
@@ -81,10 +81,10 @@ service is seen there before it is released.
 | `scripts/check-accounts.sh` | Accounts end to end, against `scripts/fake-github.py`, as CI runs it |
 | `scripts/check-trusted.sh` | Trusted publishing end to end, against `scripts/fake-oidc.mjs`, as CI runs it |
 | `scripts/check-limits.sh` | The rate limits and the quota end to end, as CI runs it |
-| `scripts/check-export.sh` | The export and a restore drill end to end, as CI runs it. It also checks that the backup holds no catalogue object, and that a restore plus a backfill gives the same catalogue |
-| `scripts/check-catalogue.sh` | The catalogue end to end: `404` before the backfill, the backfill, the document and its headers, the minute tick, and a seed refused for holding the service's own objects, as CI runs it |
+| `scripts/check-export.sh` | The export and a restore drill end to end, as CI runs it. It also checks that a pass repairs a lost catalogue row, a lost blocked marker and a stale one, that the backup holds no catalogue object, and that a restore plus a backfill gives the same catalogue |
+| `scripts/check-catalogue.sh` | The catalogue end to end: `404` before the backfill, the backfill, the document and its headers, the minute tick, a seed refused for holding the service's own objects, and a yank, an un-yank, a block, an unblock and a takedown each in the document on the next read, as CI runs it |
 | `scripts/check-withdraw.sh` | A takedown and an organisation restore end to end, as CI runs it |
-| `scripts/check-upgrade.sh` | Stored state across an upgrade: the base branch's tree writes accounts, tokens and a trusted publisher, and this tree reads them through its `migrate from` steps, as CI runs it. It also checks the people's index and its rebuild, the catalogue (`404` after the upgrade until the backfill, which lists the package with the right counts and leaves a blocked organisation's out), and states what an upgrade does to archives the older tree stored under `dl/`: nothing, they are left unserved (#49) |
+| `GET /_/account/orgs/<org>` | members | the owner, members, whether it is blocked, its tokens (never the tokens themselves), its trusted publishers, and `github`: what the name is bound to, if anything |
 | `scripts/check-deploy-lock.sh`, `scripts/test-check-deploy-lock.sh` | The deploy workflow's first check, and its tests: `bynk.deploy.lock` records the environment's rate limiters, which CI can't allocate |
 | `scripts/deploy-guard.sh`, `scripts/test-deploy-guard.sh` | The deploy workflow's ref guard, and its tests |
 | `scripts/install-release.sh` | Installs a release's `bynk` and admission module for a deploy, checked against its `SHA256SUMS` |
@@ -163,7 +163,8 @@ only one the edge cache, which keys by URL alone, can't serve to the wrong site.
   purge: a stale read only lacks the new line for up to a minute, and purging
   on every publish would run into the purge rate limit. If Cloudflare refuses
   a yank's purge, the yank still stands and the 60-second bound still holds.
-  Staging conformance relies on it too: it reads an index, yanks, and reads it
+  The same one purge also names the catalogue's document when it was rebuilt
+  (see "Catalogue"). Staging conformance relies on it too: it reads an index, yanks, and reads it
   again within seconds, with its token, which doesn't bypass a `public` copy
   (below).
 - **`config.json` is never purged.** Nothing in the service writes it: a
@@ -228,15 +229,34 @@ catalogue is never served as complete, and nothing from a listing cut off at a
 page. A row it can't decode, or one newer than it reads, is skipped with a
 warning, never fatal. An unreadable listing leaves the last good document.
 
-**When a change shows.** A cron every minute (`* * * * *`) assembles the
-document: one list call when nothing changed. So a publish, a yank, an
-un-yank or a takedown reaches the catalogue within about two minutes (the
-minute tick, then the 60 seconds the edge may hold it). This is the bound
-today; the catalogue's yank, takedown and block purge, and the 60-second bound
-that goes with it, are a later slice of the design. **A block or an unblock
-reaches the catalogue only when the backfill next reconciles the markers**: until
-the later slice writes a marker as the organisation changes, a name blocked
-after the last backfill is still listed.
+**When a change shows.**
+
+| Change | The catalogue shows it |
+|---|---|
+| a yank, an un-yank | on the next read: the handler assembles the document, then makes its one purge, which names `/_/catalogue.` as well as the index file |
+| a takedown | on the next read: the same, after the archive is deleted and the quota refunded (below) |
+| a block, an unblock, a claim that blocks, a restore of a blocked organisation | on the next read: the `Organisation` agent writes or removes the blocked marker (`_/catalogue/_blocked/<org>`) inside the call that changes the block, the handler assembles the document and purges `/_/catalogue.`, **only if the block changed**: a repeat of a block purges nothing, so an owner can't run down the edge's purge budget |
+| a publish | within about two minutes: a cron every minute (`* * * * *`) assembles the document (one list call when nothing changed), then the 60 seconds the edge may hold it |
+
+`/_/catalogue.` is a prefix purge: it matches `/_/catalogue.json` and
+`/_/catalogue.<n>.json`, and, as an organisation name has no `.`, no index
+file. It is part of the one purge a yank or a takedown already made, so those
+cost no purge more than before; a block, an unblock, a claim that blocks and a
+restore make one where they made none (only when the block changed, and only
+once the document was rebuilt: a purge before it would refill the edge with the
+old one). A purge Cloudflare refuses changes nothing: the document the origin
+serves is already right, and the edge's copy ages out within 60 seconds.
+
+**When it can't be rebuilt, the change stands.** The sync is called with
+`.outcome`, so a fault, a busy agent, a lost race or a package row that couldn't
+be written is a warning in the log, never a failed yank, block or takedown. The
+purge then leaves the document's prefix out. The minute tick repairs the
+document within about two minutes; a repeat of a takedown finishes it sooner
+(below); and the export's hourly pass writes every package's row and every
+blocked marker again from their authorities (the index files and the
+organisations), so a row or a marker lost to a failed write is put right within
+a day's pass, as the backfill would. A pass can't purge: the repair reaches the
+edge as the 60-second bound allows.
 
 **Backfilling.** A registry whose packages never passed through a
 `PackageIndex` (a seeded one, a restored one, one deployed before the
@@ -381,23 +401,59 @@ bynk-lang/bynk#2378; see the CLI reference for `bynk login` and `bynk org`):
 
 ```bash
 bynk login --registry <name>                # prints a code to approve at GitHub, then waits
-bynk org claim acme                         # refused for a person for now (403 claims_closed): the registry's operators claim
+bynk org claim <your-github-login>          # a person claims their own login's name, and no other for now (403 claims_closed): the registry's operators claim the rest
 bynk org member add acme <github-login>
 bynk org token mint acme --days 90 --save   # into acme's slot in the credentials file, for bynk publish
 bynk org show acme
 ```
 
-**Claims are operator-only, for now.** Anyone signed in with GitHub could
-otherwise claim any free name, first come, which lets people squat names. Until
-claims are bound to GitHub organisations (a separate design), only a token with
-`operate` may claim: every other principal, a signed-in person included, is
-refused `403 claims_closed` whatever the name, before anything is stored (no
-owner, no membership index entry, no directory entry), with or without `block`.
-An unauthenticated request is still `401`. An operator claims for someone by
-naming their GitHub login (`owner`), who becomes the organisation's owner and
-then manages members, tokens and trusted publishers as before. This is an
-interim, fail-closed gate, and easy to lift. Ask the registry's operators to
-claim a name for you.
+**Claims, for now: a person's own login, and the operators'.** A name can be
+squatted if anyone signed in may claim any free name, first come. So a claim is
+bound to GitHub, where identity here already lies:
+
+- **A person claims the name of their own GitHub login, and no other.** The
+  registry asks GitHub for the account *by its numeric id* (`GET /user/<id>`),
+  never trusting the login the session recorded: a login can be renamed and
+  reused, an id can't, and a session made before a rename would otherwise
+  claim a name another person holds now. The name is exactly that **current
+  login, lower-cased**; the route's `<org>` must equal it. **Refusals that
+  need no GitHub answer are made first, so GitHub is asked only about a
+  plausible claim of a free name**: a name no login maps to (one that starts
+  with a digit, has an upper-case letter or a character a login can't have, or
+  is over 39 characters) is `400 unmappable` (an operator may claim such a name
+  for its owner), a reserved name (below) is `403 reserved`, and a name already
+  held is `409 taken`.
+- **Any other name by a person is `403 claims_closed`**, with or without
+  `block`, and so is naming an `owner` (an operator's act). Claims of an
+  organisation's name, proved through a GitHub App an organisation's owner
+  installs, are not built yet. **This is the interim gate, and nothing here is
+  released until they are.**
+- **`block` needs the same proof as a claim**: `block: true` holds only one's own
+  login's name. A name no one may own can't be held.
+- **A claim is bound by id.** The organisation records the GitHub account's
+  id, its login at the last check (for display) and when it was verified. One
+  GitHub account holds **one** name: a second is `409 already_bound`, even
+  after the account is renamed (the name stays, because it is the package
+  namespace in every lock). A name held by someone else is `409 taken`.
+- **An operator's claim is unbound**: `owner` names the GitHub login who
+  becomes the owner, and proves nothing about GitHub. So are the organisations
+  that existed before bindings (grandfathered; they work as they did). The
+  view says which: `GET /_/account/orgs/<org>` has a `github` field, which is
+  `{"kind":"None"}` for an unbound organisation and `{"kind":"Some","value":
+  {"kind":"user","id","login","verifiedAt","state"}}` for a bound one (`state`
+  is `current`; the toolchain writes every `Option` this way). A claim's `201`
+  carries the same `github` (`kind`, `id`, `login`).
+- **Every refusal changes nothing**: no owner, no membership index entry, no
+  directory entry, no reservation. A reservation of the account's one name
+  is made before the claim and given back if the claim doesn't take hold; a
+  repeat of an interrupted claim finishes it.
+- **GitHub failing fails closed.** If GitHub can't be reached, answers any
+  status but `200` or `404`, or answers about another account, the claim is
+  `502 github` and nothing changes. `404` for the session's own account (it
+  was deleted) is `409 github_changed`.
+
+An unauthenticated request is still `401`. Ask the registry's operators to
+claim any other name for you.
 
 The API underneath is JSON, so `curl` drives it too:
 
@@ -407,7 +463,9 @@ curl -X POST https://<registry>/_/account/login
 curl -X POST https://<registry>/_/account/login/poll -H 'content-type: application/json' -d '{"poll":"<poll>"}'
 #   400 authorization_pending — not yet; 429 slow_down — poll less often; 200 — {"token": "bynka_…"}
 
-# An operator claims an organisation for its owner (a person's claim is 403 claims_closed);
+# A person claims their own login's name (201, bound to their GitHub account); any other name is 403 claims_closed.
+curl -X POST https://<registry>/_/account/orgs/<your-github-login-in-lower-case> -H "authorization: Bearer $ACCOUNT" -H 'content-type: application/json' -d '{"block":false}'
+# An operator claims any other organisation for its owner (unbound);
 # the owner then adds a member and mints a publish token.
 curl -X POST https://<registry>/_/account/orgs/acme -H "authorization: Bearer $OPERATOR" -H 'content-type: application/json' -d '{"block":false,"owner":"<github-login>"}'
 curl -X PUT  https://<registry>/_/account/orgs/acme/members/<github-login> -H "authorization: Bearer $ACCOUNT"
@@ -421,19 +479,21 @@ curl -X POST https://<registry>/_/account/orgs/acme/tokens -H "authorization: Be
 | `POST /_/account/login`, `POST /_/account/login/poll` | anyone | sign in; the account token lasts 30 days |
 | `DELETE /_/account/session` | the session | sign out |
 | `GET /_/account/me` | the session | who is signed in: `{"id", "login", "expiresAt"}` (`expiresAt` in epoch milliseconds, as at sign-in). `401` for no token, a malformed or unknown one, a lapsed or signed-out session and an operator token: it is about people, and doesn't say what kind of token it was given. Never echoes the token; `no-store` |
-| `POST /_/account/orgs/<org>` `{"block", "owner"?}` | an operator only, for someone (`owner`); anyone else is `403 claims_closed` (interim, pending the GitHub-claims design) | claim a free name for `owner`; `block: true` holds it without publishing |
+| `POST /_/account/orgs/<org>` `{"block", "owner"?}` | a person, for their own GitHub login's name only (any other name is `403 claims_closed`); an operator, for someone (`owner`) | claim a free name; `block: true` holds it without publishing. A person's claim is bound to their GitHub account (see above): `201` with `github`, or `400 unmappable`, `403 reserved`, `409 taken`, `409 already_bound`, `409 github_changed`, `502 github`. An operator's is unbound |
 | `GET /_/account/orgs` | the session | the organisations the person owns or belongs to: `[{"name", "role": "owner" \| "member", "blocked"}]`, by name. An operator token, as no token, is `401` |
-| `GET /_/account/orgs/<org>` | members | the owner, members, whether it is blocked, and its tokens (never the tokens themselves) |
-| `PUT /_/account/orgs/<org>/blocked` `{"blocked"}` | the owner | block or unblock |
+| `GET /_/account/orgs/<org>` | members | the owner, members, whether it is blocked, its tokens (never the tokens themselves), its trusted publishers, and `github`: what the name is bound to, if anything |
+| `PUT /_/account/orgs/<org>/blocked` `{"blocked"}` | the owner | block or unblock; the catalogue's document follows on the next read (see "Catalogue") |
 | `PUT /_/account/orgs/<org>/members/<login>` | the owner | add a member (stored by GitHub's numeric id) |
 | `DELETE /_/account/orgs/<org>/members/<id>` | the owner | remove a member (the owner stays) |
 | `POST /_/account/orgs/<org>/tokens` `{"can", "days", "note"}` | members | mint a publish token for 1 to 365 days |
 | `DELETE /_/account/orgs/<org>/tokens/<id>` | the owner; the member who minted it | revoke it |
 
-**When GitHub fails.** Adding a member, an operator's claim with `owner` and
-registering a trusted publisher ask GitHub who or what a name is. Only GitHub's
+**When GitHub fails.** Adding a member, a claim (a person's, to fetch their
+current login by id; an operator's, with `owner`) and registering a trusted
+publisher ask GitHub who or what a name is. Only GitHub's
 `404` means there's no such name: `404 not_found` for a member, `400
-bad_request` for a claim or a publisher. If GitHub can't be reached, answers
+bad_request` for an operator's claim or a publisher (and, for the account of a
+person's own session, `409 github_changed`). If GitHub can't be reached, answers
 any other status (a `5xx`, a rate limit, a bad `GITHUB_API_TOKEN`) or answers
 something unreadable, the request is `502 github`, as a sign-in GitHub fails
 is. Nothing is added, claimed or registered, so it is safe to retry.
@@ -485,10 +545,12 @@ between a batch's read and its write can be left with an extra entry, which the
 list filters. `scripts/check-upgrade.sh` proves that an upgrade from a tree
 without the index starts empty and that the rebuild fills it.
 
-**Names.** An organisation follows the manifest rule. A short list is reserved
+**Names.** An organisation follows the manifest rule. A person's own claim is
+their lower-cased GitHub login (above). A short list is reserved
 (`bynk` and `bynk-*`, `cloudflare`, `workers`, `npm`, `node`, `deno` and
 impersonations of them; `registry.paths.isReserved`); ask the operators for
-one. A **blocked** organisation refuses every publish. Block a name before
+one: owning a GitHub name doesn't make someone the brand, so `isReserved` holds
+for a person whatever their login. A **blocked** organisation refuses every publish. Block a name before
 anything is seeded into it: a block refuses publishes, and doesn't hide an
 index file already in the bucket.
 
@@ -601,7 +663,7 @@ final. An operator token that can `withdraw` does it:
 ```bash
 curl -X POST https://<registry>/_/operator/withdraw/acme/money/1.4.2 -H "authorization: Bearer $WITHDRAW" \
   -H 'content-type: application/json' -d '{"reason":"Removed after a confirmed malware report"}'
-#   200 — {"package", "version", "reason", "archive": "deleted", "edge": "purged"}
+#   200 — {"package", "version", "reason", "archive": "deleted", "edge": "purged", "catalogue": "rebuilt"}
 ```
 
 It:
@@ -613,8 +675,13 @@ It:
   one purge. A content address has a fixed length, so the purge names no other
   archive. A shared archive stays, so then only the index file is purged;
 - gives the organisation its bytes back on the quota;
+- rebuilds the catalogue's document (see "Catalogue"), so the package is no
+  longer offered as live, and adds its prefix to the purge above. This comes
+  last and alone: the archive is already gone from the origin when the sync
+  begins, and a sync that fails is `"catalogue": "stale"`, never a refused
+  takedown;
 - logs who (the token's sha256), when, what, why, and what became of the
-  archive and of the edge's copy.
+  archive, of the edge's copy and of the catalogue.
 
 Every client then fails on the version as `bynk.registry.withdrawn`, quoting
 the reason and pointing at `bynk update`. The version can't come back: a `PUT`
@@ -637,17 +704,37 @@ limit (about 25 in a burst, recovered within a minute). A `purge_failed`
 takedown has done everything else, but the edge may serve the archive until it
 is purged, so it counts as interrupted.
 
+**The catalogue's step comes after the archive is deleted from the store and
+the backup, and before the purge.** The purge is one call that names the
+archive, the index file and the catalogue's prefix, so it can only be made once
+the document is rebuilt. The edge may therefore keep serving the archive for as
+long as the sync takes: one list call when nothing changed, and when something
+did, a read of each row and a write (milliseconds at today's size, seconds
+as the catalogue nears its 1,000-row ceiling). A sync that faults,
+is busy or loses its races returns at once as `stale`, and the purge runs
+whatever the sync returned; it is only a sync that is merely slow that delays
+it.
+
+**`"catalogue"`** is `rebuilt` (the document was built from rows that include
+the takedown), `stale` (it wasn't: the sync faulted, was busy or lost its
+races, or the package's row couldn't be written; the minute tick repairs the
+document, and a repeat of the takedown runs the sync and the purge again, as it
+does for `purge_failed`), or `none` (the catalogue hasn't been backfilled, so no
+document is served and there is nothing to rebuild; also what a takedown logged
+before the catalogue existed says, which a repeat counts as done).
+
 A repeat is `409 withdrawn`, unless it finishes an interrupted takedown, which
 answers `200` with `"archive": "finished"`. Finishing deletes what's left,
 refunds the quota if the first attempt didn't, logs the takedown if it wasn't
-logged, and purges the edge unless a takedown is logged as having purged that
-archive. **Run it again whenever a takedown didn't answer `200`, or
-answered `"edge": "purge_failed"`,** until it answers `409` or
-`"edge": "purged"`.
+logged, purges the edge unless a takedown is logged as having purged that
+archive, and runs the catalogue's sync again if the newest record of the
+takedown says `stale`. **Run it again whenever a takedown didn't answer `200`, or
+answered `"edge": "purge_failed"` or `"catalogue": "stale"`,** until it answers
+`409`, or `"edge": "purged"` and `"catalogue"` isn't `stale`.
 
 ```bash
 curl https://<registry>/_/operator/takedowns -H "authorization: Bearer $WITHDRAW"
-#   {"takedowns": [{"at", "tokenId", "package", "version", "checksum", "reason", "archive", "edge"}, …]}, newest first
+#   {"takedowns": [{"at", "tokenId", "package", "version", "checksum", "reason", "archive", "edge", "catalogue"}, …]}, newest first
 ```
 
 The log is for operators only; the public sees the reason on the index line.
@@ -669,11 +756,16 @@ bucket (up to 1000 objects), or a batch of 200 organisations. A pass copies:
 - every object in the store bucket: `config.json`, the index files and the
   archives, **except the catalogue's derived objects** (under `_/catalogue/`
   and `_/served/`), which a restore rebuilds. A copy records its source's etag
-  in its metadata, so an unchanged object isn't copied again;
+  in its metadata, so an unchanged object isn't copied again. The pass writes
+  those derived objects too, but from their authorities rather than into the
+  backup: each package's catalogue row again from its lines, and each
+  organisation's blocked marker again from its state, so a missing or stale
+  row or marker is repaired within a day (see "Catalogue");
 - `agents/packages/<org>/<package>.json`: each package's lines as its
   `PackageIndex` holds them (the authority the index file projects);
-- `agents/orgs/<org>.json`: each organisation's owner, members, block and
-  trusted publishers, found through the `Directory` agent that every claim
+- `agents/orgs/<org>.json`: each organisation's owner, members, block,
+  trusted publishers and `github` binding (an organisation exported before
+  bindings has none and reads as unbound), found through the `Directory` agent that every claim
   writes to. Token digests aren't exported: tokens are short-lived;
 - `agents/takedowns.json`: the takedown log. A pass ends by deleting every
   archive the log names from the backup, in case a tick copied one back while a
@@ -698,11 +790,12 @@ with an operator token that can `operate`:
 curl -X PUT https://<registry>/_/operator/orgs/acme -H "authorization: Bearer $OPERATE" \
   -H 'content-type: application/json' --data-binary @agents/orgs/acme.json
 #   201 — restored; 200 — already restored to this very state (a repeat finishes an interrupted restore);
-#   409 claimed — the name is held otherwise, and a restore never overwrites
+#   409 claimed — the name is held otherwise, or its GitHub account already holds another bound name, and a restore never overwrites
+#   400 bad_request — the export binds a personal name to anyone but its owner
 ```
 
-It restores the owner, members, block and trusted publishers, lists the
-name for the next export, and rebuilds the owner's and members' entries in the
+It restores the owner, members, block, trusted publishers and binding (with
+its `verifiedAt` as it was), lists the name for the next export, and rebuilds the owner's and members' entries in the
 list of their organisations (below). Members mint new publish tokens: none were
 exported.
 
@@ -745,9 +838,16 @@ gh release create v0.1.0 --target main --title v0.1.0 --notes "…"
    - a full `bynk registry conformance` run;
    - **the edge cache, with anonymous reads:** a repeated fetch of the archive
      conformance just published must be `cf-cache-status: HIT`. Then a takedown
-     of that version must answer `"edge": "purged"`, and the next fetch must be
-     the origin's `404`. Conformance can't show this: it checks what is served,
-     never whether the edge served it, and `bynk dev` has no cache;
+     of that version must answer `"edge": "purged"` and `"catalogue":
+     "rebuilt"`, and the next fetch must be the origin's `404`. The same for
+     `/_/catalogue.json`: a repeated anonymous read is a `HIT`, and the first
+     read after the takedown is not, and no longer lists the package as live.
+     A catalogue that was never backfilled (`GET /_/status/catalogue` has no
+     `generated` time) is **skipped, with a warning naming the backfill**: the
+     first deploy of the catalogue can't have been backfilled before this step
+     runs. Once it has been, the document must be served and pass, and a `404`
+     or a stale one fails the step. Conformance can't show this: it checks what is served, never whether the
+     edge served it, and `bynk dev` has no cache;
    - a trusted-publishing exchange with the workflow's own OIDC token.
 3. **Production** (environment `registry-production`, with required reviewers:
    the approval) does the same with `--env production`, then runs the
@@ -806,6 +906,13 @@ recreated; at worst a limiter's counters start again.
 scripts/go-live.sh staging --plan   # up to the deploy plan; changes nothing remote
 scripts/go-live.sh staging          # then: scripts/go-live.sh production
 ```
+
+**After the first deploy of the catalogue (#30), backfill it** on each
+environment, with an `operate` token (see "Catalogue", "Backfilling"): until
+then `GET /_/catalogue.json` is `404`, the staging deploy's catalogue check is
+skipped with a warning, and a takedown answers `"catalogue": "none"`. Backfill
+staging, deploy again (or run the check's reads by hand), then backfill
+production before its approval.
 
 It asks for a few settings once (the Cloudflare account, the hostname, the
 OAuth app's client id), then generates the keys, the registry directory and
@@ -933,16 +1040,21 @@ same-tree retry are accepted.
 
 `check-accounts.sh` serves the same empty registry with `scripts/fake-github.py`
 standing in for GitHub. It signs two people in through the device flow, has an
-operator claim organisations (and a person's claim refused), adds a member, mints publish tokens, runs the full conformance
-with an account-minted token, and checks that revoked tokens, blocked names,
-reserved names and signed-out sessions are refused.
+operator claim organisations (and a person's claim of any name but their own login's refused), has people claim their own logins, bound by id
+(and checks each refusal: a stale login, an unmappable or reserved one, a name
+held, GitHub failing or answering about another account, a deleted account, a
+second name for one account, each leaving nothing behind), adds a member, mints
+publish tokens, runs the full conformance with an account-minted token, and
+checks that revoked tokens, blocked names, reserved names and signed-out
+sessions are refused. The fake GitHub answers `GET /user/<id>`, and a script
+bends it (`POST /_fake/rename`, `outage`, `gone`, `mismatch`, `next`).
 
 `check-withdraw.sh` publishes two versions and exports them, takes one down
 with a `withdraw` token (its purge is `bynk dev`'s no-op, so the refused purge
 and its retry are unit tests), and checks the read checks (`read.withdrawn`), a fresh
 client failing as `bynk.registry.withdrawn`, a stored tree still building, the
 `410` and `409`, the backup without the archive, and the log; then exports an
-organisation and restores it, from those exported bytes, into a fresh registry.
+organisation (bound to its owner's GitHub account) and restores it, from those exported bytes, into a fresh registry, keeping the binding.
 
 R2, `bynk.crypto`, rate limiting and the edge cache are experimental in the
 standard library, so `bynk.toml` opts in under `[unstable] allow`; this service
