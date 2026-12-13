@@ -113,6 +113,9 @@ jobs:
           REGISTRY_QUOTAS: ${{ secrets.REGISTRY_QUOTAS }}
           GITHUB_CLIENT_ID: ${{ secrets.REGISTRY_GITHUB_CLIENT_ID }}
           GITHUB_API_TOKEN: ${{ secrets.REGISTRY_GITHUB_API_TOKEN }}
+          GITHUB_CLIENT_SECRET: ${{ secrets.REGISTRY_GITHUB_CLIENT_SECRET }}
+          WEB_SESSION_KEY: ${{ secrets.REGISTRY_WEB_SESSION_KEY }}
+          LOGIN_STATE_KEY: ${{ secrets.REGISTRY_LOGIN_STATE_KEY }}
         run: bynk deploy --env staging --yes
       - name: Conformance, in full
         env:
@@ -229,6 +232,9 @@ jobs:
           REGISTRY_QUOTAS: ${{ secrets.REGISTRY_QUOTAS }}
           GITHUB_CLIENT_ID: ${{ secrets.REGISTRY_GITHUB_CLIENT_ID }}
           GITHUB_API_TOKEN: ${{ secrets.REGISTRY_GITHUB_API_TOKEN }}
+          GITHUB_CLIENT_SECRET: ${{ secrets.REGISTRY_GITHUB_CLIENT_SECRET }}
+          WEB_SESSION_KEY: ${{ secrets.REGISTRY_WEB_SESSION_KEY }}
+          LOGIN_STATE_KEY: ${{ secrets.REGISTRY_LOGIN_STATE_KEY }}
         run: bynk deploy --env production --yes
       - name: Conformance, read checks
         env:
