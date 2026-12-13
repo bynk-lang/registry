@@ -16,3 +16,17 @@ allow = ["bynk.cloudflare.R2", "bynk.crypto", "bynk.cloudflare.RateLimit", "bynk
 # Off `workers.dev`: each environment answers only on its custom domain
 # (README, "Deploying").
 workers_dev = false
+
+# The web UI's origins (#29): the only pages that may call the account and
+# trusted-publishing APIs from a browser, with credentials. Exact origins in
+# serialised form (`scheme://host[:port]`, no trailing slash). Read by
+# `AppOrigins` in `src/registry/store/accounts.bynk`; the public read paths
+# allow every origin and don't use it.
+[env.production.vars]
+APP_ORIGINS = ["https://packages.bynk-lang.dev"]
+
+# Staging also trusts local development servers. With credentials, any page a
+# staging user serves on those ports can call the staging account APIs as
+# them: acceptable for staging, never for production, so don't copy this list.
+[env.staging.vars]
+APP_ORIGINS = ["https://packages-staging.bynk-lang.dev", "http://localhost:5173", "http://localhost:8787"]

@@ -78,3 +78,28 @@ missing="$url/dl/sha256/$(printf '0%.0s' $(seq 1 64))"
 [[ "$(header cache-control "$url/nobody/nothing")" == no-store ]] || fail "a missing index file's 404 can be stored"
 [[ "$(header cache-control "$url/_status/export")" == no-store ]] || fail "/_status/export can be stored"
 echo "check-read-path: config.json and the index files are cached for 60s, archives for good, and nothing else"
+
+# CORS (#29): any page may read the public paths. The grant is the literal `*`,
+# never an echoed origin, and carries no `Vary: Origin`, so the edge cache
+# (keyed by URL alone) can't serve one site's grant to another.
+page="https://any-page.example"
+for path in config.json conformance-fixture/hello "dl/sha256/$hex"; do
+  [[ "$(header access-control-allow-origin -H "origin: $page" "$url/$path")" == "*" ]] ||
+    fail "/$path doesn't grant \`*\` to a cross-origin read"
+  [[ -z "$(header access-control-allow-credentials -H "origin: $page" "$url/$path")" ]] ||
+    fail "/$path allows credentials"
+  vary="$(header vary -H "origin: $page" "$url/$path")"
+  [[ "${vary,,}" != *origin* ]] || fail "/$path varies on origin ($vary), which the edge cache can't key on"
+done
+# The edge keys by URL alone and the CLI sends no `Origin`, so a copy cached
+# from a CLI fetch must carry the grant too, or browsers would be refused until
+# it expired (a year, for an archive).
+for path in config.json conformance-fixture/hello "dl/sha256/$hex"; do
+  [[ "$(header access-control-allow-origin "$url/$path")" == "*" ]] ||
+    fail "/$path, fetched with no Origin (as the CLI does), carries no \`*\` grant for the edge to cache"
+done
+[[ "$(status -X OPTIONS -H "origin: $page" -H 'access-control-request-method: GET' "$url/config.json")" == 204 ]] ||
+  fail "a preflight for config.json isn't 204"
+[[ "$(header access-control-allow-origin -X OPTIONS -H "origin: $page" -H 'access-control-request-method: GET' "$url/config.json")" == "*" ]] ||
+  fail "a preflight for config.json doesn't grant \`*\`"
+echo "check-read-path: any origin may read the public paths, with \`*\` and no Vary on origin"

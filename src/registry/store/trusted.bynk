@@ -367,9 +367,17 @@ fn workflowPath(repository: String, workflowRef: String) -> Option[String] {
 ---
 The trusted-publishing API (R4), beside the account API: registering and
 removing a trusted publisher (owner only, with an account token), and the
-exchange a GitHub Actions job makes with its OIDC token.
+exchange a GitHub Actions job makes with its OIDC token. The web UI's origins
+may call it from a browser (`AppOrigins`), as they may the account API; the
+exchange is only ever called from CI, which sends no `Origin`.
 ---
 service trusted from http {
+	cors {
+		origins: AppOrigins,
+		headers: ["content-type", "authorization"],
+		credentials: true,
+	}
+
 	// Stated, not defaulted: small JSON requests.
 	limits {
 		maxBody: 65_536,

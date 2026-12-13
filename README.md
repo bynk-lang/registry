@@ -121,6 +121,11 @@ the Worker:
 | any other `GET` (every `404`, a fault, `/_status/export`, the account API) | `no-store` | — |
 | any other method (`PUT`, `POST`, `DELETE`) | none: such an answer is never cached | — |
 
+**Any web page may read these paths** (#29). Every answer, and every preflight,
+carries `Access-Control-Allow-Origin: *` and no `Vary: Origin`: the data is
+public and uncredentialed, and a grant that is the same for every origin is the
+only one the edge cache, which keys by URL alone, can't serve to the wrong site.
+
 - **60 seconds is the bound on a stale read.** `config.json` and the index
   files change in place: a delegation or a revocation, a yank, a withdrawal.
   Anyone reading through the edge sees such a change within a minute.
@@ -294,6 +299,18 @@ bad_request` for a claim or a publisher. If GitHub can't be reached, answers
 any other status (a `5xx`, a rate limit, a bad `GITHUB_API_TOKEN`) or answers
 something unreadable, the request is `502 github`, as a sign-in GitHub fails
 is. Nothing is added, claimed or registered, so it is safe to retry.
+
+**From a browser (CORS, #29).** The account API and the trusted-publishing
+routes answer a browser only from the registry web UI's origins, with
+credentials and the `Authorization` and `Content-Type` headers allowed; any
+other origin gets no grant, and the browser blocks the read. The origins are
+the build-time variable `APP_ORIGINS` in `bynk.toml`: production allows
+`https://packages.bynk-lang.dev`, staging also a staging UI and
+`http://localhost:5173` and `:8787` for development. Each is an exact origin
+(`scheme://host[:port]`, no trailing slash), never `*`, which the compiler
+refuses with credentials. A preflight is answered before the account limit, so
+it doesn't use up the 60 a minute. The publish API and the operator routes
+stay same-origin.
 
 **Names.** An organisation follows the manifest rule. A short list is reserved
 (`bynk` and `bynk-*`, `cloudflare`, `workers`, `npm`, `node`, `deno` and

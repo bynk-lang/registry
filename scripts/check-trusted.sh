@@ -124,6 +124,15 @@ expect 400 POST "/account/orgs/$org/trusted" "$ann" '{"repository":"conformance-
 # GitHub failing (the fake answers 500 for this repository) is a 502, not a 400.
 expect 502 POST "/account/orgs/$org/trusted" "$ann" '{"repository":"conformance-fixture/outage","workflow":".github/workflows/release.yml","environment":null,"can":["publish"]}' >/dev/null
 echo "check-trusted: trusted publishers registered by repository id"
+# CORS (#29): the web UI's origin may manage trusted publishers from a browser,
+# with credentials; another origin gets no grant.
+ui="https://packages.bynk-lang.dev"
+acao() { curl -s -o /dev/null -D - "$@" | tr -d '\r' | awk 'tolower($0) ~ /^access-control-allow-origin:/ { sub(/^[^:]*: */, ""); print; exit }'; }
+[[ "$(acao -X OPTIONS -H "origin: $ui" -H 'access-control-request-method: POST' -H 'access-control-request-headers: authorization, content-type' "$url/account/orgs/$org/trusted")" == "$ui" ]] ||
+  fail "the UI's preflight for trusted publishers isn't granted its origin"
+[[ -z "$(acao -X OPTIONS -H 'origin: https://elsewhere.example' -H 'access-control-request-method: POST' "$url/account/orgs/$org/trusted")" ]] ||
+  fail "another origin's preflight for trusted publishers was granted"
+echo "check-trusted: the web UI's origin may manage trusted publishers from a browser; others may not"
 
 # `oidc_token <json claims>`: a token from the fake issuer.
 oidc_token() {

@@ -35,8 +35,17 @@ takedown; purging on every publish would run into the purge rate limit. An archi
 changes: it is `immutable`, with its digest as a strong `ETag`, and only a
 takedown purges it. Each route serves every caller alike (`by Visitor`), as a
 `public` route in a context with an edge cache must.
+
+Any web page may read them (#29): the data is public and nothing here takes a
+credential, so the grant is the literal `*`. That is also what keeps the edge
+cache right: it keys by URL alone, and `*` is the same for every origin, where
+an origin echoed back would be cached for one site and served to the next.
 ---
 service files from http {
+	cors {
+		origins: ["*"],
+	}
+
 	@cache(maxAge: 60.seconds, scope: public)
 	on GET("/config.json") () -> Effect[HttpResult[()]] by Visitor given Store {
 		let found <- Store.get(ConfigKey)
