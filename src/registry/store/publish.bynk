@@ -7,6 +7,7 @@ context registry.store
 
 uses registry.paths
 consumes registry.admission { Admit, Line, Refusal }
+consumes bynk { Clock }
 consumes bynk.cloudflare { R2Condition, R2Put }
 
 ---
@@ -30,7 +31,7 @@ service api from http {
 	)
 		-> Effect[HttpResult[Line]]
 		by v: Visitor
-		given Limits, Tokens, Admit, Store, Signing, Quota, Publication
+		given Limits, Tokens, Admit, Store, Signing, Quota, Publication, Clock
 	{
 		let allowed <- Limits.write(headers.clientIp(), headers.bearer())
 		if !allowed {
@@ -99,7 +100,10 @@ service api from http {
 						metadata: Map.empty(),
 						onlyIf: Absent,
 					})
-					let appended <- PackageIndex(name).append(line)
+					// No publisher is recorded yet: who published comes from the
+					// token, and `Tokens.check` returns only a denial (design, S4).
+					let now <- Clock.now()
+					let appended <- PackageIndex(name).append(line, now.toEpochMillis(), None)
 					match appended {
 						Exists => versionExists(name, version),
 						Fresh(l) => {
@@ -126,7 +130,7 @@ service api from http {
 		package: String,
 		version: String,
 		headers: RequestHeaders
-	) -> Effect[HttpResult[Yanked]] by v: Visitor given Limits, Tokens, CatalogueSync, Edge {
+	) -> Effect[HttpResult[Yanked]] by v: Visitor given Limits, Tokens, CatalogueSync, Edge, Clock {
 		let allowed <- Limits.write(headers.clientIp(), headers.bearer())
 		if !allowed {
 			rateLimited[Yanked]()
@@ -135,7 +139,12 @@ service api from http {
 			match denied {
 				Some(d) => denial[Yanked](d),
 				None => {
-					let changed <- PackageIndex("\(org)/\(package)").setYanked(version, true)
+					let now <- Clock.now()
+					let changed <- PackageIndex("\(org)/\(package)").setYanked(
+						version,
+						true,
+						now.toEpochMillis()
+					)
 					match changed {
 						NoSuchVersion => missingVersion(org, package, version),
 						WithdrawnFinal => RawError(
@@ -169,7 +178,7 @@ service api from http {
 		package: String,
 		version: String,
 		headers: RequestHeaders
-	) -> Effect[HttpResult[Yanked]] by v: Visitor given Limits, Tokens, CatalogueSync, Edge {
+	) -> Effect[HttpResult[Yanked]] by v: Visitor given Limits, Tokens, CatalogueSync, Edge, Clock {
 		let allowed <- Limits.write(headers.clientIp(), headers.bearer())
 		if !allowed {
 			rateLimited[Yanked]()
@@ -178,7 +187,12 @@ service api from http {
 			match denied {
 				Some(d) => denial[Yanked](d),
 				None => {
-					let changed <- PackageIndex("\(org)/\(package)").setYanked(version, false)
+					let now <- Clock.now()
+					let changed <- PackageIndex("\(org)/\(package)").setYanked(
+						version,
+						false,
+						now.toEpochMillis()
+					)
 					match changed {
 						NoSuchVersion => missingVersion(org, package, version),
 						WithdrawnFinal => RawError(

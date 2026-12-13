@@ -65,6 +65,7 @@ service is seen there before it is released.
 | `src/registry/store/problems.bynk` | The refusals every service shares: the protocol's `{"error", "message"}` body, and the answers for a refused token, a missing session or organisation, a refused change and GitHub failing |
 | `src/registry/store/operator.bynk` | The operator routes: the takedown, its `Takedowns` log, and restoring an organisation, the rebuild of the people's index (`/_/operator/memberships/rebuild`), and the catalogue's backfill (`/_/operator/catalogue/backfill`) |
 | `src/registry/store/catalogue.bynk` | The package catalogue (#30): a package's row, the document assembled from the rows, the `CatalogueWriter` and `Catalogue` agents, the minute tick and `GET /_/status/catalogue` (see "Catalogue") |
+| `src/registry/store/publish_records.bynk` | The publish records (#31): when a version was published, yanked and withdrawn, and by whom at organisation level, kept beside a package's lines, and their projection `_/meta/<org>/<package>` (see "Publish records") |
 | `src/registry/admission.bynk` | `adapter registry.admission`: the shared rules (`bynk-registry-core`) as a wasm module |
 | `scripts/admission-module.sh` | Install the pinned release's module into `src/registry/` (git-ignored) |
 | `bynk-toolchain`, `scripts/toolchain.sh` | The pinned `bynk` release, and the script that reads it |
@@ -73,7 +74,7 @@ service is seen there before it is released.
 | `src/registry/paths.bynk` | `commons registry.paths`: the object keys, and the name rules that guard them |
 | `review/` | Dated snapshots written for the maintainer (for example an issue triage). Their line references go stale, and they are not the specification |
 | `design/` | Design documents; Settled ones record what was decided and when |
-| `tests/` | Unit tests: the key rules, and the read paths against a stubbed bucket; `claims.bynk` is the claims bound to GitHub (the name mapping, a person's claim and each refusal, `block`, a stale login, export and restore of a binding) |
+| `tests/` | Unit tests: the key rules, and the read paths against a stubbed bucket; `claims.bynk` is the claims bound to GitHub (the name mapping, a person's claim and each refusal, `block`, a stale login, export and restore of a binding); `records.bynk` is the publish records (the first time kept, the yank and withdrawal times, the organisation-level publisher, the route, a restore's adoption and the approximate backfill) |
 | `seed/seed.sh` | Upload a `bynk registry` directory into the bucket, refusing one that holds the service's own objects (see "Seeding") |
 | `scripts/check-read-path.sh` | The read path end to end, and its caching headers, as CI runs it |
 | `scripts/check-publish.sh` | The publish API end to end, as CI runs it |
@@ -81,8 +82,8 @@ service is seen there before it is released.
 | `scripts/check-accounts.sh` | Accounts end to end, against `scripts/fake-github.py`, as CI runs it |
 | `scripts/check-trusted.sh` | Trusted publishing end to end, against `scripts/fake-oidc.mjs`, as CI runs it |
 | `scripts/check-limits.sh` | The rate limits and the quota end to end, as CI runs it |
-| `scripts/check-export.sh` | The export and a restore drill end to end, as CI runs it. It also checks that a pass repairs a lost catalogue row, a lost blocked marker and a stale one, that the backup holds no catalogue object, and that a restore plus a backfill gives the same catalogue |
-| `scripts/check-catalogue.sh` | The catalogue end to end: `404` before the backfill, the backfill, the document and its headers, the minute tick, a seed refused for holding the service's own objects, and a yank, an un-yank, a block, an unblock and a takedown each in the document on the next read, as CI runs it |
+| `scripts/check-export.sh` | The export and a restore drill end to end, as CI runs it. It also checks that a pass repairs a lost catalogue row, a lost blocked marker and a stale one, that the backup holds no catalogue object, that the backup holds the publish records, and that a restore plus a backfill gives the same catalogue and the same precise publish time |
+| `scripts/check-catalogue.sh` | The catalogue and the publish records end to end: `404` before the backfill, the backfill, the document and its headers, `/_/meta/` and its headers, a yank's, an un-yank's and a takedown's times, the minute tick, a seed refused for holding the service's own objects, and a yank, an un-yank, a block, an unblock and a takedown each in the document on the next read, as CI runs it |
 | `scripts/check-withdraw.sh` | A takedown and an organisation restore end to end, as CI runs it |
 | `GET /_/account/orgs/<org>` | members | the owner, members, whether it is blocked, its tokens (never the tokens themselves), its trusted publishers, and `github`: what the name is bound to, if anything |
 | `scripts/check-deploy-lock.sh`, `scripts/test-check-deploy-lock.sh` | The deploy workflow's first check, and its tests: `bynk.deploy.lock` records the environment's rate limiters, which CI can't allocate |
@@ -106,9 +107,11 @@ objects, under `_/catalogue/` (a package's catalogue row, an organisation's
 blocked marker, and the marker that the rows are ready) and `_/served/` (the
 assembled catalogue document). They are **derived**, rebuildable from the index
 files and the organisations, so the export skips them and a seed refuses them
-(see "Catalogue"). No route serves a key under them by its name. (`_/meta/`,
-for the publish records, is reserved for the same treatment, but holds data,
-not a derivation, so the export will copy it.)
+(see "Catalogue"). No route serves a key under them by its name. The third,
+`_/meta/`, holds the publish records (see "Publish records"): **data, not a
+derivation**, since it projects what `PackageIndex` agents hold, so the export
+copies it and a restore keeps it. Only `GET /_/meta/<org>/<package>` serves a
+key under it.
 
 **The root belongs to organisations.** Only `GET /config.json` and
 `GET /<org>/<package>` sit at the root: they are the protocol. Everything the
@@ -130,6 +133,7 @@ files service's `404`.
 | `GET /<org>/<package>` | the package's index file | `application/x-ndjson` |
 | `GET /_/dl/sha256/<hex>` | an archive | `application/vnd.bynk.tree-v1` |
 | `GET /_/catalogue.json` | the package catalogue (not the protocol: see "Catalogue") | `application/json` |
+| `GET /_/meta/<org>/<package>` | when each version of a package was published, yanked and withdrawn (not the protocol: see "Publish records") | `application/json` |
 
 A missing object, or a name outside the manifest's rules (a malformed
 organisation, package or digest), is `404`; a malformed name never reaches the
@@ -143,7 +147,7 @@ the Worker:
 
 | Request | `Cache-Control` | Validator |
 |---|---|---|
-| `GET /config.json`, `GET /<org>/<package>`, `GET /_/catalogue.json` | `public, max-age=60` | a weak `ETag`; a matching `If-None-Match` is `304` |
+| `GET /config.json`, `GET /<org>/<package>`, `GET /_/catalogue.json`, `GET /_/meta/<org>/<package>` | `public, max-age=60` | a weak `ETag`; a matching `If-None-Match` is `304` |
 | `GET /_/dl/sha256/<hex>` | `public, max-age=31536000, immutable` | the strong `ETag` `"<hex>"`, whatever the archive's size |
 | any other `GET` (every `404`, a fault, `/_/status/export`, `/_/status/catalogue`, the account API) | `no-store` | — |
 | any other method (`PUT`, `POST`, `DELETE`) | none: such an answer is never cached | — |
@@ -157,14 +161,16 @@ only one the edge cache, which keys by URL alone, can't serve to the wrong site.
   files change in place: a delegation or a revocation, a yank, a withdrawal.
   Anyone reading through the edge sees such a change within a minute.
 - **A yank, an un-yank or a takedown purges the package's index file**
-  (`/<org>/<package>`), so the change is seen at once. This deliberately
+  (`/<org>/<package>`) and its publish records (`/_/meta/<org>/<package>`),
+  so the change is seen at once. This deliberately
   relaxes #2413's "purge only on takedown": a yank is rare, and the people it
   is for should not install the version for another minute. A publish doesn't
   purge: a stale read only lacks the new line for up to a minute, and purging
   on every publish would run into the purge rate limit. If Cloudflare refuses
   a yank's purge, the yank still stands and the 60-second bound still holds.
   The same one purge also names the catalogue's document when it was rebuilt
-  (see "Catalogue"). Staging conformance relies on it too: it reads an index, yanks, and reads it
+  (see "Catalogue"); the records' path is one more name in it, never another
+  call. Staging conformance relies on it too: it reads an index, yanks, and reads it
   again within seconds, with its token, which doesn't bypass a `public` copy
   (below).
 - **`config.json` is never purged.** Nothing in the service writes it: a
@@ -210,6 +216,11 @@ reads, and `404` until the catalogue has been backfilled (below).
   `allYanked: true`: its yanked versions still resolve for existing locks.
 - **Extension.** Only additive, optional fields, which readers ignore if
   unknown. `version` changes only for a removal or a retype of a field.
+  `published`, present when the latest version's time or publisher is known,
+  repeats that version's record (see "Publish records"): `{"at": 1796000000000}`,
+  with `"approximate": true` when the time is a backfill's and `"by": {…}` when
+  its publisher is known. A package none of whose latest version's record is
+  known has no `published`.
 
 **Where it comes from.** A package's *row* (`_/catalogue/<org>/<package>`: the
 same fields plus `"row": 1`, counts only, so the policy above can change
@@ -292,6 +303,59 @@ last document stays) rather than assemble from part. `GET /_/status/catalogue`
 list call) shows how near the ceiling the registry is: watch `rows` against `ceiling`, and
 plan the paging well before it is hit (the design's alarm is 800 rows). Chunked assembly and the `next` pages will replace the
 ceiling.
+
+## Publish records
+
+`GET /_/meta/<org>/<package>` says when each version of a package was published,
+yanked and withdrawn, and by whom at organisation level (#31). It is a
+first-party extra, like the catalogue: `public, max-age=60`, `by Visitor`, the
+same bytes for everyone, CORS `*`, and `404` for a package with no records, a
+malformed name or anything else under `_/meta/`.
+
+```json
+{"v":1,"versions":{"1.0.0":{"at":1796000000000,"approximate":false,"by":null,"yankedAt":null,"withdrawnAt":null}}}
+```
+
+- One entry per version, in publish order, so the same state gives the same
+  bytes. Times are epoch milliseconds, as `expiresAt` is.
+- **`at`** is when the version was published, by the clock of the service, and
+  **a retry keeps the first**: the same tree published again answers the
+  existing line and records nothing. **`yankedAt`** is when it was yanked (the
+  first time, if it is yanked again), cleared by an un-yank, and **`withdrawnAt`**
+  when it was taken down, which is a yank too.
+- **`by`** is `{"kind":"member","org":"acme"}`, `{"kind":"trusted","repository":"acme/money"}`
+  or `{"kind":"operator"}`, or `null` when it isn't known, so a page chooses the
+  words and escapes the repository. **It names an organisation or a repository
+  and nothing else: never a token or its digest, and never a person's id or
+  login**, stored or served. The export copies these records into a backup that
+  is never pruned, so nothing in them could be erased on request. Registering a
+  trusted publisher publishes its repository's name. **This release records no
+  publisher yet**: `by` is `null` for every version until the publisher is taken
+  from the token that published (the design's S4); nothing is guessed from a
+  token's note.
+- The records are the agent's, kept beside its lines and never in a line, so the
+  signed lines and the index file are unchanged. The object `_/meta/<org>/<package>`
+  is their projection, written in the same call as the line. **A publish never
+  fails for it:** it is written through a small agent whose call is made with
+  `.outcome`, so a fault is a logged warning and the next change, a retry of the
+  publish, or the export's repair writes it again.
+
+**Approximate, for versions that predate the records.** A version published
+before records were kept has none, and no one can tell when it was published or
+by whom. The catalogue's backfill (below) gives it an *approximate* record: `at`
+is the time its archive was stored, `approximate` is `true`, and `by` is `null`:
+a backfill never invents a publisher. Two versions of one tree share an archive,
+so the later gets the earlier time (hence "approximate"), a version withdrawn
+before the backfill has no archive and so no `at`, and a yank or withdrawal
+before the records have no time. The backfill never overwrites a precise record,
+and a repeat changes nothing.
+
+**Export and restore.** `_/meta/` is copied by the export as an index file is.
+A restore copies it back with the packages (`seed/seed.sh --restore`, see
+"Export and restore"), and each `PackageIndex` adopts its records from it on its
+first call, as it adopts its lines from the index file, so precise times and
+publishers survive. A meta object that can't be read (not JSON, or from a newer
+service) is not adopted, with a warning: the change that called goes ahead.
 
 ## Publishing
 
@@ -669,7 +733,8 @@ It:
 - marks the line `yanked`, with the reason as its unsigned `withdrawn`. Nothing
   is re-signed;
 - deletes the archive from the store and the backup;
-- purges `/_/dl/sha256/<hex>` and the package's index file from the edge, in
+- purges `/_/dl/sha256/<hex>`, the package's index file and its publish records
+  (`/_/meta/<org>/<package>`, which carry the withdrawal's time) from the edge, in
   one purge. A content address has a fixed length, so the purge names no other
   archive. A shared archive stays, so then only the index file is purged;
 - gives the organisation its bytes back on the quota;
@@ -751,8 +816,8 @@ everything to a second bucket, the `Backup` capability's. A pass starts a day
 after the last one began, and each tick does one step: a page of the store
 bucket (up to 1000 objects), or a batch of 200 organisations. A pass copies:
 
-- every object in the store bucket: `config.json`, the index files and the
-  archives, **except the catalogue's derived objects** (under `_/catalogue/`
+- every object in the store bucket: `config.json`, the index files, the archives
+  and the publish records (`_/meta/`), **except the catalogue's derived objects** (under `_/catalogue/`
   and `_/served/`), which a restore rebuilds. A copy records its source's etag
   in its metadata, so an unchanged object isn't copied again. The pass writes
   those derived objects too, but from their authorities rather than into the
@@ -773,9 +838,12 @@ bucket (up to 1000 objects), or a batch of 200 organisations. A pass copies:
 (times and counts only), for an operator or an uptime monitor.
 
 **Restoring packages.** Copy the backup's objects (everything but `agents/`)
-into an empty store bucket, as `seed/seed.sh` does from a directory. Each
-`PackageIndex` adopts its index file on its first call, so the packages come
-back with no agent state. Compare `agents/packages/` with the index files to
+into an empty store bucket, as `seed/seed.sh --restore` does from a directory
+(`--restore` is what lets `_/meta/` through: a plain seed refuses it). Each
+`PackageIndex` adopts its index file, and its publish records from `_/meta/`, on
+its first call, so the packages come back with no agent state and keep their
+precise times and publishers. Without `_/meta/` a restore would turn every time
+into an approximate one with no publisher. Compare `agents/packages/` with the index files to
 check nothing was lost between the last write and the export. **End the restore
 with the catalogue's backfill** (see "Catalogue"), after the organisations are
 restored too: the backup holds no rows, and the catalogue is `404` until it
@@ -949,7 +1017,9 @@ seed/seed.sh ./reg --bucket <bucket-name>
 `seed.sh` copies every file (skipping dot-directories) to an object keyed by
 its relative path. It carries no keys: the directory arrives signed. It refuses
 a directory holding a file under `_/catalogue/`, `_/served/` or `_/meta/`,
-before it writes anything: those are the service's own objects (the catalogue's
+before it writes anything (`--restore`, for a directory read from the registry's
+own backup, lets `_/meta/` through and nothing else: an object there is
+believed, so never use it on a directory anyone else supplied): those are the service's own objects (the catalogue's
 rows, markers and document, and the publish records), nothing can seed one, and
 `_/dl/` is a registry directory's own and is copied. **A seeded package has no
 catalogue row until an operator runs the backfill** (`POST

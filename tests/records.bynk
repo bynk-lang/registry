@@ -1,0 +1,287 @@
+suite registry.store {
+	consumes registry.admission { Admit, Admitted, Line }
+	consumes bynk.cloudflare { R2Object }
+
+	// Publish records (#31, design/2026-12-13-catalogue.md, section 8): when a
+	// version was published and yanked, the `_/meta/` projection and its route,
+	// the approximate backfill, and what a restore adopts. scripts/check-export.sh
+	// and check-upgrade.sh run the same against `bynk dev`.
+
+	case "a meta object's key is built through isOrg and isPackage" {
+		expect metaKey("acme", "money") == Some("_/meta/acme/money")
+		expect metaKey("_", "money") == None
+		expect metaKey("Acme", "money") == None
+		expect metaKey("acme", "Money") == None
+		expect metaKey("acme", "../money") == None
+		expect packageMetaKey("acme/money") == Some("_/meta/acme/money")
+		expect packageMetaKey("nonsense") == None
+	}
+
+	case "a retry keeps the first time, a yank keeps its first, an un-yank clears it, a withdrawal is recorded" {
+		let one = Line {
+			name: "acme/money",
+			version: "1.0.0",
+			checksum: "sha256-AAAA",
+			deps: [],
+			npm: [],
+			toolchain: None,
+			yanked: false,
+			withdrawn: None,
+			sig: "c2ln",
+		}
+		let shown = (at: String, yankedAt: String, withdrawnAt: String) => Some("{\"v\":1,\"versions\":{\"1.0.0\":{\"at\":\(at),\"approximate\":false,\"by\":null,\"yankedAt\":\(yankedAt),\"withdrawnAt\":\(withdrawnAt)}}}")
+		let fresh <- PackageIndex("acme/money").append(one, 1000, None)
+		expect fresh is Fresh(_)
+		let first <- Store.get("_/meta/acme/money")
+		expect first.andThen((b) => b.decodeUtf8()) == shown("1000", "null", "null")
+		// A retry, later, by someone else: the first record stands.
+		let retry <- PackageIndex("acme/money").append(one, 2000, Some(OperatorToken))
+		expect retry is Retry(_)
+		let kept <- Store.get("_/meta/acme/money")
+		expect kept.andThen((b) => b.decodeUtf8()) == shown("1000", "null", "null")
+		let yank <- PackageIndex("acme/money").setYanked("1.0.0", true, 3000)
+		expect yank is Changed(_)
+		let yanked <- Store.get("_/meta/acme/money")
+		expect yanked.andThen((b) => b.decodeUtf8()) == shown("1000", "3000", "null")
+		let again <- PackageIndex("acme/money").setYanked("1.0.0", true, 4000)
+		expect again is Changed(_)
+		let stillFirst <- Store.get("_/meta/acme/money")
+		expect stillFirst.andThen((b) => b.decodeUtf8()) == shown("1000", "3000", "null")
+		let unyank <- PackageIndex("acme/money").setYanked("1.0.0", false, 5000)
+		expect unyank is Changed(_)
+		let cleared <- Store.get("_/meta/acme/money")
+		expect cleared.andThen((b) => b.decodeUtf8()) == shown("1000", "null", "null")
+		let down <- PackageIndex("acme/money").withdraw("1.0.0", "malware", 6000)
+		expect down is WithdrawnNow(_, _, _)
+		let withdrawn <- Store.get("_/meta/acme/money")
+		expect withdrawn.andThen((b) => b.decodeUtf8()) == shown("1000", "6000", "6000")
+		// A repeat of the takedown keeps both first times.
+		let repeat <- PackageIndex("acme/money").withdraw("1.0.0", "again", 7000)
+		expect repeat is AlreadyWithdrawn(_, _, _)
+		let still <- Store.get("_/meta/acme/money")
+		expect still.andThen((b) => b.decodeUtf8()) == shown("1000", "6000", "6000")
+	}
+
+	case "the publisher is public at organisation level only: a kind, an organisation or a repository, and nothing else" {
+		let line = Line {
+			name: "acme/money",
+			version: "1.0.0",
+			checksum: "sha256-AAAA",
+			deps: [],
+			npm: [],
+			toolchain: None,
+			yanked: false,
+			withdrawn: None,
+			sig: "c2ln",
+		}
+		let entry = (by: Option[Publisher]) => PublishRecord {
+			version: "1.0.0",
+			at: Some(1000),
+			approximate: false,
+			by: by,
+			yankedAt: None,
+			withdrawnAt: None,
+		}
+		let rendered = (by: Option[Publisher]) => renderMeta("acme/money", [line], [entry(by)])
+		expect rendered(
+			Some(Member)
+		) == "{\"v\":1,\"versions\":{\"1.0.0\":{\"at\":1000,\"approximate\":false,\"by\":{\"kind\":\"member\",\"org\":\"acme\"},\"yankedAt\":null,\"withdrawnAt\":null}}}"
+		expect rendered(
+			Some(Trusted("acme/money"))
+		) == "{\"v\":1,\"versions\":{\"1.0.0\":{\"at\":1000,\"approximate\":false,\"by\":{\"kind\":\"trusted\",\"repository\":\"acme/money\"},\"yankedAt\":null,\"withdrawnAt\":null}}}"
+		expect rendered(
+			Some(OperatorToken)
+		) == "{\"v\":1,\"versions\":{\"1.0.0\":{\"at\":1000,\"approximate\":false,\"by\":{\"kind\":\"operator\"},\"yankedAt\":null,\"withdrawnAt\":null}}}"
+		expect rendered(
+			None
+		) == "{\"v\":1,\"versions\":{\"1.0.0\":{\"at\":1000,\"approximate\":false,\"by\":null,\"yankedAt\":null,\"withdrawnAt\":null}}}"
+		// The row repeats it for the latest version, and no more.
+		let row = rowWithPublished(
+			catalogueRow("acme/money", [line]),
+			[entry(Some(Trusted("acme/money")))]
+		)
+		expect renderRow(row).contains(
+			"\"published\":{\"at\":1000,\"by\":{\"kind\":\"trusted\",\"repository\":\"acme/money\"}}"
+		)
+		// A repository that isn't the shape of one is never recorded or served.
+		expect validRepository("acme/money")
+		expect !validRepository("acme")
+		expect !validRepository("acme/money/extra")
+		expect !validRepository("/money")
+		expect !validRepository("acme/ money")
+		expect !validRepository("acme/\"money")
+		expect !validRepository("a/".concat("b".repeat(139)))
+	}
+
+	case "a publish through the route is recorded with its time and no publisher, and the token appears nowhere" {
+		stub Tokens.check(_, _, _) returns None
+		stub Quota.admits(_, _, _, _, _) returns Within
+		stub Admit.admit(_, _, _) returns Ok(Admitted { name: "acme/money", version: "1.0.0", checksum: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", deps: [], npm: [], toolchain: None, archive: Bytes.fromUtf8("tree") })
+		stub Signing.sign(_) returns Ok(Line { name: "acme/money", version: "1.0.0", checksum: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", deps: [], npm: [], toolchain: None, yanked: false, withdrawn: None, sig: "c2ln" })
+		let r <- api.PUT(
+			"/_/api/:org/:package/:version",
+			"acme",
+			"money",
+			"1.0.0",
+			Bytes.fromUtf8("tree"),
+			RequestHeaders.of(["Authorization: Bearer bynk_secret_token"])
+		) by Visitor
+		expect r is RawCreated(_, _)
+		let served <- files.GET("/_/meta/:org/:package", "acme", "money") by Visitor
+		expect served is Raw(body, ct)
+			&& ct == "application/json"
+			&& body.decodeUtf8().map((t) => t.contains("\"1.0.0\":{\"at\":")
+				&& !t.contains("\"at\":null")
+				&& t.contains("\"approximate\":false,\"by\":null")
+				&& !t.contains("bynk_secret_token")
+				&& !t.contains("sha256")) == Some(true)
+	}
+
+	case "the meta route serves exactly its object, and no other key under the prefix" {
+		stub Store.get("_/meta/acme/money") returns Some(Bytes.fromUtf8("{\"v\":1,\"versions\":{}}"))
+		let r <- files.GET("/_/meta/:org/:package", "acme", "money") by Visitor
+		expect r is Raw(body, ct)
+			&& ct == "application/json"
+			&& body.decodeUtf8() == Some("{\"v\":1,\"versions\":{}}")
+		let reserved <- files.GET("/_/meta/:org/:package", "_", "x") by Visitor
+		expect reserved is NotFound
+		let upper <- files.GET("/_/meta/:org/:package", "Acme", "money") by Visitor
+		expect upper is NotFound
+		let escaping <- files.GET("/_/meta/:org/:package", "acme", "../money") by Visitor
+		expect escaping is NotFound
+		// Only the one well-formed name was asked for: any other key would have
+		// found no stub clause.
+		expect Store.get called once
+	}
+
+	case "a restore adopts the meta object on a package's first call: precise times and publishers survive" {
+		let one = Line {
+			name: "acme/money",
+			version: "1.0.0",
+			checksum: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+			deps: [],
+			npm: [],
+			toolchain: None,
+			yanked: false,
+			withdrawn: None,
+			sig: "c2ln",
+		}
+		let _ <- Store.put("acme/money", Bytes.fromUtf8(renderIndex([one])))
+		let _ <- Store.put(
+			"_/meta/acme/money",
+			Bytes.fromUtf8(
+				"{\"v\":1,\"versions\":{\"1.0.0\":{\"at\":1000,\"approximate\":false,\"by\":{\"kind\":\"trusted\",\"repository\":\"acme/money\"},\"yankedAt\":null,\"withdrawnAt\":null}}}"
+			)
+		)
+		// The first call is a backfill's refresh: it adopts, learns nothing from
+		// the archive, and rewrites the object as it found it.
+		let refreshed <- PackageIndex("acme/money").refresh()
+		expect refreshed is RowRefreshed
+		expect Store.head called 0 times
+		let meta <- Store.get("_/meta/acme/money")
+		expect meta.andThen(
+			(b) => b.decodeUtf8()
+		) == Some("{\"v\":1,\"versions\":{\"1.0.0\":{\"at\":1000,\"approximate\":false,\"by\":{\"kind\":\"trusted\",\"repository\":\"acme/money\"},\"yankedAt\":null,\"withdrawnAt\":null}}}")
+		// A yank, as a first call on another package, keeps the adopted time and
+		// publisher and adds its own.
+		let _ <- Store.put(
+			"acme/other",
+			Bytes.fromUtf8(renderIndex([Line { ...one, name: "acme/other" }]))
+		)
+		let _ <- Store.put(
+			"_/meta/acme/other",
+			Bytes.fromUtf8(
+				"{\"v\":1,\"versions\":{\"1.0.0\":{\"at\":2000,\"approximate\":false,\"by\":{\"kind\":\"member\",\"org\":\"acme\"},\"yankedAt\":null,\"withdrawnAt\":null}}}"
+			)
+		)
+		let yank <- PackageIndex("acme/other").setYanked("1.0.0", true, 9000)
+		expect yank is Changed(_)
+		let after <- Store.get("_/meta/acme/other")
+		expect after.andThen(
+			(b) => b.decodeUtf8()
+		) == Some("{\"v\":1,\"versions\":{\"1.0.0\":{\"at\":2000,\"approximate\":false,\"by\":{\"kind\":\"member\",\"org\":\"acme\"},\"yankedAt\":9000,\"withdrawnAt\":null}}}")
+	}
+
+	case "a meta object that can't be read is not adopted, and never fails the change" {
+		let one = Line {
+			name: "acme/money",
+			version: "1.0.0",
+			checksum: "sha256-AAAA",
+			deps: [],
+			npm: [],
+			toolchain: None,
+			yanked: false,
+			withdrawn: None,
+			sig: "c2ln",
+		}
+		let _ <- Store.put("acme/money", Bytes.fromUtf8(renderIndex([one])))
+		let _ <- Store.put("_/meta/acme/money", Bytes.fromUtf8("not json"))
+		let yank <- PackageIndex("acme/money").setYanked("1.0.0", true, 9000)
+		expect yank is Changed(_)
+		let _ <- Store.put(
+			"acme/new",
+			Bytes.fromUtf8(renderIndex([Line { ...one, name: "acme/new" }]))
+		)
+		let _ <- Store.put("_/meta/acme/new", Bytes.fromUtf8("{\"v\":2,\"versions\":{}}"))
+		let newer <- PackageIndex("acme/new").setYanked("1.0.0", true, 9000)
+		expect newer is Changed(_)
+	}
+
+	case "the backfill is approximate and anonymous, and never overwrites a precise record" {
+		// The first archive was uploaded at 5000; the second is gone, as a
+		// withdrawn version's is.
+		stub Store.head(_) returns each [Some(R2Object { key: "k", size: 4, etag: "e", uploaded: Instant.fromEpochMillis(5000), contentType: None, metadata: Map.empty() }), None]
+		let line = (version: String, checksum: String) => Line {
+			name: "acme/money",
+			version: version,
+			checksum: checksum,
+			deps: [],
+			npm: [],
+			toolchain: None,
+			yanked: false,
+			withdrawn: None,
+			sig: "c2ln",
+		}
+		let one = line("1.0.0", "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+		let gone = Line {
+			...line("1.1.0", "sha256-AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="),
+			yanked: true,
+			withdrawn: Some("malware"),
+		}
+		let _ <- Store.put("acme/money", Bytes.fromUtf8(renderIndex([one, gone])))
+		let refreshed <- PackageIndex("acme/money").refresh()
+		expect refreshed is RowRefreshed
+		let meta <- Store.get("_/meta/acme/money")
+		expect meta.andThen(
+			(b) => b.decodeUtf8()
+		) == Some("{\"v\":1,\"versions\":{\"1.0.0\":{\"at\":5000,\"approximate\":true,\"by\":null,\"yankedAt\":null,\"withdrawnAt\":null},\"1.1.0\":{\"at\":null,\"approximate\":true,\"by\":null,\"yankedAt\":null,\"withdrawnAt\":null}}}")
+		// The row repeats the latest live version's, marked approximate, with no
+		// publisher.
+		let row <- Store.get("_/catalogue/acme/money")
+		expect row.andThen((b) => b.decodeUtf8()).map((t) => t.contains(
+			"\"published\":{\"at\":5000,\"approximate\":true}"
+		)) == Some(true)
+	}
+
+	case "a faulting meta write leaves a yank and a takedown standing" {
+		stub CatalogueWriter.meta(_) faulted
+		let one = Line {
+			name: "acme/money",
+			version: "1.0.0",
+			checksum: "sha256-AAAA",
+			deps: [],
+			npm: [],
+			toolchain: None,
+			yanked: false,
+			withdrawn: None,
+			sig: "c2ln",
+		}
+		let _ <- PackageIndex("acme/money").append(one, 1000, None)
+		let yank <- PackageIndex("acme/money").setYanked("1.0.0", true, 2000)
+		expect yank is Changed(true)
+		let down <- PackageIndex("acme/money").withdraw("1.0.0", "malware", 3000)
+		expect down is WithdrawnNow(_, _, true)
+		let meta <- Store.get("_/meta/acme/money")
+		expect meta == None
+	}
+}

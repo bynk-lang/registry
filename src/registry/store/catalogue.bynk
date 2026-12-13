@@ -45,6 +45,7 @@ type CatalogueRow = {
 	yanked: Int,
 	withdrawn: Int,
 	allYanked: Bool,
+	published: Option[PublishedOut],
 }
 
 ---
@@ -84,6 +85,19 @@ fn catalogueRow(name: String, lines: List[Line]) -> CatalogueRow {
 		yanked: yanked,
 		withdrawn: lines.filter((l) => l.withdrawn.isSome()).length(),
 		allYanked: yanked == lines.length(),
+		published: None,
+	}
+}
+
+---
+`row` with the `published` of its latest version from `records` (#31). The
+catalogue's entry repeats the latest version's record: its time, whether the
+time is approximate, and its publisher at organisation level.
+---
+fn rowWithPublished(row: CatalogueRow, records: List[PublishRecord]) -> CatalogueRow {
+	CatalogueRow {
+		...row,
+		published: publishedOf(row.name, row.latest, records),
 	}
 }
 
@@ -117,6 +131,10 @@ fn renderFields(r: CatalogueRow) -> String {
 		.concat("\(r.withdrawn)")
 		.concat(",\"allYanked\":")
 		.concat(if r.allYanked { "true" } else { "false" })
+		.concat(match r.published {
+			Some(p) => ",\"published\":".concat(renderPublished(p)),
+			None => "",
+		})
 }
 
 ---
@@ -464,6 +482,20 @@ agent CatalogueWriter {
 				Effect.pure(())
 			} else {
 				let _ <- Store.delete(key)
+				Effect.pure(())
+			},
+		}
+	}
+
+	---
+	Write the meta object of package `name` (the agent's key), `body` being
+	`renderMeta` (#31). Not derived: the export copies it.
+	---
+	on call meta(body: String) -> Effect[()] given Store {
+		match packageMetaKey(self.name) {
+			None => Effect.pure(()),
+			Some(key) => {
+				let _ <- Store.put(key, Bytes.fromUtf8(body))
 				Effect.pure(())
 			},
 		}

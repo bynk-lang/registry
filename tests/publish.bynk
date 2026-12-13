@@ -20,9 +20,9 @@ suite registry.store {
 			sig: "c2ln",
 		}
 		let line = sample("1.0.0", "sha256-AAAA")
-		let first <- PackageIndex("acme/money").append(line)
+		let first <- PackageIndex("acme/money").append(line, 1000, None)
 		expect first is Fresh(_)
-		let again <- PackageIndex("acme/money").append(line)
+		let again <- PackageIndex("acme/money").append(line, 1000, None)
 		expect again is Retry(l) && l.sig == line.sig
 	}
 
@@ -39,9 +39,36 @@ suite registry.store {
 			withdrawn: None,
 			sig: "c2ln",
 		}
-		let r <- PackageIndex("acme/money").append(line)
+		let r <- PackageIndex("acme/money").append(line, 1000, None)
 		expect r is Fresh(_)
-		expect Store.put called once
+		// The index file and the version's meta object; only the row faulted.
+		expect Store.put called 2 times
+		expect Store.put called once with key == "acme/money"
+		expect Store.put called once with key == "_/meta/acme/money"
+	}
+
+	case "a faulting meta write still publishes, and the next change writes it again" {
+		stub CatalogueWriter.meta(_) faulted
+		let line = Line {
+			name: "acme/money",
+			version: "1.0.0",
+			checksum: "sha256-AAAA",
+			deps: [],
+			npm: [],
+			toolchain: None,
+			yanked: false,
+			withdrawn: None,
+			sig: "c2ln",
+		}
+		let r <- PackageIndex("acme/money").append(line, 1000, None)
+		expect r is Fresh(_)
+		// The index file and the row were written, the meta object was not, and
+		// the publish answered as it would have.
+		expect Store.put called 2 times
+		expect Store.put called once with key == "acme/money"
+		expect Store.put called once with key == "_/catalogue/acme/money"
+		let meta <- Store.get("_/meta/acme/money")
+		expect meta == None
 	}
 
 	case "an unreachable catalogue writer still publishes" {
@@ -57,7 +84,7 @@ suite registry.store {
 			withdrawn: None,
 			sig: "c2ln",
 		}
-		let r <- PackageIndex("acme/money").append(line)
+		let r <- PackageIndex("acme/money").append(line, 1000, None)
 		expect r is Fresh(_)
 	}
 
@@ -96,10 +123,10 @@ suite registry.store {
 			withdrawn: None,
 			sig: "c2ln",
 		}
-		let _ <- PackageIndex("acme/money").append(sample("1.0.0", "sha256-AAAA"))
-		let other <- PackageIndex("acme/money").append(sample("1.0.0", "sha256-BBBB"))
+		let _ <- PackageIndex("acme/money").append(sample("1.0.0", "sha256-AAAA"), 1000, None)
+		let other <- PackageIndex("acme/money").append(sample("1.0.0", "sha256-BBBB"), 1000, None)
 		expect other is Exists
-		let next <- PackageIndex("acme/money").append(sample("1.1.0", "sha256-CCCC"))
+		let next <- PackageIndex("acme/money").append(sample("1.1.0", "sha256-CCCC"), 1000, None)
 		expect next is Fresh(_)
 	}
 
@@ -115,20 +142,23 @@ suite registry.store {
 			withdrawn: None,
 			sig: "c2ln",
 		}
-		// Each append rewrites the whole index file and then the package's catalogue
-		// row, and nothing else: two writes an append, one to each key, in that order
-		// (the row is the last effect, so it can only trail the file).
-		let _ <- PackageIndex("acme/money").append(sample("1.0.0", "sha256-AAAA"))
-		expect Store.put called 2 times
+		// Each append rewrites the whole index file, then the package's meta object,
+		// then its catalogue row, and nothing else: three writes an append, one to
+		// each key, in that order (the row is the last effect, so it can only trail
+		// the file).
+		let _ <- PackageIndex("acme/money").append(sample("1.0.0", "sha256-AAAA"), 1000, None)
+		expect Store.put called 3 times
 		expect Store.put called once with key == "acme/money"
+		expect Store.put called once with key == "_/meta/acme/money"
 		expect Store.put called once with key == "_/catalogue/acme/money"
 		let first <- Store.get("acme/money")
 		expect first.andThen(
 			(b) => b.decodeUtf8()
 		) == Some(renderIndex([sample("1.0.0", "sha256-AAAA")]))
-		let _ <- PackageIndex("acme/money").append(sample("1.1.0", "sha256-BBBB"))
-		expect Store.put called 4 times
+		let _ <- PackageIndex("acme/money").append(sample("1.1.0", "sha256-BBBB"), 1000, None)
+		expect Store.put called 6 times
 		expect Store.put called 2 times with key == "acme/money"
+		expect Store.put called 2 times with key == "_/meta/acme/money"
 		expect Store.put called 2 times with key == "_/catalogue/acme/money"
 		let second <- Store.get("acme/money")
 		expect second.andThen(
@@ -145,6 +175,7 @@ suite registry.store {
 			yanked: 0,
 			withdrawn: 0,
 			allYanked: false,
+			published: Some(PublishedOut { at: Some(1000), approximate: None, by: None }),
 		}))
 	}
 
@@ -161,9 +192,9 @@ suite registry.store {
 			withdrawn: None,
 			sig: "c2ln",
 		}
-		let again <- PackageIndex("acme/seeded").append(sample("0.9.0", "sha256-OTHER"))
+		let again <- PackageIndex("acme/seeded").append(sample("0.9.0", "sha256-OTHER"), 1000, None)
 		expect again is Exists
-		let next <- PackageIndex("acme/seeded").append(sample("1.0.0", "sha256-NEW"))
+		let next <- PackageIndex("acme/seeded").append(sample("1.0.0", "sha256-NEW"), 1000, None)
 		expect next is Fresh(_)
 	}
 
@@ -180,7 +211,7 @@ suite registry.store {
 			withdrawn: None,
 			sig: "c2ln",
 		}
-		let r <- PackageIndex("acme/broken").append(sample("0.9.0", "sha256-OTHER"))
+		let r <- PackageIndex("acme/broken").append(sample("0.9.0", "sha256-OTHER"), 1000, None)
 		expect r is Unreadable(_)
 		expect Store.put called 0 times
 	}
@@ -198,15 +229,15 @@ suite registry.store {
 			withdrawn: None,
 			sig: "c2ln",
 		}
-		let again <- PackageIndex("acme/gone").append(sample("0.9.0", "sha256-SEED"))
+		let again <- PackageIndex("acme/gone").append(sample("0.9.0", "sha256-SEED"), 1000, None)
 		expect again is Withdrawn
 	}
 
 	case "a withdrawn version can't be un-yanked" {
 		stub Store.get(_) returns Some(Bytes.fromUtf8("{\"name\":\"acme/money\",\"version\":\"0.9.0\",\"checksum\":\"sha256-SEED\",\"deps\":[],\"npm\":[],\"toolchain\":null,\"yanked\":true,\"withdrawn\":\"a takedown\",\"sig\":\"c2ln\"}\n"))
-		let r <- PackageIndex("acme/gone").setYanked("0.9.0", false)
+		let r <- PackageIndex("acme/gone").setYanked("0.9.0", false, 1000)
 		expect r is WithdrawnFinal
-		let y <- PackageIndex("acme/gone").setYanked("0.9.0", true)
+		let y <- PackageIndex("acme/gone").setYanked("0.9.0", true, 1000)
 		expect y is Changed(_)
 	}
 
@@ -222,27 +253,31 @@ suite registry.store {
 			withdrawn: None,
 			sig: "c2ln",
 		}
-		let _ <- PackageIndex("acme/money").append(sample("1.0.0", "sha256-AAAA"))
-		let yanked <- PackageIndex("acme/money").setYanked("1.0.0", true)
+		let _ <- PackageIndex("acme/money").append(sample("1.0.0", "sha256-AAAA"), 1000, None)
+		let yanked <- PackageIndex("acme/money").setYanked("1.0.0", true, 1000)
 		expect yanked is Changed(_)
-		let missing <- PackageIndex("acme/money").setYanked("2.0.0", true)
+		let missing <- PackageIndex("acme/money").setYanked("2.0.0", true, 1000)
 		expect missing is NoSuchVersion
 	}
 
 	case "a yank and an un-yank purge the index file from the edge; a missing version purges nothing" {
 		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[\"acme\"],\"can\":[\"yank\"]}]"))
 		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
-		let _ <- PackageIndex("acme/money").append(Line {
-			name: "acme/money",
-			version: "1.0.0",
-			checksum: "sha256-AAAA",
-			deps: [],
-			npm: [],
-			toolchain: None,
-			yanked: false,
-			withdrawn: None,
-			sig: "c2ln",
-		})
+		let _ <- PackageIndex("acme/money").append(
+			Line {
+				name: "acme/money",
+				version: "1.0.0",
+				checksum: "sha256-AAAA",
+				deps: [],
+				npm: [],
+				toolchain: None,
+				yanked: false,
+				withdrawn: None,
+				sig: "c2ln",
+			},
+			1000,
+			None
+		)
 		let yanked <- api.POST(
 			"/_/api/:org/:package/:version/yank",
 			"acme",
@@ -251,7 +286,7 @@ suite registry.store {
 			RequestHeaders.of(["Authorization: Bearer op"])
 		) by Visitor
 		expect yanked is Ok(y) && y.ok
-		expect Edge.purge called once with prefixes == ["/acme/money"]
+		expect Edge.purge called once with prefixes == ["/acme/money", "/_/meta/acme/money"]
 		let unyanked <- api.POST(
 			"/_/api/:org/:package/:version/unyank",
 			"acme",
@@ -275,17 +310,21 @@ suite registry.store {
 		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[\"acme\"],\"can\":[\"yank\"]}]"))
 		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
 		stub Edge.purge(_) returns false
-		let _ <- PackageIndex("acme/money").append(Line {
-			name: "acme/money",
-			version: "1.0.0",
-			checksum: "sha256-AAAA",
-			deps: [],
-			npm: [],
-			toolchain: None,
-			yanked: false,
-			withdrawn: None,
-			sig: "c2ln",
-		})
+		let _ <- PackageIndex("acme/money").append(
+			Line {
+				name: "acme/money",
+				version: "1.0.0",
+				checksum: "sha256-AAAA",
+				deps: [],
+				npm: [],
+				toolchain: None,
+				yanked: false,
+				withdrawn: None,
+				sig: "c2ln",
+			},
+			1000,
+			None
+		)
 		let yanked <- api.POST(
 			"/_/api/:org/:package/:version/yank",
 			"acme",

@@ -128,6 +128,14 @@ fn catalogueRowKey(org: String, package: String) -> Option[String] {
 }
 
 ---
+The key of a package's meta object (#31), `None` for a malformed name. Built
+through `isOrg` and `isPackage` like `indexKey`: no handler builds one by hand.
+---
+fn metaKey(org: String, package: String) -> Option[String] {
+	if isOrg(org) && isPackage(package) { Some("_/meta/\(org)/\(package)") } else { None }
+}
+
+---
 The key of an organisation's blocked marker, `None` for a malformed name.
 ---
 fn blockedMarkerKey(org: String) -> Option[String] {

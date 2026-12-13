@@ -316,7 +316,7 @@ capability Takedown {
 	) -> Effect[TakedownOutcome]
 }
 
-provides Takedown = BucketTakedown given Store, Backup, Clock, IndexFiles, CatalogueRows, CatalogueSync, Edge {
+provides Takedown = BucketTakedown given Store, Backup, Clock, IndexFiles, CatalogueRows, PublishRecords, CatalogueSync, Edge {
 	fn withdraw(
 		tokenId: String,
 		org: String,
@@ -325,8 +325,8 @@ provides Takedown = BucketTakedown given Store, Backup, Clock, IndexFiles, Catal
 		reason: String
 	) -> Effect[TakedownOutcome] {
 		let name = "\(org)/\(package)"
-		let done <- PackageIndex(name).withdraw(version, reason)
 		let now <- Clock.now()
+		let done <- PackageIndex(name).withdraw(version, reason, now.toEpochMillis())
 		let logged = (line: Line, archive: String, edge: String, catalogue: String) => Takedowns(
 			TakedownsKey
 		).log(TakedownRecord {
@@ -349,7 +349,9 @@ provides Takedown = BucketTakedown given Store, Backup, Clock, IndexFiles, Catal
 		// rate limit) leaves the takedown unfinished, so repeating it purges
 		// all again.
 		let purge = (key: String, catalogue: String) => {
-			let accepted <- Edge.purge(["/\(key)", "/\(name)"].concat(cataloguePurge(catalogue)))
+			let accepted <- Edge.purge(["/\(key)"]
+				.concat(indexPurge(org, package))
+				.concat(cataloguePurge(catalogue)))
 			Effect.pure(if accepted { "purged" } else { "purge_failed" })
 		}
 		match done {
@@ -363,7 +365,7 @@ provides Takedown = BucketTakedown given Store, Backup, Clock, IndexFiles, Catal
 					// The archive stays, so only the index file is purged. As with
 					// a yank, a refused purge leaves the 60-second bound.
 					let catalogue <- CatalogueSync.rebuilt(row)
-					let _ <- Edge.purge(["/\(name)"].concat(cataloguePurge(catalogue)))
+					let _ <- Edge.purge(indexPurge(org, package).concat(cataloguePurge(catalogue)))
 					let _ <- logged(line, "shared", "kept", catalogue)
 					Effect.pure(TookDown(line, "shared", "kept", catalogue))
 				} else {
@@ -394,7 +396,9 @@ provides Takedown = BucketTakedown given Store, Backup, Clock, IndexFiles, Catal
 					if shared {
 						if known && unfinished {
 							let catalogue <- CatalogueSync.rebuilt(row)
-							let _ <- Edge.purge(["/\(name)"].concat(cataloguePurge(catalogue)))
+							let _ <- Edge.purge(indexPurge(org, package).concat(cataloguePurge(
+								catalogue
+							)))
 							let _ <- logged(line, "shared", "kept", catalogue)
 							Effect.pure(TookDown(line, "shared", "kept", catalogue))
 						} else {

@@ -81,6 +81,22 @@ service files from http {
 		}
 	}
 
+	// The per-version publish records (#31): when each version was published
+	// and yanked, and by whom at organisation level (never a token or a person).
+	// The same bytes for everyone. Only this route reaches `_/meta/`, through
+	// `isOrg` and `isPackage`; the router maps no other key under it.
+	@cache(maxAge: 60.seconds, scope: public)
+	on GET("/_/meta/:org/:package") (org: String, package: String)
+		-> Effect[HttpResult[()]]
+		by Visitor
+		given Store
+	{
+		let Some(key) = metaKey(org, package) else { NotFound }
+		let found <- Store.get(key)
+		let Some(body) = found else { NotFound }
+		Raw(body, "application/json")
+	}
+
 	@cache(maxAge: 365.days, scope: public, immutable: true)
 	on GET("/_/dl/sha256/:hex") (hex: String) -> Effect[HttpResult[()]] by Visitor given Store {
 		let Some(key) = archiveKey(hex) else { NotFound }

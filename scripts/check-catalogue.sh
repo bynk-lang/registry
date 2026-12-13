@@ -75,6 +75,26 @@ for key in _/catalogue/conformance-fixture/greeting _/catalogue/_ready _/served/
   [[ "$refused" == *"$key"* ]] || fail "seed.sh's refusal doesn't name $key: $refused"
   [[ ! -e "$work/wrangler-ran" ]] || fail "seed.sh wrote something before refusing $key"
 done
+# A restore of the registry's own backup may carry `_/meta/` (publish records are
+# data, not derived), but never the catalogue's derived objects.
+for key in _/catalogue/conformance-fixture/greeting _/catalogue/_ready _/served/catalogue.json; do
+  rm -rf "$work/bad"
+  cp -r "$work/reg" "$work/bad"
+  mkdir -p "$work/bad/$(dirname "$key")"
+  echo '{}' >"$work/bad/$key"
+  if (cd "$work" && WRANGLER="$work/never" "$here/seed/seed.sh" "$work/bad" --bucket b --restore --local --persist-to "$work/never-persist") >/dev/null 2>&1; then
+    fail "seed.sh --restore accepted a directory holding $key"
+  fi
+  [[ ! -e "$work/wrangler-ran" ]] || fail "seed.sh --restore wrote something before refusing $key"
+done
+rm -rf "$work/bad"
+cp -r "$work/reg" "$work/bad"
+mkdir -p "$work/bad/_/meta/conformance-fixture"
+echo '{}' >"$work/bad/_/meta/conformance-fixture/greeting"
+(cd "$work" && WRANGLER="$work/never" "$here/seed/seed.sh" "$work/bad" --bucket b --restore --local --persist-to "$work/never-persist") >/dev/null 2>&1 ||
+  fail "seed.sh --restore refused a restore's _/meta/"
+[[ -e "$work/wrangler-ran" ]] || fail "seed.sh --restore didn't copy a restore's _/meta/"
+rm -f "$work/wrangler-ran"
 echo "check-catalogue: a seed with an object of the service's own is refused before anything is written"
 seeded="$(cd "$work" && "$here/seed/seed.sh" "$work/reg" --bucket registry-store-store --local --persist-to "$work/persist" 2>&1 | tail -1)"
 [[ "$seeded" == *backfill* ]] || fail "seed.sh doesn't say to run the backfill: $seeded"
@@ -150,6 +170,10 @@ import json, sys
 d = json.loads(sys.argv[1])
 assert d["version"] == 1 and d["count"] == 1 and d["next"] is None, d
 assert isinstance(d["generated"], int), d
+# The entry repeats the latest version's publish time (#31): precise, since the
+# package passed through its agent, and anonymous until the publisher is recorded.
+pub = d["packages"][0].pop("published")
+assert isinstance(pub["at"], int) and pub["at"] > 0 and "approximate" not in pub and "by" not in pub, pub
 assert d["packages"] == [{"name": "conformance-fixture/greeting", "latest": "0.1.0", "versions": 1,
                           "yanked": 0, "withdrawn": 0, "allYanked": False}], d
 PY
@@ -166,6 +190,35 @@ tag="$(header etag "$url/_/catalogue.json")"
 [[ "$(header access-control-allow-origin -H 'origin: https://any-page.example' "$url/_/catalogue.json")" == "*" ]] || fail "the catalogue doesn't grant \`*\`"
 [[ "$(header cache-control "$url/_/status/catalogue")" == no-store ]] || fail "the status can be stored"
 echo "check-catalogue: public, max-age=60, a revalidating tag, the same bytes with and without a token, any origin"
+
+# 5b. The publish records (#31): `/_/meta/<org>/<package>` is cached the same
+# way, the same bytes for everyone, any origin may read it, and nothing else
+# under `_/meta/` is served. It carries the version's time and no publisher yet.
+meta="/_/meta/$org/greeting"
+[[ "$(status "$url$meta")" == 200 ]] || fail "$meta isn't served"
+[[ "$(header cache-control "$url$meta")" == "public, max-age=60" ]] || fail "$meta isn't public, max-age=60"
+[[ "$(header content-type "$url$meta")" == application/json* ]] || fail "$meta isn't JSON"
+mtag="$(header etag "$url$meta")"
+[[ -n "$mtag" && "$(status "$url$meta" -H "if-none-match: $mtag")" == 304 ]] || fail "$meta doesn't revalidate"
+[[ "$(curl -s -H "authorization: Bearer $full" "$url$meta")" == "$(curl -s "$url$meta")" ]] || fail "$meta differs with a token"
+[[ "$(header access-control-allow-origin -H 'origin: https://any-page.example' "$url$meta")" == "*" ]] || fail "$meta doesn't grant \`*\`"
+python3 - "$(curl -s "$url$meta")" "$full" "$operator" <<'PY' || fail "$meta is wrong: $(curl -s "$url$meta")"
+import hashlib, json, sys
+text = sys.argv[1]
+m = json.loads(text)
+assert m["v"] == 1 and list(m["versions"]) == ["0.1.0"], m
+v = m["versions"]["0.1.0"]
+assert isinstance(v["at"], int) and v["at"] > 0 and v["approximate"] is False and v["by"] is None, v
+assert v["yankedAt"] is None and v["withdrawnAt"] is None, v
+# No token, and no digest of one, is anywhere in what is served.
+for token in sys.argv[2:]:
+    assert token not in text and hashlib.sha256(token.encode()).hexdigest() not in text, text
+PY
+for path in _/meta/_/greeting _/meta/Conformance-Fixture/greeting "_/meta/$org/nothing-here" _/meta/ "_/meta/$org" "_/meta/$org/greeting/extra"; do
+  [[ "$(status "$url/$path")" == 404 ]] || fail "/$path is served"
+  [[ "$(header cache-control "$url/$path")" == no-store ]] || fail "/$path's 404 can be stored"
+done
+echo "check-catalogue: $meta is public, max-age=60, revalidating, the same for everyone, and holds a time and no token"
 
 # 6. Nothing else under the catalogue's prefixes is served, whatever is asked.
 for path in _/catalogue/conformance-fixture/greeting _/catalogue/_ready _/catalogue/_blocked/evil _/served/catalogue.json _/served/catalogue.1.json _/catalogue/ _/served/; do
@@ -186,12 +239,17 @@ assert p["versions"] == 2 and p["latest"] == "0.2.0", p
 PY
 yank() { curl -s -o /dev/null -w '%{http_code}' -X POST -H "authorization: Bearer $full" "$url/_/api/$org/greeting/$1/$2"; }
 [[ "$(yank 0.2.0 yank)" == 200 ]] || fail "yank failed"
+# The yank's time is in the meta object on the next read (the yank purged it).
+metafield() { python3 -c 'import json,sys; print(json.loads(sys.argv[1])["versions"][sys.argv[2]][sys.argv[3]])' "$(curl -s "$url/_/meta/$org/greeting")" "$1" "$2"; }
+[[ "$(metafield 0.2.0 yankedAt)" =~ ^[0-9]+$ ]] || fail "the yank's time isn't in the meta object"
+[[ "$(metafield 0.1.0 yankedAt)" == None ]] || fail "a yank of one version recorded a time for another"
 python3 - "$(document)" <<'PY' || fail "a yank isn't in the document on the next read"
 import json, sys
 p = json.loads(sys.argv[1])["packages"][0]
 assert p["yanked"] == 1 and p["latest"] == "0.1.0" and not p["allYanked"], p
 PY
 [[ "$(yank 0.2.0 unyank)" == 200 ]] || fail "unyank failed"
+[[ "$(metafield 0.2.0 yankedAt)" == None ]] || fail "an un-yank left its yank's time in the meta object"
 python3 - "$(document)" <<'PY' || fail "an un-yank isn't in the document on the next read"
 import json, sys
 p = json.loads(sys.argv[1])["packages"][0]
@@ -232,6 +290,7 @@ import json, sys
 p = json.loads(sys.argv[1])["packages"][0]
 assert p["withdrawn"] == 1 and p["yanked"] == 1 and p["latest"] == "0.2.0", p
 PY
+[[ "$(metafield 0.1.0 withdrawnAt)" =~ ^[0-9]+$ && "$(metafield 0.1.0 yankedAt)" =~ ^[0-9]+$ ]] || fail "a takedown's time isn't in the meta object"
 [[ "$(withdraw 0.2.0)" == 200 ]] || fail "the takedown of 0.2.0 failed"
 [[ "$(count)" == 0 ]] || fail "a package with every version withdrawn is still listed: $(document)"
 [[ "$(withdraw 0.2.0)" == 409 ]] || fail "a repeat of a takedown isn't 409"

@@ -97,7 +97,10 @@ done
 # The catalogue (#30) is derived and never seeded: a seeded registry has none
 # until the backfill (scripts/check-catalogue.sh), and nothing under its prefixes
 # is served by its key, whatever the bucket holds.
-for path in _/catalogue.json _/status/catalogue/x _/catalogue/conformance-fixture/hello _/catalogue/_ready _/served/catalogue.json; do
+# The publish records (#31) are the service's own data: a seeded package has none
+# (it never passed through its agent), and `/_/meta/` serves only a well-formed
+# `<org>/<package>`.
+for path in _/catalogue.json _/status/catalogue/x _/catalogue/conformance-fixture/hello _/catalogue/_ready _/served/catalogue.json _/meta/conformance-fixture/hello _/meta/_/hello _/meta/Conformance-Fixture/hello _/meta/conformance-fixture _/meta/ _/meta/conformance-fixture/hello/x; do
   [[ "$(status "$url/$path")" == 404 ]] || fail "/$path isn't 404 on a seeded registry"
   [[ "$(header cache-control "$url/$path")" == no-store ]] || fail "/$path's 404 can be stored"
 done
