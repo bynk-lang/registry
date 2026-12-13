@@ -51,7 +51,10 @@ service is seen there before it is released.
 | Path | What |
 |---|---|
 | `src/registry/store/files.bynk` | `context registry.store`: owns the registry's bucket (`capability Store = R2`) and its edge cache (`capability Edge = EdgeCache`), and serves the protocol's read paths |
-| `src/registry/store/publish.bynk` | The publish API: the `api` service, the per-package `PackageIndex` agent, the token check and delegate signing |
+| `src/registry/store/publish.bynk` | The publish API: the `api` service |
+| `src/registry/store/package_index.bynk` | A package's index: the per-package `PackageIndex` agent, its index lines, and the index file it keeps in the bucket |
+| `src/registry/store/publish_tokens.bynk` | The token check a publish makes: operator tokens (`REGISTRY_TOKENS`) and organisations' publish tokens |
+| `src/registry/store/signing.bynk` | Delegate signing: the online key, checked against `config.json` before every signature |
 | `src/registry/store/publication.bynk` | The publication rule: every registry dependency of an upload resolves here |
 | `src/registry/ranges.bynk` | `commons registry.ranges`: whether a dependency's range admits a version, as Cargo reads ranges |
 | `src/registry/store/trusted.bynk` | Trusted publishing: the `Workload` actor (GitHub Actions OIDC), trusted publishers, and the exchange |

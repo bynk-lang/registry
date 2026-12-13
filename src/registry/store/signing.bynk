@@ -1,0 +1,118 @@
+// Delegate signing (first-party registry R2, #2336): the online delegate key
+// that signs each index line, checked against the bucket's `config.json`
+// before every signature.
+context registry.store
+
+uses registry.paths
+consumes bynk { Secrets }
+consumes bynk.crypto { Crypto, Signature }
+consumes registry.admission { Admit, Line, Signer }
+
+---
+Signs index lines with the online delegate (track D5, decision E). The key
+is the `REGISTRY_SIGNING_KEY` secret (PKCS#8, base64) and its public half
+`REGISTRY_SIGNING_PUBLIC` (`ed25519:<base64>`). Before each signature the key
+is checked against the bucket's `config.json`: a delegation from the newest
+chain key names it, verified, no revocation names it, and a signature made
+with it verifies. A key that fails is never used, so the service can't publish
+lines no client accepts.
+---
+capability Signing {
+	fn sign(line: Line) -> Effect[Result[Line, String]]
+}
+
+---
+The signing step itself: check the delegate `key` against what `config.json`
+says about it (`s`), then sign `line` with it (the PKCS#8 `pkcs8`) and verify
+the signature.
+---
+capability Delegate {
+	fn signChecked(
+		pkcs8: String,
+		key: String,
+		s: Signer,
+		line: Line
+	) -> Effect[Result[Line, String]]
+}
+
+provides Delegate = CheckedDelegate given Crypto, Admit {
+	fn signChecked(
+		pkcs8: String,
+		key: String,
+		s: Signer,
+		line: Line
+	) -> Effect[Result[Line, String]] {
+		let refused = Err("the signing key \(key) isn't a valid, unrevoked delegate in config.json")
+		let Some(chain) = keyBytes(s.chainKey) else { Effect.pure(refused) }
+		let Some(delegation) = s.delegationSig.andThen((t) => Bytes.fromBase64(t)) else {
+			Effect.pure(refused)
+		}
+		let chainKey <- Crypto.importVerifyKey(Ed25519, chain)
+		let Ok(vk) = chainKey else { Effect.pure(refused) }
+		let vouched <- Crypto.verify(vk, s.delegationPayload, delegation)
+		if !vouched || !s.delegated || s.revoked {
+			Effect.pure(refused)
+		} else {
+			let Some(der) = Bytes.fromBase64(pkcs8) else {
+				Effect.pure(Err("REGISTRY_SIGNING_KEY isn't base64"))
+			}
+			let imported <- Crypto.importSigningKey(Ed25519, pkcs8v1(der))
+			let Ok(signing) = imported else {
+				Effect.pure(Err("REGISTRY_SIGNING_KEY isn't an Ed25519 PKCS#8 key"))
+			}
+			let payload <- Admit.payload(line, s.id)
+			let sig <- Crypto.sign(signing, payload)
+			let Some(own) = keyBytes(key) else { Effect.pure(refused) }
+			let ownKey <- Crypto.importVerifyKey(Ed25519, own)
+			let Ok(check) = ownKey else { Effect.pure(refused) }
+			let good <- Crypto.verify(check, payload, sig)
+			if good {
+				Effect.pure(Ok(withSig(line, sig.toBase64())))
+			} else {
+				Effect.pure(Err("REGISTRY_SIGNING_KEY isn't the private half of REGISTRY_SIGNING_PUBLIC"))
+			}
+		}
+	}
+}
+
+provides Signing = DelegateSigner given Secrets, Admit, Store, Delegate {
+	fn sign(line: Line) -> Effect[Result[Line, String]] {
+		let secret <- Secrets.get("REGISTRY_SIGNING_KEY")
+		let public <- Secrets.get("REGISTRY_SIGNING_PUBLIC")
+		let configBytes <- Store.get(ConfigKey)
+		let config = configBytes.andThen((b) => b.decodeUtf8())
+		let Some(pkcs8) = secret else {
+			Effect.pure(Err("the signing key (REGISTRY_SIGNING_KEY) isn't set"))
+		}
+		let Some(key) = public else {
+			Effect.pure(Err("the signing key's public half (REGISTRY_SIGNING_PUBLIC) isn't set"))
+		}
+		let Some(text) = config else { Effect.pure(Err("the bucket has no readable config.json")) }
+		let info <- Admit.signer(text, key.reveal())
+		let Ok(s) = info else match {
+			Err(r) => Effect.pure(Err("config.json couldn't be read: \(r.message)")),
+		}
+		Delegate.signChecked(pkcs8.reveal(), key.reveal(), s, line)
+	}
+}
+
+---
+The raw bytes of an `ed25519:<base64>` key, `None` for anything else.
+---
+fn keyBytes(key: String) -> Option[Bytes] {
+	if key.startsWith("ed25519:") { Bytes.fromBase64(key.slice(8, key.length())) } else { None }
+}
+
+---
+An Ed25519 PKCS#8 document as version 1. `bynk registry` writes version 2
+(ring's form, which carries the public key too), and Web Crypto takes only
+version 1; both hold the same 32-byte seed at the same offset. Any other
+document is passed through for the import to judge.
+---
+fn pkcs8v1(der: Bytes) -> Bytes {
+	// After the outer SEQUENCE header: version 1 (`v2`), the Ed25519 OID, and
+	// the seed's OCTET STRING header.
+	let v2 = Bytes.fromHex("020101300506032b657004220420").getOrElse(Bytes.empty())
+	let v1 = Bytes.fromHex("302e020100300506032b657004220420").getOrElse(Bytes.empty())
+	if der.length() > 48 && der.slice(2, 16) == v2 { v1.concat(der.slice(16, 48)) } else { der }
+}
