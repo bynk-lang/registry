@@ -127,6 +127,27 @@ type SessionNow = {
 }
 
 ---
+The one lapse rule: a session is live while it has a person and `now` is
+before its expiry. `Session.who` and `Session.current` both use it, so
+`Accounts.principal` and `GET /account/me` can't disagree.
+---
+fn liveSession(user: Option[GitHubUser], expiresAt: Option[Instant], now: Instant)
+	-> Option[SessionNow]
+{
+	match user {
+		Some(u) => match expiresAt {
+			Some(t) => if now < t {
+				Some(SessionNow { user: u, expiresAt: t.toEpochMillis() })
+			} else {
+				None
+			},
+			None => None,
+		},
+		None => None,
+	}
+}
+
+---
 A signed-in session, keyed by the sha256 (hex) of its account token.
 ---
 agent Session {
@@ -152,9 +173,11 @@ agent Session {
 		Effect.pure(())
 	}
 
+	---
+	The person of a session still live at `now`.
+	---
 	on call who(now: Instant) -> Effect[Option[GitHubUser]] {
-		let until = expiresAt
-		if until.map((t) => now < t).getOrElse(false) { user } else { None }
+		liveSession(user, expiresAt, now).map((s) => s.user)
 	}
 
 	---
@@ -162,18 +185,7 @@ agent Session {
 	(never started, lapsed or signed out).
 	---
 	on call current(now: Instant) -> Effect[Option[SessionNow]] {
-		let until = expiresAt
-		match user {
-			Some(u) => match until {
-				Some(t) => if now < t {
-					Some(SessionNow { user: u, expiresAt: t.toEpochMillis() })
-				} else {
-					None
-				},
-				None => None,
-			},
-			None => None,
-		}
+		liveSession(user, expiresAt, now)
 	}
 
 	on call end() -> Effect[()] {
