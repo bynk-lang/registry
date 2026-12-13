@@ -4,7 +4,7 @@
 # at a time, the guard must fail: a `Web` arm on each kind of route the cookie
 # must never reach (the publish API and its yank, the trusted exchange, an
 # operator route, a status route, a public read), on a route that is merely not
-# on the list (a read of one organisation), a second cookie actor, an entry on
+# on the list (the start of a device-flow sign-in), a second cookie actor, an entry on
 # the list for a route that no longer takes the cookie, and a route whose `by`
 # clause the guard can't read.
 #
@@ -54,10 +54,11 @@ caught "a cookie arm on an operator route"        registry/store/operator.bynk  
 caught "a cookie arm on an operator listing"      registry/store/operator.bynk  'on GET("/_/operator/takedowns")'                'by v: Web | Visitor' "this route never may"
 caught "a cookie arm on a status route"           registry/store/export.bynk    'on GET("/_/status/export")'                     'by v: Web | Visitor' "this route never may"
 caught "a cookie arm on a public read"            registry/store/files.bynk     'on GET("/_/dl/sha256/:hex")'                    'by v: Web | Visitor' "this route never may"
-caught "a cookie arm on a route not on the list"  registry/store/accounts.bynk  'on GET("/_/account/orgs/:org")'                  'by v: Web | Visitor' "is not in the allowed list"
+caught "a cookie arm on a route not on the list"  registry/store/accounts.bynk  'on POST("/_/account/login")'                      'by v: Web | Visitor' "is not in the allowed list"
 caught "the state cookie on a route it isn't for" registry/store/accounts.bynk  'on GET("/_/account/me")'                         'by who: LoginState | Visitor' "the list allows only"
 caught "a cookie arm on a sign-in poll"          registry/store/accounts.bynk  'on POST("/_/account/login/poll")'               'by v: Web | Visitor' "is not in the allowed list"
 caught "a listed route that stops taking it"      registry/store/accounts.bynk  'on PUT("/_/account/orgs/:org/blocked")'         'by v: Visitor' "takes no cookie any more"
+caught "a listed read that stops taking it"       registry/store/accounts.bynk  'on GET("/_/account/orgs/:org")'                  'by v: Visitor' "takes no cookie any more"
 caught "a route whose actors the guard can't read" registry/store/accounts.bynk 'on GET("/_/account/orgs/:org")'                  'by' "no readable"
 
 # A new cookie actor, named by a route that isn't on the list.
@@ -73,7 +74,7 @@ python3 -I - "$work/src/registry/store/accounts.bynk" <<'PY'
 import re, sys
 p = sys.argv[1]
 s = open(p).read()
-i = s.index('on GET("/_/account/orgs/:org")')
+i = s.index('on POST("/_/account/login")')
 m = re.compile(r"\bby\s+(?:\w+\s*:\s*)?[^\n{]*?(?=\s*(?:\bgiven\b|\{|\n))").search(s, i)
 open(p, "w").write(s[:m.start()] + "by v: Other | Visitor" + s[m.end():])
 PY
