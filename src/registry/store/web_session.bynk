@@ -1,0 +1,216 @@
+// The web sign-in's cookies and the state behind them (#35, slice 2): the
+// `Web` session cookie, the short-lived `LoginState` cookie that binds a GitHub
+// callback to the browser that started it, and `WebAccount`, which holds the
+// login and the absolute-cap clock the cookie cannot carry. The routes are in
+// `accounts.bynk`; the design is `design/2026-12-13-web-sign-in.md`.
+context registry.store
+
+consumes bynk { Secret, Secrets }
+
+---
+The absolute cap: a web sign-in ends this long after the person last signed in,
+however often it was renewed (Decision 3). Checked on every cookie request.
+---
+const WebCap: Duration = 30.days
+
+---
+The least time between two renewals of one person's web session (Decision 4).
+---
+const RenewEvery: Duration = 5.minutes
+
+---
+A web session as the account routes read it: the person, and the end of the
+absolute cap (epoch milliseconds). The cookie's own expiry is not visible to a
+handler, so this is the latest the session can last, not when it next lapses.
+---
+type WebNow = {
+	user: GitHubUser,
+	capEndsAt: Int,
+}
+
+---
+What renewing asked for: the person's last renewal was `retryAfter` seconds
+too recent, or it is allowed, or the absolute cap has passed.
+---
+type RenewDecision =
+	| RenewAllowed
+	| RenewTooSoon(retryAfter: Int)
+	| RenewCapped
+
+---
+A person's web sign-in: their login (the cookie has only the id), when they last
+signed in (the absolute cap's start) and when a session of theirs last renewed
+(the renewal throttle). Written at each sign-in. Keyed by GitHub's numeric id.
+---
+agent WebAccount {
+	key id: Int
+
+	store login: Cell[Option[String]] = None
+	store signedInAt: Cell[Option[Instant]] = None
+	store renewedAt: Cell[Option[Instant]] = None
+
+	---
+	Whether an earlier sign-in is on record and its cap has passed at `now`. The
+	caller ends every web session of this person when it has, *before* it records
+	the new sign-in: if that step fails, the old cap still stands, so the next
+	sign-in ends them then, and a session the cap refused is never revived by the
+	restarted clock.
+	---
+	on call capPassed(now: Instant) -> Effect[Bool] {
+		match signedInAt {
+			Some(t) => now >= t + WebCap,
+			None => false,
+		}
+	}
+
+	---
+	Records a sign-in at `now`: the login, the start of the absolute cap, and a
+	renewal throttle that starts over.
+	---
+	on call signIn(name: String, now: Instant) -> Effect[()] {
+		login := Some(name)
+		signedInAt := Some(now)
+		renewedAt := None
+		Effect.pure(())
+	}
+
+	---
+	The person of a web session still inside the absolute cap at `now`, else
+	`None` (never signed in, or the cap has passed).
+	---
+	on call current(now: Instant) -> Effect[Option[WebNow]] {
+		match login {
+			Some(name) => match signedInAt {
+				Some(t) => if now < t + WebCap {
+					Some(WebNow {
+						user: GitHubUser {
+							id: self.id,
+							login: name,
+						},
+						capEndsAt: (t + WebCap).toEpochMillis(),
+					})
+				} else {
+					None
+				},
+				None => None,
+			},
+			None => None,
+		}
+	}
+
+	---
+	Whether a session may be renewed at `now`, and if so, counts it. Inside the
+	absolute cap only, and at most once in `RenewEvery` for the person.
+	---
+	on call renew(now: Instant) -> Effect[RenewDecision] {
+		match signedInAt {
+			None => RenewCapped,
+			Some(t) => if now >= t + WebCap {
+				RenewCapped
+			} else {
+				match renewedAt {
+					Some(last) => if now < last + RenewEvery {
+						RenewTooSoon(
+							((last + RenewEvery).toEpochMillis() - now.toEpochMillis() + 999) / 1000
+						)
+					} else {
+						renewedAt := Some(now)
+						RenewAllowed
+					},
+					None => {
+						renewedAt := Some(now)
+						RenewAllowed
+					},
+				}
+			},
+		}
+	}
+}
+
+---
+Whether a signing key is one the runtime will use: base64url with no padding
+(`=` is no key), canonical, and at least 32 bytes once decoded. An unset secret, an empty one (`bynk deploy`
+deploys an unset GitHub secret as empty), a blank or a short one is not, and
+nothing is signed with it.
+---
+fn keyUsable(key: Option[Secret]) -> Bool {
+	match key {
+		None => false,
+		Some(k) => if k.reveal().contains("=") {
+			false
+		} else {
+			match Bytes.fromBase64Url(k.reveal()) {
+				Some(b) => b.length() >= 32,
+				None => false,
+			}
+		},
+	}
+}
+
+---
+Whether the key being rotated out may be used: none (unset or empty, the usual
+state, and what the runtime takes as "no previous key"), or a usable key that is
+not the current one.
+---
+fn previousUsable(previous: Option[Secret], current: Option[Secret]) -> Bool {
+	match previous {
+		None => true,
+		Some(p) => if p.reveal() == "" {
+			true
+		} else {
+			keyUsable(previous)
+				&& match current {
+					Some(c) => c.reveal() != p.reveal(),
+					None => false,
+				}
+		},
+	}
+}
+
+---
+The web session keys are both usable, so a session can be signed and verified.
+---
+capability WebKeys {
+	fn sessionReady() -> Effect[Bool]
+	fn loginReady() -> Effect[Bool]
+}
+
+provides WebKeys = SecretKeys given Secrets {
+	fn sessionReady() -> Effect[Bool] {
+		let key <- Secrets.get("WEB_SESSION_KEY")
+		let previous <- Secrets.get("WEB_SESSION_KEY_PREV")
+		Effect.pure(keyUsable(key) && previousUsable(previous, key))
+	}
+
+	fn loginReady() -> Effect[Bool] {
+		let key <- Secrets.get("LOGIN_STATE_KEY")
+		let previous <- Secrets.get("LOGIN_STATE_KEY_PREV")
+		Effect.pure(keyUsable(key) && previousUsable(previous, key))
+	}
+}
+
+---
+A return path the sign-in may carry: printable ASCII from `/`, not `//`, no
+`\`, no control character, at most 256 bytes. Anything else is dropped, and the
+person lands on the app's home.
+---
+fn returnPathOk(path: String) -> Bool {
+	path.length() <= 256 && path.matchesRegex(r"/[!-\[\]-~]*") && !path.startsWith("//")
+}
+
+---
+Where the sign-in lands: the app's home, plus a validated return path.
+---
+fn landing(home: String, path: String) -> String {
+	let base = if home.endsWith("/") { home.slice(0, home.length() - 1) } else { home }
+	base.concat(if path == "" { "/" } else { path })
+}
+
+---
+The app's home with the fixed code a failed sign-in carries. GitHub's own text
+is never repeated.
+---
+fn failedLanding(home: String) -> String {
+	let base = if home.endsWith("/") { home.slice(0, home.length() - 1) } else { home }
+	base.concat("/?signin=failed")
+}

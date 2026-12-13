@@ -102,6 +102,12 @@ operator_table="$(python3 -c 'import hashlib,json,sys; print(json.dumps([{"sha25
 persist="$work/persist"
 (cd "$work" && "$here/seed/seed.sh" "$work/reg" --bucket registry-store-store --local --persist-to "$persist")
 
+# The web sign-in's secrets (#35), for the trees that read them: the client
+# secret, and two 32-byte base64url keys.
+client_secret="upgrade-$(python3 -c 'import secrets; print(secrets.token_hex(12))')"
+web_key="$(python3 -c 'import base64,secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).rstrip(b"=").decode())')"
+login_key="$(python3 -c 'import base64,secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).rstrip(b"=").decode())')"
+
 # `serve <tree>`: serve a tree on the shared state until `stop`.
 serve() {
   rm -f "$work/ready.json"
@@ -113,6 +119,9 @@ serve() {
     --var "GITHUB_CLIENT_ID:fake-client" \
     --var "GITHUB_BASE:$github" \
     --var "GITHUB_API_BASE:$github" \
+    --var "GITHUB_CLIENT_SECRET:$client_secret" \
+    --var "WEB_SESSION_KEY:$web_key" \
+    --var "LOGIN_STATE_KEY:$login_key" \
     --var "REGISTRY_OIDC_TRUST:{\"issuer\":\"$issuer\",\"jwks\":\"$issuer/jwks\",\"audience\":\"bynk-registry\"}" \
     >"$work/dev.log" 2>&1 &
   dev_pid=$!
@@ -272,6 +281,54 @@ expect 200 DELETE "$route/account/orgs/$org/tokens/$gone_id" "$ann" >/dev/null
 expect 403 POST $route/account/trusted/exchange "$(oidc upgrade-j1)" "{\"org\":\"$org\"}" >/dev/null
 expect 201 POST $route/account/trusted/exchange "$(oidc upgrade-j2)" "{\"org\":\"$org\"}" >/dev/null
 echo "check-upgrade: this tree reads it all: the session, the organisation, a live token, a revoke, the publisher, a spent token"
+
+# 4c. The web sign-in (#35). `WebAccount` and `WebSessions` are new agents, so
+# this tree starts with none (the schema lock records them as additions, not a
+# migration), and the accounts, tokens and sessions the older tree wrote are read
+# as before: ann, who signed in by the device flow before the upgrade, signs in by
+# the web (the fake's first web sign-in is ann), and her cookie names the person her
+# old session did, with the organisations the older tree stored. The first renew
+# is allowed (nothing stored says otherwise), and her old session still reads.
+web_cookie() { # web_cookie: a web sign-in, the session cookie value on stdout
+  local started state_cookie location back code state
+  started="$(curl -s -D "$work/h" -o /dev/null -H 'cf-connecting-ip: 10.9.9.9' "$url/_/account/login/github")"
+  state_cookie="$(tr -d '\r' <"$work/h" | awk -F'[=;]' 'tolower($1) == "set-cookie: __host-login" { print $2; exit }')"
+  location="$(tr -d '\r' <"$work/h" | awk 'tolower($1) == "location:" { print $2 }')"
+  curl -s -D "$work/gh" -o /dev/null "$location"
+  back="$(tr -d '\r' <"$work/gh" | awk 'tolower($1) == "location:" { print $2 }')"
+  code="$(sed -n 's/.*[?&]code=\([^&]*\).*/\1/p' <<<"$back")"
+  state="$(sed -n 's/.*[?&]state=\([^&]*\).*/\1/p' <<<"$back")"
+  curl -s -D "$work/h" -o /dev/null -H 'cf-connecting-ip: 10.9.9.9' -H "cookie: __Host-login=$state_cookie" \
+    "$url/_/account/login/github/callback?state=$state&code=$code"
+  tr -d '\r' <"$work/h" | awk -F'[=;]' 'tolower($1) == "set-cookie: __host-session" { print $2; exit }'
+}
+cookie_call() { # cookie_call <cookie> <method> <path> [curl args…]: status, then body
+  local c="$1" m="$2" p="$3"; shift 3
+  curl -s -o "$work/body" -w '%{http_code}' -X "$m" -H 'cf-connecting-ip: 10.9.9.9' -H "cookie: __Host-session=$c" "$@" "$url$p"
+  echo
+  cat "$work/body"
+}
+beforeme="$(expect 200 GET $route/account/me "$ann")"
+beforeorgs="$(expect 200 GET $route/account/orgs "$ann")"
+session_cookie="$(web_cookie)"
+[[ -n "$session_cookie" ]] || fail "a web sign-in on the upgraded state set no session cookie"
+got="$(cookie_call "$session_cookie" GET $route/account/me)"
+[[ "$(head -1 <<<"$got")" == 200 ]] || fail "the web session wasn't read after the upgrade: $got"
+python3 - "$beforeme" "$(tail -n +2 <<<"$got")" <<'PY' || fail "the web session names another person than the old session: $beforeme / $got"
+import json, sys
+b, a = (json.loads(x) for x in sys.argv[1:3])
+assert (b["id"], b["login"]) == (a["id"], a["login"]), (b, a)
+PY
+got="$(cookie_call "$session_cookie" GET $route/account/orgs)"
+[[ "$(head -1 <<<"$got")" == 200 && "$(tail -n +2 <<<"$got")" == "$beforeorgs" ]] || fail "the web session lists other organisations than the old one: $beforeorgs / $got"
+got="$(cookie_call "$session_cookie" POST $route/account/session/renew -H 'origin: https://packages.bynk-lang.dev')"
+[[ "$(head -1 <<<"$got")" == 200 && "$(field "$(tail -n +2 <<<"$got")" renewed)" == True ]] || fail "the first renew on empty agents wasn't allowed: $got"
+got="$(cookie_call "$session_cookie" DELETE $route/account/session -H 'origin: https://packages.bynk-lang.dev')"
+[[ "$(head -1 <<<"$got")" == 204 ]] || fail "the web sign-out failed: $got"
+got="$(cookie_call "$session_cookie" GET $route/account/me)"
+[[ "$(head -1 <<<"$got")" == 401 ]] || fail "a signed-out web session still read: $got"
+expect 200 GET $route/account/me "$ann" >/dev/null
+echo "check-upgrade: the web sign-in starts empty on the upgraded state, reads the same person and organisations as the old session, renews and signs out, and the old session still reads"
 
 # The takedown log the older tree wrote reads here, with `catalogue: none` for a
 # record that predates it (the migration, `Takedowns` 1 to 2), and a repeat of

@@ -1335,3 +1335,75 @@ type = "String"
 [[agents."registry.store.TrustedRepository".shapes.fields.paths]]
 path = "spentBefore#1"
 type = "Instant"
+
+[agents."registry.store.WebAccount"]
+version = 1
+floor = 1
+
+[[agents."registry.store.WebAccount".shapes]]
+version = 1
+additive = false
+
+[[agents."registry.store.WebAccount".shapes.fields]]
+name = "login"
+kind = "Cell"
+type = "Option[String]"
+refinement = "Option[String]"
+
+[[agents."registry.store.WebAccount".shapes.fields.paths]]
+path = "login"
+type = "Option"
+
+[[agents."registry.store.WebAccount".shapes.fields.paths]]
+path = "login?"
+type = "String"
+
+[[agents."registry.store.WebAccount".shapes.fields]]
+name = "renewedAt"
+kind = "Cell"
+type = "Option[Instant]"
+refinement = "Option[Instant]"
+
+[[agents."registry.store.WebAccount".shapes.fields.paths]]
+path = "renewedAt"
+type = "Option"
+
+[[agents."registry.store.WebAccount".shapes.fields.paths]]
+path = "renewedAt?"
+type = "Instant"
+
+[[agents."registry.store.WebAccount".shapes.fields]]
+name = "signedInAt"
+kind = "Cell"
+type = "Option[Instant]"
+refinement = "Option[Instant]"
+
+[[agents."registry.store.WebAccount".shapes.fields.paths]]
+path = "signedInAt"
+type = "Option"
+
+[[agents."registry.store.WebAccount".shapes.fields.paths]]
+path = "signedInAt?"
+type = "Instant"
+
+[agents."registry.store.WebSessions"]
+version = 1
+floor = 1
+
+[[agents."registry.store.WebSessions".shapes]]
+version = 1
+additive = false
+
+[[agents."registry.store.WebSessions".shapes.fields]]
+name = "live"
+kind = "Cell"
+type = "Map[String, Int]"
+refinement = "Map[String, Int]"
+
+[[agents."registry.store.WebSessions".shapes.fields.paths]]
+path = "live"
+type = "Map[String]"
+
+[[agents."registry.store.WebSessions".shapes.fields.paths]]
+path = "live{}"
+type = "Int"

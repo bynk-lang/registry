@@ -65,6 +65,8 @@ jobs:
         run: scripts/check-publication.sh
       - name: Accounts, end to end (a fake GitHub, claims, tokens, conformance)
         run: scripts/check-accounts.sh
+      - name: Web sign-in, end to end (the redirect flow, the cookie seam, the Origin cases, renew, sign-out, keys)
+        run: scripts/check-web-signin.sh
       - name: Trusted publishing, end to end (a fake OIDC issuer, the exchange, conformance)
         run: scripts/check-trusted.sh
       - name: Abuse limits, end to end (rate limits under bynk dev, the quota through the real client)

@@ -61,6 +61,7 @@ service is seen there before it is released.
 | `src/registry/store/accounts.bynk` | The account API: the `account` service and its requests and answers |
 | `src/registry/store/organisations.bynk` | Organisations: `GitHubUser`, `Principal`, the `Organisation` agent that decides claims, members and blocks, its `Binding` to a GitHub account, `GitHubBindings` (one name per account) and the name a login maps to |
 | `src/registry/store/account_tokens.bynk` | Account and publish tokens: the `Session` and `PublishToken` agents, and `Accounts`, which signs people in and mints and revokes publish tokens |
+| `src/registry/store/web_session.bynk` | The web sign-in's state (#35): the `WebAccount` agent (login, the absolute-cap clock and the renewal throttle), the key checks, and the return-path rules; its two cookie actors, `Web` and `LoginState`, are in `accounts.bynk` with the routes that issue them |
 | `src/registry/store/github.bynk` | GitHub: the device flow, the lookups of a user (by login, or by id), and of a repository, and `Claimants` |
 | `src/registry/store/problems.bynk` | The refusals every service shares: the protocol's `{"error", "message"}` body, and the answers for a refused token, a missing session or organisation, a refused change and GitHub failing |
 | `src/registry/store/operator.bynk` | The operator routes: the takedown, its `Takedowns` log, and restoring an organisation, the rebuild of the people's index (`/_/operator/memberships/rebuild`), and the catalogue's backfill (`/_/operator/catalogue/backfill`) |
@@ -80,6 +81,7 @@ service is seen there before it is released.
 | `scripts/check-publish.sh` | The publish API end to end, as CI runs it |
 | `scripts/check-publication.sh` | The publication rule end to end, as CI runs it |
 | `scripts/check-accounts.sh` | Accounts end to end, against `scripts/fake-github.py`, as CI runs it |
+| `scripts/check-web-signin.sh` | The web sign-in end to end under `bynk dev`: the redirect flow and its refusals, the cookie seam with cookies the script signs, the Origin cases, renew and sign-out, a key rotation, and each unusable key or missing client secret, as CI runs it |
 | `scripts/check-trusted.sh` | Trusted publishing end to end, against `scripts/fake-oidc.mjs`, as CI runs it |
 | `scripts/check-limits.sh` | The rate limits and the quota end to end, as CI runs it |
 | `scripts/check-export.sh` | The export and a restore drill end to end, as CI runs it. It also checks that a pass repairs a lost catalogue row, a lost blocked marker and a stale one, that the backup holds no catalogue object, that the backup holds the publish records, and that a restore plus a backfill gives the same catalogue and the same precise publish time |
@@ -422,7 +424,7 @@ on the first call; a line there that doesn't parse is refused, never dropped.
 | `REGISTRY_TOKENS` | The operator tokens, as JSON: `[{"sha256", "organisations", "can"}]` (optional) |
 | `GITHUB_CLIENT_ID` | The registry's GitHub OAuth app (see "Accounts") |
 | `GITHUB_CLIENT_SECRET` | The OAuth app's client secret, for the web sign-in only (the device flow uses none). Read only in the code exchange, never logged or echoed. Unset, empty or blank, the web sign-in answers `503 web_sign_in_unavailable`, with no device-flow fallback. `bynk deploy` sets a secret only if absent and takes an empty value from the environment as real: create `REGISTRY_GITHUB_CLIENT_SECRET` (and the two keys) in the GitHub environment **before** the first deploy of this code. If an empty value was already deployed, deploy once with `--force` or run `wrangler secret put GITHUB_CLIENT_SECRET` |
-| `WEB_SESSION_KEY`, `LOGIN_STATE_KEY` | The HMAC keys of the web session cookie and of the short-lived sign-in state cookie: 32 random bytes, base64url, generated once by `go-live.sh` and never in git. To rotate, move the old value to `WEB_SESSION_KEY_PREV` (or `LOGIN_STATE_KEY_PREV`), which verifies only, set a new one, deploy, and drop the `_PREV` after 24 hours (30 days for a full session cap) |
+| `WEB_SESSION_KEY`, `LOGIN_STATE_KEY` | The HMAC keys of the web session cookie and of the short-lived sign-in state cookie: 32 random bytes, base64url without padding, generated once by `go-live.sh` and never in git. To rotate, move the old value to `WEB_SESSION_KEY_PREV` (or `LOGIN_STATE_KEY_PREV`), which verifies only, set a new one, deploy, and drop the `_PREV` after 24 hours (30 days for a full session cap). **A key that is unset, empty, blank, shorter than 32 bytes once decoded, not base64url or padded is refused, and nothing is signed or verified with it** (`bynk deploy` deploys an unset GitHub secret as an empty one, and never replaces it): both login routes and renew answer `503 web_sign_in_unavailable` before they issue or spend anything, and a request that carries a web cookie faults at the cookie check (`500`, the log naming the variable, never the key) instead of being let through. An absent or empty `_PREV` is no previous key (the usual state); a blank, short, malformed or padded one, or one equal to the current key, is refused the same way |
 | `GITHUB_BASE`, `GITHUB_API_BASE` | GitHub's sign-in and API origins; default `https://github.com` and `https://api.github.com` (tests point them at a fake) |
 | `REGISTRY_OIDC_TRUST` | Optional, never in production: another OIDC issuer for the `Workload` actor (see "Trusted publishing") |
 | `GITHUB_API_TOKEN` | A GitHub token for looking users and repositories up (a fine-grained token with no permissions is enough). Optional for `bynk dev`; needed in a deployment, where GitHub refuses anonymous lookups from Cloudflare's shared addresses. A missing or bad token shows as `502 github` on adding a member, an operator's claim and registering a trusted publisher, not as a missing name |
@@ -458,8 +460,9 @@ staging holds, for the deploy's purge check (see "Deploying").
 
 ## Accounts
 
-People sign in with GitHub (the OAuth **device flow**: no password, no
-cookie, no GitHub credential kept), add members to the organisations they own,
+People sign in with GitHub, and the web UI keeps them signed in with a cookie
+(below); the `bynk` client signs in through the OAuth **device flow** (no
+password, no GitHub credential kept, and no cookie). They add members to the organisations they own,
 and mint the publish tokens `bynk publish` uses. The `bynk` client drives it (R3.1,
 bynk-lang/bynk#2378; see the CLI reference for `bynk login` and `bynk org`):
 
@@ -541,16 +544,85 @@ curl -X POST https://<registry>/_/account/orgs/acme/tokens -H "authorization: Be
 | Request | Who | Does |
 |---|---|---|
 | `POST /_/account/login`, `POST /_/account/login/poll` | anyone | sign in; the account token lasts 30 days |
-| `DELETE /_/account/session` | the session | sign out |
-| `GET /_/account/me` | the session | who is signed in: `{"id", "login", "expiresAt"}` (`expiresAt` in epoch milliseconds, as at sign-in). `401` for no token, a malformed or unknown one, a lapsed or signed-out session and an operator token: it is about people, and doesn't say what kind of token it was given. Never echoes the token; `no-store` |
+| `GET /_/account/login/github`, `GET /_/account/login/github/callback` | anyone | the web sign-in (see "Signing in from the web UI"); `?return=/path` is where it lands |
+| `POST /_/account/session/renew` | the web session | slide a web session: `{"renewed": true, "retryAfter": 0}` and a fresh cookie, or, within five minutes of a renewal, `{"renewed": false, "retryAfter": <seconds>}` and none; `401` past the absolute cap |
+| `DELETE /_/account/session` | the session | sign out: an account token's session, or this browser's current web session and its cookie. `401` with neither |
+| `GET /_/account/me` | the session | who is signed in: `{"id", "login", "expiresAt"}` (`expiresAt` in epoch milliseconds, as at sign-in; for a web session it is the end of the 30-day cap, the latest it can last). `401` for no credential, a malformed or unknown token, a lapsed or signed-out session and an operator token: it is about people, and doesn't say what kind of credential it was given. Never echoes either; `no-store` |
 | `POST /_/account/orgs/<org>` `{"block", "owner"?}` | a person, for their own GitHub login's name only (any other name is `403 claims_closed`); an operator, for someone (`owner`) | claim a free name; `block: true` holds it without publishing. A person's claim is bound to their GitHub account (see above): `201` with `github`, or `400 unmappable`, `403 reserved`, `409 taken`, `409 already_bound`, `409 github_changed`, `502 github`. An operator's is unbound |
-| `GET /_/account/orgs` | the session | the organisations the person owns or belongs to: `[{"name", "role": "owner" \| "member", "blocked"}]`, by name. An operator token, as no token, is `401` |
+| `GET /_/account/orgs` | the session | the organisations the person owns or belongs to: `[{"name", "role": "owner" \| "member", "blocked"}]`, by name. An operator token, as no credential, is `401`; `no-store` |
 | `GET /_/account/orgs/<org>` | members | the owner, members, whether it is blocked, its tokens (never the tokens themselves), its trusted publishers, and `github`: what the name is bound to, if anything |
 | `PUT /_/account/orgs/<org>/blocked` `{"blocked"}` | the owner | block or unblock; the catalogue's document follows on the next read (see "Catalogue") |
 | `PUT /_/account/orgs/<org>/members/<login>` | the owner | add a member (stored by GitHub's numeric id) |
 | `DELETE /_/account/orgs/<org>/members/<id>` | the owner | remove a member (the owner stays) |
 | `POST /_/account/orgs/<org>/tokens` `{"can", "days", "note"}` | members | mint a publish token for 1 to 365 days |
 | `DELETE /_/account/orgs/<org>/tokens/<id>` | the owner; the member who minted it | revoke it |
+
+**Signing in from the web UI (#35).** The web UI (production
+`https://packages.bynk-lang.dev`, which calls this API cross-origin but
+same-site) uses GitHub's redirect flow and holds a cookie; the device flow and
+its 30-day `bynka_…` token are unchanged for the CLI.
+
+- **Start.** `GET /_/account/login/github?return=/path` answers `302` to GitHub's
+  authorise URL with a random `state` and a PKCE (S256) challenge, and sets the
+  `__Host-login` state cookie (10 minutes, `HttpOnly`, `Secure`, `Path=/`,
+  host-only, `SameSite=Lax`), which carries the `state`, the verifier and the
+  validated return path. Already signed in on the web: `302` to the app's home
+  (`APP_HOME`, in `bynk.toml`), with no GitHub round trip. The `return` path must
+  begin with `/`, not `//`, hold no `\` or control character and no non-ASCII,
+  and be at most 256 bytes; anything else is dropped and the person lands on the
+  home.
+- **Callback.** `GET /_/account/login/github/callback` needs that cookie and a
+  `state` equal to the one in it. Any other case (no cookie, a tampered one, a
+  state from another browser, a missing `code`, GitHub's `error`, a code GitHub
+  refuses, or GitHub being down) is `302` to `APP_HOME/?signin=failed`: a fixed
+  code, never GitHub's text, and no session. Otherwise the code is exchanged
+  with the verifier and `GITHUB_CLIENT_SECRET`, the person is recorded, the
+  `__Host-session` cookie is set (24 hours, `HttpOnly`, `Secure`, `Path=/`,
+  host-only, `SameSite=Lax`, signed with `WEB_SESSION_KEY`, one server-side
+  record per session), the state cookie is deleted, and the browser lands on
+  `APP_HOME` plus its return path. The access token is used once, to ask who
+  signed in, and never kept. The callback is a `GET` that sets a cookie, so the
+  compiler warns (`signed_cookie_issue_on_safe_method`) and the unsafe-method
+  check doesn't apply: `state`, bound to the browser's cookie, is its defence.
+- **Unavailable.** Without a usable client secret, client id, `LOGIN_STATE_KEY`
+  or `WEB_SESSION_KEY` (see "Secrets"), both routes are
+  `503 {"error": "web_sign_in_unavailable"}`, setting nothing and never falling
+  back to the device flow. The check precedes the single-use code's exchange, so
+  a misconfiguration doesn't burn the person's code.
+- **Lifetime.** A web session is **24 hours, slid by `POST
+  /_/account/session/renew`**, which the UI calls on activity at most every 30
+  minutes; the registry allows one **every five minutes per person**, else
+  `{"renewed": false, "retryAfter": n}`. A renewal doesn't end the session
+  before it, so two tabs never sign each other out. The **absolute cap is 30
+  days from the person's last sign-in**, checked on every request: past it a
+  cookie is `401` however recently it renewed, and it never comes back. A sign-in
+  that finds the person's previous one past its cap ends every web session of
+  theirs first, so a capped session still held (a stolen one included) stays
+  dead. A second device's sign-in restarts the cap for the person, which is the
+  price of the handler not seeing a cookie's age.
+- **Sign-out** (`DELETE /_/account/session`) ends *this browser's current*
+  session and deletes its cookie. A cookie the browser held before its last
+  renewal, or one stolen then, stays valid until it lapses (at most 24 hours):
+  accepted. "Sign out everywhere" (`DELETE /_/account/sessions`, slice 3 of #35)
+  ends them all.
+- **A cookie is for people, and for these routes.** Only `GET /_/account/me`,
+  `GET /_/account/orgs`, `POST /_/account/session/renew` and `DELETE
+  /_/account/session` read it. Every other route, the publish API, the
+  trusted-publishing exchange, the operator and status routes included, declares
+  no cookie, so a cookie there is never read and the request is `401` as before.
+  A cookie only ever names a person: an operator comes only from a bearer. **A
+  bearer decides**: if the request carries one, an invalid bearer is `401` with no
+  fall-back to a cookie beside it, and an operator token is `401` on the person
+  routes. The two unsafe methods are checked before the cookie is read: a request
+  must be `Sec-Fetch-Site: same-origin`, or carry an `Origin` exactly equal to one
+  of `APP_ORIGINS` (never `null`, a sibling subdomain not listed, or another
+  scheme or port). **What a refused request answers differs by route**, and
+  nothing changes in either case: `DELETE /_/account/session` only reads the
+  cookie, so a request the check refuses falls to the anonymous arm and is `401`
+  (a valid bearer admits it); `POST /_/account/session/renew` issues a cookie, so
+  the seam checks the route itself before the body runs and answers **`403`**
+  whatever arm would have resolved. The design text expected `401` for both.
+  `scripts/check-web-signin.sh` holds each case.
 
 **When GitHub fails.** Adding a member, a claim (a person's, to fetch their
 current login by id; an operator's, with `owner`) and registering a trusted
@@ -629,10 +701,16 @@ adding them back doesn't revive those tokens.
 own and names the app; someone who persuades you to approve their code signs in
 as you.
 
-**The GitHub OAuth app.** Create one under the organisation that runs the
-registry, enable **device flow**, and leave the callback URL empty. The device
-flow needs no client secret, so none is created; set its client id as
-`GITHUB_CLIENT_ID`.
+**The GitHub OAuth app.** Create one per environment under the organisation that
+runs the registry, enable **device flow**, and set its **callback URL** to
+`https://<registry host>/_/account/login/github/callback` (the web sign-in's).
+The device flow uses only the client id, `GITHUB_CLIENT_ID`; the web sign-in also
+needs a client secret, generated on the app and set as
+`GITHUB_CLIENT_SECRET` (the GitHub environment secret
+`REGISTRY_GITHUB_CLIENT_SECRET`). The app is therefore no longer public-only:
+the secret is read only to exchange a sign-in's code, and the web routes answer
+`503` until it is set. Set `APP_HOME` in `bynk.toml` (the UI's origin, beside
+`APP_ORIGINS`).
 
 ## Trusted publishing
 

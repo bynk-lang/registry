@@ -69,11 +69,78 @@ development without production doing so.
 const AppOrigins: List[String] = env(APP_ORIGINS, ["https://packages.bynk-lang.dev"])
 
 ---
+A GitHub numeric id as a cookie's `sub` carries it: digits, no leading zero. A
+cookie whose `sub` is anything else is `401` before a handler runs.
+---
+type WebId = String where Matches("[1-9][0-9]{0,15}")
+
+---
+What the sign-in's state cookie carries: the random `state` (43 base64url
+characters), the PKCE verifier (43) and the validated return path, base64url
+(at most 342 characters, for the 256 bytes a path may be), each part followed
+by a `.` but the last. Signed, not encrypted: the verifier is no secret from
+the browser it was made for, and is useless without the client secret.
+---
+type LoginSub = String where Matches("[A-Za-z0-9_-]{43}\\.[A-Za-z0-9_-]{43}\\.[A-Za-z0-9_-]{0,342}")
+
+---
+A signed-in browser: the GitHub account whose numeric id is the cookie's `sub`.
+24 hours, slid by `POST /_/account/session/renew`, and a server-side record
+for each session (`sessions = true`) so a sign-out, or `revokeAll`, ends it
+before then. Never read by a route that changes state until slice 3 of #35.
+---
+actor Web {
+	auth = SignedCookie(
+		secret = "WEB_SESSION_KEY",
+		previous = "WEB_SESSION_KEY_PREV",
+		ttl = 24.hours,
+		sessions = true
+	),
+	identity = WebId
+}
+
+---
+The sign-in's state cookie, `__Host-login`: stateless, ten minutes, set when
+a sign-in starts and spent (deleted) by its callback. A `GET` from GitHub's
+redirect is a top-level navigation, so `Lax` sends it.
+---
+actor LoginState {
+	auth = SignedCookie(
+		cookie = "__Host-login",
+		secret = "LOGIN_STATE_KEY",
+		previous = "LOGIN_STATE_KEY_PREV",
+		ttl = 10.minutes
+	),
+	identity = LoginSub
+}
+
+---
+Where the web UI lives (#35): the page a web sign-in lands on, joined with a
+validated return path, and the page a failed one lands on with a fixed code.
+Per environment, in `bynk.toml` (`APP_HOME`), beside `AppOrigins`, whose
+origins it must be one of.
+---
+const AppHome: String = env(APP_HOME, "https://packages.bynk-lang.dev")
+
+---
+What `POST /_/account/session/renew` answers: whether a fresh cookie was
+issued, and when not, the seconds until the next renewal is allowed (`0` when
+it was).
+---
+type Renewed = {
+	renewed: Bool,
+	retryAfter: Int,
+}
+
+---
 The account API (R3, #2363): signing in with GitHub, organisations, members
 and publish tokens. Every answer is JSON; every refusal is the protocol's
 `{"error", "message"}`. A request names its session with an account token
 (`Authorization: Bearer bynka_…`), or an operator token with `operate`. The
-web UI's origins may call it from a browser (`AppOrigins`).
+web UI's origins may call it from a browser (`AppOrigins`), and a browser
+the GitHub web flow signed in holds a cookie that `GET /_/account/me`,
+`GET /_/account/orgs`, `POST /_/account/session/renew` and `DELETE
+/_/account/session` accept (#35). No other route reads it.
 ---
 service account from http {
 	// The token is read from the header by hand, not by a Bearer actor, so
@@ -148,29 +215,223 @@ service account from http {
 
 	---
 	Who the session is: its person and when it lapses. A person's account token
-	only: an operator token, no token, a lapsed or signed-out session are all
-	`401`, so the route never says what kind of token it was given. Never
-	echoes the token. Not cacheable, as any non-`@cache` `GET`.
+	or a web session's cookie only: an operator token, no credential, a lapsed
+	or signed-out session are all `401`, so the route never says what kind of
+	credential it was given. A bearer decides when one is sent (an invalid one
+	is `401`, whatever cookie came with it). For a cookie, `expiresAt` is the end
+	of the absolute cap, the latest the session can last. Never echoes either
+	credential. Never cached.
 	---
 	@rateLimit(AccountLimit, key: clientIp)
+	@cache(noStore: true)
 	on GET("/_/account/me") (headers: RequestHeaders)
 		-> Effect[HttpResult[Me]]
-		by v: Visitor
+		by who: Web | Visitor
 		given Accounts
 	{
-		let seen <- Accounts.session(headers.bearer())
+		let web: Option[Int] = match who {
+			Web(w) => Int.parse(w),
+			Visitor => None,
+		}
+		let seen <- Accounts.sessionOrWeb(headers.bearer(), web)
 		let Some(s) = seen else { signInFirst[Me]() }
 		Ok(Me { id: s.user.id, login: s.user.login, expiresAt: s.expiresAt })
 	}
 
+	---
+	Slide a web session (Decision 4 of the design): a fresh cookie for the same
+	person, inside the absolute cap, at most once in five minutes per person.
+	The old session is not ended, so two tabs don't sign each other out. A
+	refusal for coming too soon is `200 {"renewed": false, "retryAfter": n}`
+	with no cookie; a capped session is `401`. Cookie only: any bearer is `401`.
+	An unsafe method, so a request from an unlisted origin never reaches the
+	cookie arm.
+	---
 	@rateLimit(AccountLimit, key: clientIp)
+	@cache(noStore: true)
+	on POST("/_/account/session/renew") (headers: RequestHeaders)
+		-> Effect[HttpResult[Renewed]]
+		by who: Web | Visitor
+		given WebKeys, Clock
+	{
+		let web: Option[Int] = match who {
+			Web(w) => Int.parse(w),
+			Visitor => None,
+		}
+		let Some(id) = web else { signInFirst[Renewed]() }
+		if headers.bearer() != None {
+			signInFirst[Renewed]()
+		} else {
+			let ready <- WebKeys.sessionReady()
+			if !ready {
+				webUnavailable[Renewed]()
+			} else {
+				let now <- Clock.now()
+				let decision <- WebAccount(id).renew(now)
+				match decision {
+					RenewCapped => signInFirst[Renewed](),
+					RenewTooSoon(wait) => Ok(Renewed { renewed: false, retryAfter: wait }),
+					RenewAllowed => match WebId.of(id.toString()) {
+						Ok(sub) => {
+							let c <- Web.issue(sub)
+							Ok(Renewed { renewed: true, retryAfter: 0 }).withCookie(c)
+						},
+						Err(_) => problemAt500[Renewed]("the web session could not be renewed"),
+					},
+				}
+			}
+		}
+	}
+
+	---
+	Sign out. A bearer ends that account token's session (as `bynk logout`
+	does); with none, a web session's cookie ends this browser's current
+	session and the cookie is deleted. Other sessions of the person, and
+	cookies from before this browser's last renewal, stay until they lapse:
+	`DELETE /_/account/sessions` (slice 3 of #35) is how to end them all. No
+	credential, or a cookie the CSRF check refused, is `401`. An unsafe method.
+	---
+	@rateLimit(AccountLimit, key: clientIp)
+	@cache(noStore: true)
 	on DELETE("/_/account/session") (headers: RequestHeaders)
 		-> Effect[HttpResult[()]]
-		by v: Visitor
+		by who: Web | Visitor
 		given Accounts
 	{
-		let _ <- Accounts.signOut(headers.bearer())
-		NoContent
+		match headers.bearer() {
+			Some(token) => {
+				let _ <- Accounts.signOut(Some(token))
+				NoContent
+			},
+			None => match who {
+				Web(_) => {
+					let c <- Web.expire()
+					NoContent.withCookie(c)
+				},
+				Visitor => signInFirst[()](),
+			},
+		}
+	}
+
+	---
+	Start a web sign-in (#35): send the browser to GitHub with a fresh `state`
+	and PKCE challenge, and plant the `LoginState` cookie that binds the
+	callback to this browser. `?return=/path` (validated; anything else is
+	dropped) is where it lands afterwards. Already signed in on the web: straight
+	to the app's home. `503 web_sign_in_unavailable` when the OAuth app's client
+	id or secret, or a signing key, isn't usable, with no fall-back to the
+	device flow. A `GET` that plants a cookie, so its defence is `state`.
+	---
+	@rateLimit(AccountLimit, key: clientIp)
+	@cache(noStore: true)
+	on GET("/_/account/login/github") (query: RequestQuery)
+		-> Effect[HttpResult[()]]
+		by who: Web | Visitor
+		given GitHub, WebKeys, Clock
+	{
+		match who {
+			Web(_) => Found(landing(AppHome, "")),
+			Visitor => {
+				let ready <- WebKeys.loginReady()
+				let unavailable: Option[WebStart] = None
+				let begun <- if ready { GitHub.webBegin() } else { Effect.pure(unavailable) }
+				match begun {
+					None => webUnavailable[()](),
+					Some(start) => {
+						let wanted = query.get("return").getOrElse("")
+						let path = if returnPathOk(wanted) { wanted } else { "" }
+						let sub = start.state
+							.concat(".")
+							.concat(start.verifier)
+							.concat(".")
+							.concat(Bytes.fromUtf8(path).toBase64Url())
+						match LoginSub.of(sub) {
+							Ok(packed) => {
+								let c <- LoginState.issue(packed)
+								Found(start.url).withCookie(c)
+							},
+							Err(_) => problemAt500[()]("the sign-in could not be started"),
+						}
+					},
+				}
+			},
+		}
+	}
+
+	---
+	GitHub's redirect back (#35). Needs the `LoginState` cookie this browser was
+	given and a `state` equal to the one in it; anything else, an `error` from
+	GitHub, or a code GitHub refuses lands on the app's home with `?signin=failed`
+	(a fixed code: GitHub's text is never repeated) and spends the state cookie.
+	Otherwise the code is exchanged with the verifier and the client secret, the
+	person is recorded, and the browser lands on the app's home or its return
+	path with a `Web` session cookie. A `GET` that sets a cookie, so `state` is
+	its defence. `503 web_sign_in_unavailable` as the start route.
+	---
+	@rateLimit(AccountLimit, key: clientIp)
+	@cache(noStore: true)
+	on GET("/_/account/login/github/callback") (query: RequestQuery)
+		-> Effect[HttpResult[()]]
+		by who: LoginState | Visitor
+		given GitHub, WebKeys, Clock
+	{
+		match who {
+			Visitor => Found(failedLanding(AppHome)),
+			LoginState(packed) => {
+				let parts = packed.split(".")
+				let state = parts.get(0).getOrElse("")
+				let verifier = parts.get(1).getOrElse("")
+				let path = Bytes
+					.fromBase64Url(parts.get(2).getOrElse(""))
+					.andThen((b: Bytes) => b.decodeUtf8())
+					.getOrElse("")
+				let spent = LoginState.expire()
+				let code = query.get("code")
+				if parts.length() != 3
+					|| state == ""
+					|| query.get("state") != Some(state)
+					|| query.get("error") != None
+					|| code == None {
+					Found(failedLanding(AppHome)).withCookie(spent)
+				} else {
+					let ready <- WebKeys.sessionReady()
+					if !ready {
+						webUnavailable[()]()
+					} else {
+						let exchanged <- GitHub.webExchange(code.getOrElse(""), verifier)
+						match exchanged {
+							WebUnavailable => webUnavailable[()](),
+							WebRejected => Found(failedLanding(AppHome)).withCookie(spent),
+							WebFailed(_) => Found(failedLanding(AppHome)).withCookie(spent),
+							WebSignedIn(user) => {
+								let now <- Clock.now()
+								// A session the cap refused stays dead: every web session of
+								// this person is ended before the sign-in restarts the cap,
+								// so a failure in between leaves the cap standing.
+								let capped <- WebAccount(user.id).capPassed(now)
+								match WebId.of(user.id.toString()) {
+									Err(_) => Found(failedLanding(AppHome)).withCookie(spent),
+									Ok(sub) => {
+										let _ <- if capped {
+											Web.revokeAll(sub)
+										} else {
+											Effect.pure(())
+										}
+										let _ <- WebAccount(user.id).signIn(user.login, now)
+										let c <- Web.issue(sub)
+										Found(landing(AppHome, if returnPathOk(path) {
+											path
+										} else {
+											""
+										})).withCookie(c).withCookie(spent)
+									},
+								}
+							},
+						}
+					}
+				}
+			},
+		}
 	}
 
 	---
@@ -373,19 +634,25 @@ service account from http {
 
 	---
 	The organisations the signed-in person owns or belongs to, by name. A
-	person's account token only: an operator token, as no token, is `401`.
+	person's account token or web session cookie only (as `GET /_/account/me`):
+	an operator token, as no credential, is `401`.
 	Each entry of their index is checked against its organisation, so one they
 	were removed from, or never held, shows nothing. A blocked organisation is
 	listed, flagged, for its members only: the rule `GET /_/account/orgs/<org>`
 	applies.
 	---
 	@rateLimit(AccountLimit, key: clientIp)
+	@cache(noStore: true)
 	on GET("/_/account/orgs") (headers: RequestHeaders)
 		-> Effect[HttpResult[List[OrgSummary]]]
-		by v: Visitor
+		by who: Web | Visitor
 		given Accounts
 	{
-		let seen <- Accounts.session(headers.bearer())
+		let web: Option[Int] = match who {
+			Web(w) => Int.parse(w),
+			Visitor => None,
+		}
+		let seen <- Accounts.sessionOrWeb(headers.bearer(), web)
 		let Some(s) = seen else { signInFirst[List[OrgSummary]]() }
 		let names <- Memberships(s.user.id).list()
 		let roles <- names.traverse((n) => Organisation(n).roleOf(s.user.id))
