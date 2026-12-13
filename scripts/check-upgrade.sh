@@ -208,11 +208,14 @@ fi
 # organisation that holds a package and is then blocked (#30).
 borg=blocked-fixture
 put_version "$kept" "$org" 0.2.0
-expect 200 POST "$route/api/$org/probe/0.1.0/yank" "$kept" >/dev/null
-expect 201 POST "$route/account/orgs/$borg" "$ann" '{"block":false}' >/dev/null
+yanker="$(field "$(expect 201 POST "$route/account/orgs/$org/tokens" "$ann" '{"can":["yank"],"days":7,"note":"yanker"}')" token)"
+expect 200 POST "$route/api/$org/probe/0.1.0/yank" "$yanker" >/dev/null
+expect 201 POST "$route/account/orgs/$borg" "$operator" '{"block":false,"owner":"ann"}' >/dev/null
 bkept="$(field "$(expect 201 POST "$route/account/orgs/$borg/tokens" "$ann" '{"can":["publish"],"days":7,"note":"b"}')" token)"
 put_version "$bkept" "$borg" 0.1.0
 expect 200 PUT "$route/account/orgs/$borg/blocked" "$ann" '{"blocked":true}' >/dev/null
+# The organisation, as the older tree now holds it (the tokens above are part of it).
+before="$(expect 200 GET "$route/account/orgs/$org" "$ann")"
 stop
 echo "check-upgrade: $base wrote a session, an organisation, tokens and a trusted publisher, and exchanged through it"
 
@@ -263,7 +266,7 @@ lists() { # lists: ann's and bob's lists, into `anns` and `bobs`
 }
 lists
 if git -C "$work/old" grep -q 'agent Memberships' -- src; then
-  [[ "$anns" == "$org:owner" && "$bobs" == "$org:member" ]] ||
+  [[ "$anns" == "$borg:owner,$org:owner" && "$bobs" == "$org:member" ]] ||
     fail "the base keeps the index, but it isn't there after the upgrade: ann $anns, bob $bobs"
   indexed=kept
 else
@@ -275,13 +278,13 @@ expect 401 POST "$rebuild_path" - '{"offset":0}' >/dev/null
 expect 401 POST "$rebuild_path" "$ann" '{"offset":0}' >/dev/null
 expect 400 POST "$rebuild_path" "$operator" '{"offset":-1}' >/dev/null
 written="$(rebuild)"
-[[ "$written" == 2 ]] || fail "the rebuild wrote $written entries, not the organisation's two"
+[[ "$written" == 3 ]] || fail "the rebuild wrote $written entries, not the organisations' three"
 lists
-[[ "$anns" == "$org:owner" && "$bobs" == "$org:member" ]] ||
+[[ "$anns" == "$borg:owner,$org:owner" && "$bobs" == "$org:member" ]] ||
   fail "after the rebuild: ann $anns, bob $bobs"
-[[ "$(rebuild)" == 2 ]] || fail "a repeat of the rebuild wasn't the same"
+[[ "$(rebuild)" == 3 ]] || fail "a repeat of the rebuild wasn't the same"
 lists
-[[ "$anns" == "$org:owner" && "$bobs" == "$org:member" ]] ||
+[[ "$anns" == "$borg:owner,$org:owner" && "$bobs" == "$org:member" ]] ||
   fail "a repeat of the rebuild changed the lists: ann $anns, bob $bobs"
 unset CALL_IP
 echo "check-upgrade: the people's index was $indexed across the upgrade; the rebuild fills it, and repeating it changes nothing"

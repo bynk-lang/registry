@@ -63,7 +63,8 @@ service is seen there before it is released.
 | `src/registry/store/account_tokens.bynk` | Account and publish tokens: the `Session` and `PublishToken` agents, and `Accounts`, which signs people in and mints and revokes publish tokens |
 | `src/registry/store/github.bynk` | GitHub: the device flow, the user and repository lookups, and `Claimants` |
 | `src/registry/store/problems.bynk` | The refusals every service shares: the protocol's `{"error", "message"}` body, and the answers for a refused token, a missing session or organisation, a refused change and GitHub failing |
-| `src/registry/store/operator.bynk` | The operator routes: the takedown, its `Takedowns` log, and restoring an organisation, and the rebuild of the people's index (`/_/operator/memberships/rebuild`) |
+| `src/registry/store/operator.bynk` | The operator routes: the takedown, its `Takedowns` log, and restoring an organisation, the rebuild of the people's index (`/_/operator/memberships/rebuild`), and the catalogue's backfill (`/_/operator/catalogue/backfill`) |
+| `src/registry/store/catalogue.bynk` | The package catalogue (#30): a package's row, the document assembled from the rows, the `CatalogueWriter` and `Catalogue` agents, the minute tick and `GET /_/status/catalogue` (see "Catalogue") |
 | `src/registry/admission.bynk` | `adapter registry.admission`: the shared rules (`bynk-registry-core`) as a wasm module |
 | `scripts/admission-module.sh` | Install the pinned release's module into `src/registry/` (git-ignored) |
 | `bynk-toolchain`, `scripts/toolchain.sh` | The pinned `bynk` release, and the script that reads it |
@@ -73,16 +74,17 @@ service is seen there before it is released.
 | `review/` | Dated snapshots written for the maintainer (for example an issue triage). Their line references go stale, and they are not the specification |
 | `design/` | Design documents; Settled ones record what was decided and when |
 | `tests/` | Unit tests: the key rules, and the read paths against a stubbed bucket |
-| `seed/seed.sh` | Upload a `bynk registry` directory into the bucket |
+| `seed/seed.sh` | Upload a `bynk registry` directory into the bucket, refusing one that holds the service's own objects (see "Seeding") |
 | `scripts/check-read-path.sh` | The read path end to end, and its caching headers, as CI runs it |
 | `scripts/check-publish.sh` | The publish API end to end, as CI runs it |
 | `scripts/check-publication.sh` | The publication rule end to end, as CI runs it |
 | `scripts/check-accounts.sh` | Accounts end to end, against `scripts/fake-github.py`, as CI runs it |
 | `scripts/check-trusted.sh` | Trusted publishing end to end, against `scripts/fake-oidc.mjs`, as CI runs it |
 | `scripts/check-limits.sh` | The rate limits and the quota end to end, as CI runs it |
-| `scripts/check-export.sh` | The export and a restore drill end to end, as CI runs it |
+| `scripts/check-export.sh` | The export and a restore drill end to end, as CI runs it. It also checks that the backup holds no catalogue object, and that a restore plus a backfill gives the same catalogue |
+| `scripts/check-catalogue.sh` | The catalogue end to end: `404` before the backfill, the backfill, the document and its headers, the minute tick, and a seed refused for holding the service's own objects, as CI runs it |
 | `scripts/check-withdraw.sh` | A takedown and an organisation restore end to end, as CI runs it |
-| `scripts/check-upgrade.sh` | Stored state across an upgrade: the base branch's tree writes accounts, tokens and a trusted publisher, and this tree reads them through its `migrate from` steps, as CI runs it. It also checks the people's index and its rebuild, and states what an upgrade does to archives the older tree stored under `dl/`: nothing, they are left unserved (#49) |
+| `scripts/check-upgrade.sh` | Stored state across an upgrade: the base branch's tree writes accounts, tokens and a trusted publisher, and this tree reads them through its `migrate from` steps, as CI runs it. It also checks the people's index and its rebuild, the catalogue (`404` after the upgrade until the backfill, which lists the package with the right counts and leaves a blocked organisation's out), and states what an upgrade does to archives the older tree stored under `dl/`: nothing, they are left unserved (#49) |
 | `scripts/check-deploy-lock.sh`, `scripts/test-check-deploy-lock.sh` | The deploy workflow's first check, and its tests: `bynk.deploy.lock` records the environment's rate limiters, which CI can't allocate |
 | `scripts/deploy-guard.sh`, `scripts/test-deploy-guard.sh` | The deploy workflow's ref guard, and its tests |
 | `scripts/install-release.sh` | Installs a release's `bynk` and admission module for a deploy, checked against its `SHA256SUMS` |
@@ -99,11 +101,21 @@ files) and `_/dl/sha256/<hex>` (archives). A seed is a copy of such a directory,
 and an export is the reverse. That directory's `config.json` says
 `"dl": "_/dl"` and `"api": "_/api"`.
 
+There is one exception: the bucket also holds the service's own first-party
+objects, under `_/catalogue/` (a package's catalogue row, an organisation's
+blocked marker, and the marker that the rows are ready) and `_/served/` (the
+assembled catalogue document). They are **derived**, rebuildable from the index
+files and the organisations, so the export skips them and a seed refuses them
+(see "Catalogue"). No route serves a key under them by its name. (`_/meta/`,
+for the publish records, is reserved for the same treatment, but holds data,
+not a derivation, so the export will copy it.)
+
 **The root belongs to organisations.** Only `GET /config.json` and
 `GET /<org>/<package>` sit at the root: they are the protocol. Everything the
 service adds lives under `/_/`: the archives (`/_/dl/sha256/<hex>`), the publish
-API (`/_/api/…`), the account API (`/_/account/…`), and the operator and status
-routes (`/_/operator/…`, `/_/status/…`). An organisation name starts with a
+API (`/_/api/…`), the account API (`/_/account/…`), the package catalogue
+(`/_/catalogue.json`), and the operator and status routes (`/_/operator/…`,
+`/_/status/…`). An organisation name starts with a
 letter, so none can be `_`, and no route will ever need a name reserved against
 organisations: `account`, `api` and `dl` are ordinary organisations. The old
 root-level paths (`/account/…`, `/api/…`, `/dl/…`, `/_operator/…`,
@@ -117,6 +129,7 @@ files service's `404`.
 | `GET /config.json` | `config.json` | `application/json` |
 | `GET /<org>/<package>` | the package's index file | `application/x-ndjson` |
 | `GET /_/dl/sha256/<hex>` | an archive | `application/vnd.bynk.tree-v1` |
+| `GET /_/catalogue.json` | the package catalogue (not the protocol: see "Catalogue") | `application/json` |
 
 A missing object, or a name outside the manifest's rules (a malformed
 organisation, package or digest), is `404`; a malformed name never reaches the
@@ -130,9 +143,9 @@ the Worker:
 
 | Request | `Cache-Control` | Validator |
 |---|---|---|
-| `GET /config.json`, `GET /<org>/<package>` | `public, max-age=60` | a weak `ETag`; a matching `If-None-Match` is `304` |
+| `GET /config.json`, `GET /<org>/<package>`, `GET /_/catalogue.json` | `public, max-age=60` | a weak `ETag`; a matching `If-None-Match` is `304` |
 | `GET /_/dl/sha256/<hex>` | `public, max-age=31536000, immutable` | the strong `ETag` `"<hex>"`, whatever the archive's size |
-| any other `GET` (every `404`, a fault, `/_/status/export`, the account API) | `no-store` | — |
+| any other `GET` (every `404`, a fault, `/_/status/export`, `/_/status/catalogue`, the account API) | `no-store` | — |
 | any other method (`PUT`, `POST`, `DELETE`) | none: such an answer is never cached | — |
 
 **Any web page may read these paths** (#29). Every answer, and every preflight,
@@ -165,6 +178,97 @@ only one the edge cache, which keys by URL alone, can't serve to the wrong site.
 - **`bynk dev` has no edge cache.** It sends the same headers, and a purge
   there is a logged no-op that succeeds. Staging is where the cache is checked
   (see "Deploying").
+
+## Catalogue
+
+`GET /_/catalogue.json` lists the registry's packages, for a web UI (#30). It
+is a first-party extra, not the protocol: `bynk` doesn't read it, and mirrors
+and `bynk registry` directories don't have it. It is `public, max-age=60`, `by
+Visitor`, the same bytes for everyone, with CORS `*` like the other public
+reads, and `404` until the catalogue has been backfilled (below).
+
+```json
+{"version":1,"generated":1796000000000,"count":2,"next":null,
+ "packages":[{"name":"acme/money","latest":"1.4.2","versions":7,"yanked":2,"withdrawn":1,"allYanked":false}, …]}
+```
+
+- `name` is the organisation and package, taken from the key, never from a
+  line. `latest` is the highest version that isn't yanked, as semver orders
+  them, a release over any pre-release (`2.0.0-beta.1` is never `latest` while
+  a release is live), or `null`. `versions` counts every line; `yanked` every
+  yanked version, a withdrawn one included (a withdrawal is yanked too);
+  `withdrawn` those taken down; `allYanked` is `yanked == versions`. `generated`
+  is epoch milliseconds, as the account API's `expiresAt` is. Entries are
+  sorted by `name`, so the same rows give the same bytes. `next` is `null`: the
+  document pages only past the ceiling (below).
+- **Which packages are listed.** Not those of a blocked organisation (nothing
+  in a blocked name resolves here, so it isn't offered as installable), and
+  not a package every version of which is withdrawn (a takedown is for malware
+  or a legal reason, and the name shouldn't be advertised). A package with every
+  version yanked, some not withdrawn, is listed with `latest: null` and
+  `allYanked: true`: its yanked versions still resolve for existing locks.
+- **Extension.** Only additive, optional fields, which readers ignore if
+  unknown. `version` changes only for a removal or a retype of a field.
+
+**Where it comes from.** A package's *row* (`_/catalogue/<org>/<package>`: the
+same fields plus `"row": 1`, counts only, so the policy above can change
+without rewriting rows) is written by `PackageIndex` as the last effect of each
+change to its lines: a publish, a retry (which also repairs a missing row), a
+yank, an un-yank and a takedown. The row is written by a small `CatalogueWriter`
+agent, called with `.outcome` (bynk ADR 0944), so a bucket write that faults is
+a logged warning and **never fails the publish**: the index file is the
+authority, and the next change, a retry or the backfill repairs the row. A
+`Catalogue("main")` agent assembles the document from the rows: it lists
+`_/catalogue/` (keys and etags only), compares a digest of the listing with the
+one in the document's metadata, and when they differ reads the rows, applies
+the policy and writes the document with a compare-and-swap on the etag it saw, so a
+racing assembly can't overwrite a newer one (it retries, three attempts in
+all). It writes nothing until `_/catalogue/_ready` exists, so a half-backfilled
+catalogue is never served as complete, and nothing from a listing cut off at a
+page. A row it can't decode, or one newer than it reads, is skipped with a
+warning, never fatal. An unreadable listing leaves the last good document.
+
+**When a change shows.** A cron every minute (`* * * * *`) assembles the
+document: one list call when nothing changed. So a publish, a yank, an
+un-yank or a takedown reaches the catalogue within about two minutes (the
+minute tick, then the 60 seconds the edge may hold it). This is the bound
+today; the catalogue's yank, takedown and block purge, and the 60-second bound
+that goes with it, are a later slice of the design. **A block or an unblock
+reaches the catalogue only when the backfill next reconciles the markers**: until
+the later slice writes a marker as the organisation changes, a name blocked
+after the last backfill is still listed.
+
+**Backfilling.** A registry whose packages never passed through a
+`PackageIndex` (a seeded one, a restored one, one deployed before the
+catalogue) has no rows. An operator token that can `operate` builds them,
+a batch at a time (and the call is idempotent: repeat any call, or the whole
+run, and nothing already right changes):
+
+```bash
+# Start with the position below, then send each answer's `next` until `done` is true.
+curl -X POST https://<registry>/_/operator/catalogue/backfill -H "authorization: Bearer $OPERATE" \
+  -H 'content-type: application/json' \
+  --data '{"phase":"packages","cursor":"","offset":0,"failures":0}'
+#   200 — {"refreshed": 200, "markers": 0, "failures": 0, "done": false, "ready": false,
+#          "next": {"phase": "packages", "cursor": "…", "offset": 200, "failures": 0}}
+```
+
+The `packages` phase pages through the bucket's index keys (200 a call),
+refreshing each package's row; the `organisations` phase reconciles each
+organisation's blocked marker (`_/catalogue/_blocked/<org>`) from its state
+(100 a call). The last call writes `_/catalogue/_ready` and assembles the
+document, but **only if no write failed anywhere in the run** (`failures` is
+carried in `next`): `ready` is `false` otherwise, and the catalogue stays `404`
+until a run finishes clean. It shares the account and operator limit (60 a
+minute per IP).
+
+**Size.** A row is about 120 bytes. A document page holds at most 1,000
+entries, one listing page of the bucket: past it `sync` writes nothing (the
+last document stays) rather than assemble from part. `GET /_/status/catalogue`
+(`{"rows", "ceiling", "generated", "inSync"}`, counts only, `no-store`, one
+list call) shows how near the ceiling the registry is: raise it at 800 rows,
+well before it is hit. Chunked assembly and the `next` pages will replace the
+ceiling.
 
 ## Publishing
 
@@ -558,8 +662,9 @@ after the last one began, and each tick does one step: a page of the store
 bucket (up to 1000 objects), or a batch of 200 organisations. A pass copies:
 
 - every object in the store bucket: `config.json`, the index files and the
-  archives. A copy records its source's etag in its metadata, so an unchanged
-  object isn't copied again;
+  archives, **except the catalogue's derived objects** (under `_/catalogue/`
+  and `_/served/`), which a restore rebuilds. A copy records its source's etag
+  in its metadata, so an unchanged object isn't copied again;
 - `agents/packages/<org>/<package>.json`: each package's lines as its
   `PackageIndex` holds them (the authority the index file projects);
 - `agents/orgs/<org>.json`: each organisation's owner, members, block and
@@ -576,7 +681,10 @@ bucket (up to 1000 objects), or a batch of 200 organisations. A pass copies:
 into an empty store bucket, as `seed/seed.sh` does from a directory. Each
 `PackageIndex` adopts its index file on its first call, so the packages come
 back with no agent state. Compare `agents/packages/` with the index files to
-check nothing was lost between the last write and the export.
+check nothing was lost between the last write and the export. **End the restore
+with the catalogue's backfill** (see "Catalogue"), after the organisations are
+restored too: the backup holds no rows, and the catalogue is `404` until it
+runs.
 
 **Restoring organisations.** `PUT` each `agents/orgs/<org>.json`, as it is,
 with an operator token that can `operate`:
@@ -729,7 +837,14 @@ seed/seed.sh ./reg --bucket <bucket-name>
 ```
 
 `seed.sh` copies every file (skipping dot-directories) to an object keyed by
-its relative path. It carries no keys: the directory arrives signed.
+its relative path. It carries no keys: the directory arrives signed. It refuses
+a directory holding a file under `_/catalogue/`, `_/served/` or `_/meta/`,
+before it writes anything: those are the service's own objects (the catalogue's
+rows, markers and document, and the publish records), nothing can seed one, and
+`_/dl/` is a registry directory's own and is copied. **A seeded package has no
+catalogue row until an operator runs the backfill** (`POST
+/_/operator/catalogue/backfill`, see "Catalogue"), which `seed.sh` says when it
+finishes.
 `WRANGLER` may name the command to run (`npx -y wrangler@4`).
 
 **Moving an existing registry to `/_/` (#49).** The deploy that moved every
