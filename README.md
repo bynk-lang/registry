@@ -56,6 +56,7 @@ service is seen there before it is released.
 | `src/registry/ranges.bynk` | `commons registry.ranges`: whether a dependency's range admits a version, as Cargo reads ranges |
 | `src/registry/store/trusted.bynk` | Trusted publishing: the `Workload` actor (GitHub Actions OIDC), trusted publishers, and the exchange |
 | `src/registry/store/accounts.bynk` | Accounts: the `account` service, GitHub's device flow, and the `Organisation`, `PublishToken` and `Session` agents |
+| `src/registry/store/problems.bynk` | The refusals every service shares: the protocol's `{"error", "message"}` body, and the answers for a refused token, a missing session or organisation, a refused change and GitHub failing |
 | `src/registry/store/operator.bynk` | The operator routes: the takedown, its `Takedowns` log, and restoring an organisation |
 | `src/registry/admission.bynk` | `adapter registry.admission`: the shared rules (`bynk-registry-core`) as a wasm module |
 | `scripts/admission-module.sh` | Install the pinned release's module into `src/registry/` (git-ignored) |

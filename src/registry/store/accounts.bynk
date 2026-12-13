@@ -1035,13 +1035,6 @@ type ClaimAnswer = {
 }
 
 ---
-An acknowledgement, `{"ok": true}`.
----
-type Acknowledged = {
-	ok: Bool,
-}
-
----
 The account API (R3, #2363): signing in with GitHub, organisations, members
 and publish tokens. Every answer is JSON; every refusal is the protocol's
 `{"error", "message"}`. A request names its session with an account token
@@ -1372,67 +1365,5 @@ provides Claimants = GitHubClaimants given GitHub {
 				Some(login) => GitHub.lookup(login),
 			},
 		}
-	}
-}
-
----
-A `502` for a lookup GitHub couldn't answer: GitHub's fault, not the
-request's, so a client may try again. The same `github` code as a sign-in
-GitHub fails.
----
-fn githubUnavailable[T](why: String) -> HttpResult[T] {
-	RawError(BadGateway, problem("github", why), "application/json")
-}
-
-fn signInFirst[T]() -> HttpResult[T] {
-	RawError(
-		Unauthorized,
-		problem("unauthorised", "sign in first: POST /account/login"),
-		"application/json"
-	)
-}
-
-fn noSuchOrg[T](org: String) -> HttpResult[T] {
-	RawError(
-		NotFound,
-		problem("not_found", "no organisation `\(org)` you can see"),
-		"application/json"
-	)
-}
-
----
-A refused change, with the status its reason has. A non-member is told the
-organisation isn't there, so membership isn't revealed.
----
-fn refusedChange[T](c: Changed, org: String) -> HttpResult[T] {
-	match c {
-		NotOwner => RawError(
-			Forbidden,
-			problem("forbidden", "only the owner of `\(org)` can do that"),
-			"application/json"
-		),
-		NoSuchMember => RawError(
-			NotFound,
-			problem("not_found", "`\(org)` has no such member"),
-			"application/json"
-		),
-		NoSuchToken => RawError(
-			NotFound,
-			problem("not_found", "`\(org)` has no such token"),
-			"application/json"
-		),
-		OwnerStays => RawError(
-			Conflict,
-			problem("owner_stays", "the owner can't be removed from `\(org)`"),
-			"application/json"
-		),
-		_ => noSuchOrg[T](org),
-	}
-}
-
-fn changedAnswer(c: Changed, org: String) -> HttpResult[Acknowledged] {
-	match c {
-		Done => Ok(Acknowledged { ok: true }),
-		_ => refusedChange[Acknowledged](c, org),
 	}
 }

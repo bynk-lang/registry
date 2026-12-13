@@ -227,18 +227,6 @@ type YankResult =
 	| IndexUnreadable(why: String)
 
 ---
-Why a request's token can't do what it asks.
----
-type Denied =
-	| NoToken
-	| UnknownToken
-	| WrongOrganisation(org: String)
-	| CannotDo(can: String)
-	| BadTable(why: String)
-	| Dead
-	| Blocked(org: String)
-
----
 One operator-issued publish token (track decision D): the sha256 of the
 token, the organisations it may act for, and what it may do (`publish`,
 `yank`). The table is the `REGISTRY_TOKENS` secret, a JSON list of these.
@@ -725,14 +713,6 @@ type Yanked = {
 }
 
 ---
-The protocol's refusal body.
----
-type Problem = {
-	error: String,
-	message: String,
-}
-
----
 A package's index file, read and written whole. The file is a projection of
 the package's `PackageIndex` agent, rewritten after each change (D10: a failed
 write is repaired by the next).
@@ -769,64 +749,6 @@ provides IndexFiles = BucketIndexFiles given Store {
 				Effect.pure(())
 			},
 		}
-	}
-}
-
----
-A refusal body, `{"error": code, "message": message}`.
----
-fn problem(code: String, message: String) -> Bytes {
-	Bytes.fromUtf8(Json.encode(Problem { error: code, message: message }))
-}
-
----
-A `500` for a fault of this service's own (its configuration, or a module
-answer it can't use), so a publisher sees why.
----
-fn problemAt500[T](message: String) -> HttpResult[T] {
-	RawError(ServerError, problem("internal", message), "application/json")
-}
-
----
-A token refusal, as the reference server answers it: `401` for no token or an
-unknown one, `403` for one that can't act here.
----
-fn denial[T](d: Denied) -> HttpResult[T] {
-	match d {
-		NoToken => RawError(
-			Unauthorized,
-			problem("unauthorised", "this registry needs a publish token"),
-			"application/json"
-		),
-		UnknownToken => RawError(
-			Unauthorized,
-			problem("unauthorised", "the token isn't known to this registry"),
-			"application/json"
-		),
-		WrongOrganisation(org) => RawError(
-			Forbidden,
-			problem("forbidden", "the token can't act for the organisation `\(org)`"),
-			"application/json"
-		),
-		BadTable(why) => RawError(ServerError, problem("internal", why), "application/json"),
-		Dead => RawError(
-			Unauthorized,
-			problem("unauthorised", "the token has expired or been revoked"),
-			"application/json"
-		),
-		Blocked(org) => RawError(
-			Forbidden,
-			problem(
-				"blocked",
-				"`\(org)` is blocked: its name is held, and nothing is published to it"
-			),
-			"application/json"
-		),
-		CannotDo(can) => RawError(
-			Forbidden,
-			problem("forbidden", "the token can't `\(can)`"),
-			"application/json"
-		),
 	}
 }
 
