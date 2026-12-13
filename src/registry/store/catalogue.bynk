@@ -582,15 +582,17 @@ capability CatalogueSync {
 	fn rebuilt(row: Bool) -> Effect[String]
 	---
 	Rebuild after a change to an organisation (a block, an unblock, a claim
-	that blocks, a restore): the one purge, of the document's prefix, is made
+	that blocks, a restore) to `blocked`: a marker that isn't what `blocked`
+	says (its write failed) makes the rebuild `stale`, and nothing is purged.
+	The one purge, of the document's prefix, is made
 	only when `purge` says the block flipped and only if the document was
 	rebuilt. A repeat of a change passes `false` and purges nothing, so an owner
 	toggling a block can't run the edge's purge budget down (design, section 5).
 	---
-	fn organisationChanged(purge: Bool) -> Effect[()]
+	fn organisationChanged(org: String, blocked: Bool, purge: Bool) -> Effect[()]
 }
 
-provides CatalogueSync = AgentSync given Assembler, Logger, Edge {
+provides CatalogueSync = AgentSync given Assembler, Logger, Edge, Store {
 	fn rebuilt(row: Bool) -> Effect[String] {
 		let done <- Catalogue(CatalogueKey).sync.outcome()
 		let state = catalogueState(row, match done {
@@ -605,9 +607,16 @@ provides CatalogueSync = AgentSync given Assembler, Logger, Edge {
 		}
 	}
 
-	fn organisationChanged(purge: Bool) -> Effect[()] {
+	fn organisationChanged(org: String, blocked: Bool, purge: Bool) -> Effect[()] {
+		// The marker must be what the organisation's state says, or the document
+		// can't follow it: a marker write that failed is stale, not rebuilt.
+		let none: Option[R2Object] = None
+		let held <- match blockedMarkerKey(org) {
+			Some(key) => Store.head(key),
+			None => Effect.pure(none),
+		}
 		let done <- Catalogue(CatalogueKey).sync.outcome()
-		let state = catalogueState(true, match done {
+		let state = catalogueState(held.isSome() == blocked, match done {
 			Handled(a) => Some(a),
 			_ => None,
 		})

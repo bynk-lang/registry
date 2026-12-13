@@ -741,6 +741,26 @@ suite registry.store {
 		expect blocked is Ok(_)
 		let status <- Organisation("evil").status(None)
 		expect status.blocked
+		// The marker isn't there, so the document can't follow the block: no purge
+		// is spent on a document that still lists the organisation.
+		expect Edge.purge called 0 times
+	}
+
+	case "the export's marker repair is the agent's own, from its current state" {
+		let ann = GitHubUser {
+			id: 1,
+			login: "ann",
+		}
+		let _ <- Organisation("evil").claim(ann, true)
+		let _ <- Store.delete("_/catalogue/_blocked/evil")
+		let _ <- Organisation("evil").repairMarker()
+		let back <- Store.head("_/catalogue/_blocked/evil")
+		expect back.isSome()
+		// A block lifted after the pass read the state is what the repair sees.
+		let _ <- Organisation("evil").setBlocked(Operator, false)
+		let _ <- Organisation("evil").repairMarker()
+		let gone <- Store.head("_/catalogue/_blocked/evil")
+		expect gone == None
 	}
 
 	case "a block by someone who isn't the owner changes no marker or document and purges nothing" {

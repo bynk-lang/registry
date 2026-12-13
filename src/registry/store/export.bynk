@@ -335,7 +335,7 @@ provides Exporter = BucketExporter given Store, Backup, IndexFiles, CatalogueRow
 					// organisation that isn't blocked is removed (catalogue design,
 					// section 5). The state is the authority, as the index file is for
 					// a row.
-					let _ <- BlockMarkers.set(n, state.blocked)
+					let _ <- Organisation(n).repairMarker()
 					Effect.pure(organisationExported())
 				})
 				let counted = ExportPass {

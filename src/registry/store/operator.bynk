@@ -719,7 +719,7 @@ service operator from http {
 						// A repeat finishes an interrupted restore's sync, and purges
 						// nothing: only the restore that brought the block purges.
 						let _ <- if body.blocked {
-							CatalogueSync.organisationChanged(restored == RestoredNow)
+							CatalogueSync.organisationChanged(org, true, restored == RestoredNow)
 						} else {
 							Effect.pure(())
 						}

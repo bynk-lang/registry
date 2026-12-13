@@ -227,7 +227,7 @@ service account from http {
 								// A claim that blocks hides any packages already under the name
 								// from the catalogue's document.
 								let _ <- if body.block {
-									CatalogueSync.organisationChanged(true)
+									CatalogueSync.organisationChanged(org, true, true)
 								} else {
 									Effect.pure(())
 								}
@@ -305,7 +305,7 @@ service account from http {
 					BlockFlipped => {
 						// The document follows the block, and the edge's copy is purged,
 						// only when the block flipped: a repeat purges nothing.
-						let _ <- CatalogueSync.organisationChanged(true)
+						let _ <- CatalogueSync.organisationChanged(org, body.blocked, true)
 						changedAnswer(Done, org)
 					},
 				}

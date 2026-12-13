@@ -189,6 +189,16 @@ agent Organisation {
 	}
 
 	---
+	Write the blocked marker again from this organisation's own state: the
+	export's repair, made inside the agent so it is ordered with `setBlocked`,
+	`claim` and `restore` and can't undo a block that lands beside it.
+	---
+	on call repairMarker() -> Effect[()] given BlockMarkers {
+		let now = blocked
+		BlockMarkers.set(self.name, now)
+	}
+
+	---
 	Block or unblock the name. The marker is written in this call, after the
 	state, whether or not it flips, so a repeat repairs a marker a failed write
 	left behind; only a flip changes the catalogue, so only a flip is purged.
