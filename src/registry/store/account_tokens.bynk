@@ -223,6 +223,15 @@ capability Accounts {
 	---
 	fn session(token: Option[String]) -> Effect[Option[SessionNow]]
 	---
+	Who a request is for `GET /_/account/me` and `/_/account/orgs`: the live
+	session its account token names, and only that when it carries a token
+	at all (a bearer decides: an invalid one is not a person, and is never
+	passed over for a cookie); with none, the web session of `web`, the GitHub
+	id a verified `Web` cookie names (#35), inside its absolute cap. A web
+	session's `expiresAt` is the end of that cap, the latest it can last.
+	---
+	fn sessionOrWeb(token: Option[String], web: Option[Int]) -> Effect[Option[SessionNow]]
+	---
 	Mint a session for `user`: the account token, shown once.
 	---
 	fn signIn(user: GitHubUser) -> Effect[SignedIn]
@@ -311,6 +320,28 @@ provides Accounts = AgentAccounts given Secrets, Random, Clock, Crypto {
 				Effect.pure(None)
 			},
 			None => Effect.pure(None),
+		}
+	}
+
+	fn sessionOrWeb(token: Option[String], web: Option[Int]) -> Effect[Option[SessionNow]] {
+		match token {
+			Some(t) => if t.startsWith("bynka_") {
+				let digest <- Crypto.digest(Sha256, Bytes.fromUtf8(t))
+				let now <- Clock.now()
+				Session(digest.toHex()).current(now)
+			} else {
+				Effect.pure(None)
+			},
+			None => match web {
+				None => Effect.pure(None),
+				Some(id) => {
+					let now <- Clock.now()
+					let seen <- WebAccount(id).current(now)
+					Effect.pure(seen.map(
+						(w) => SessionNow { user: w.user, expiresAt: w.capEndsAt }
+					))
+				},
+			},
 		}
 	}
 

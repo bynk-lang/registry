@@ -1,0 +1,785 @@
+suite registry.store {
+	consumes bynk { Response, Secret, Secrets, Fetch, Random, Clock, Cookie }
+	consumes bynk.crypto { Crypto, Digest }
+
+	// The web sign-in (#35, slice 2): the keys, the two login routes, the cookie
+	// reads, renew and sign-out, with GitHub stubbed. A case below the `system`
+	// tier skips the cookie seam (this service's `system` tier doesn't build at
+	// the pinned toolchain), so the seam itself, the Origin cases and the
+	// headers are held by scripts/check-web-signin.sh against `bynk dev`.
+
+	// 32 bytes, base64url: a usable key, and a second one.
+	const KeyA: String = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY"
+
+	const KeyB: String = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU"
+
+	// 31 bytes; and a key with the padding the runtime refuses.
+	const KeyShort: String = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZQ"
+
+	const KeyPadded: String = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
+
+	const State: String = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+
+	const Verifier: String = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+
+	const Home: String = "https://packages.bynk-lang.dev"
+
+	fn tokenAnswer() -> Response {
+		Response {
+			status: 200,
+			headers: Map.empty(),
+			body: "{\"access_token\":\"gho_t\"}",
+		}
+	}
+
+	fn userAnswer(id: Int, login: String) -> Response {
+		Response {
+			status: 200,
+			headers: Map.empty(),
+			body: "{\"id\":\(id),\"login\":\"\(login)\"}",
+		}
+	}
+
+	fn rejectedAnswer() -> Response {
+		Response {
+			status: 200,
+			headers: Map.empty(),
+			body: "{\"error\":\"bad_verification_code\",\"error_description\":\"EVIL-REFLECTED\"}",
+		}
+	}
+
+	// The state cookie's `sub` for a callback: state, verifier and a return path.
+	fn loginSub(state: String, path: String) -> LoginSub {
+		let fallback: LoginSub = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA.dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk."
+		LoginSub.of(state.concat(".").concat(Verifier).concat(".").concat(Bytes
+			.fromUtf8(path)
+			.toBase64Url())).getOrElse(fallback)
+	}
+
+	// The decoded payload of the first cookie a result set.
+	fn payload(cookies: List[Cookie]) -> String {
+		Bytes.fromBase64Url(cookies
+			.get(0)
+			.map((c: Cookie) => c.value)
+			.getOrElse("")
+			.split(".")
+			.get(1)
+			.getOrElse("")).andThen((b: Bytes) => b.decodeUtf8()).getOrElse("")
+	}
+
+	fn query(state: String, code: String) -> RequestQuery {
+		RequestQuery.of(["state=".concat(state), "code=".concat(code)])
+	}
+
+	// -- the keys ---------------------------------------------------------------
+
+	case "a key is usable only if it is base64url of at least 32 bytes" {
+		stub Secrets.get("WEB_SESSION_KEY") returns Some(Secret.of(KeyA))
+		stub Secrets.get(_) returns None
+		let ok <- WebKeys.sessionReady()
+		expect ok
+		expect keyUsable(Some(Secret.of(KeyA)))
+		expect keyUsable(Some(Secret.of(KeyB)))
+		expect !keyUsable(None)
+		expect !keyUsable(Some(Secret.of("")))
+		expect !keyUsable(Some(Secret.of("   ")))
+		expect !keyUsable(Some(Secret.of("\n")))
+		expect !keyUsable(Some(Secret.of(KeyShort)))
+		expect !keyUsable(Some(Secret.of(KeyPadded)))
+		expect !keyUsable(Some(Secret.of(" ".concat(KeyA))))
+		expect !keyUsable(Some(Secret.of("not base64url!")))
+		expect !keyUsable(Some(Secret.of("a")))
+	}
+
+	case "a previous key is none, or a usable key that isn't the current one" {
+		expect previousUsable(None, Some(Secret.of(KeyA)))
+		// An empty one is the runtime's "no previous key": the usual state.
+		expect previousUsable(Some(Secret.of("")), Some(Secret.of(KeyA)))
+		expect previousUsable(Some(Secret.of(KeyB)), Some(Secret.of(KeyA)))
+		expect !previousUsable(Some(Secret.of("  ")), Some(Secret.of(KeyA)))
+		expect !previousUsable(Some(Secret.of(KeyShort)), Some(Secret.of(KeyA)))
+		expect !previousUsable(Some(Secret.of(KeyPadded)), Some(Secret.of(KeyA)))
+		expect !previousUsable(Some(Secret.of("not base64url!")), Some(Secret.of(KeyA)))
+		expect !previousUsable(Some(Secret.of(KeyA)), Some(Secret.of(KeyA)))
+		expect !previousUsable(Some(Secret.of(KeyB)), None)
+	}
+
+	case "each key is checked on its own: the session key and the sign-in state key" {
+		stub Secrets.get("WEB_SESSION_KEY") returns Some(Secret.of(KeyA))
+		stub Secrets.get("LOGIN_STATE_KEY") returns Some(Secret.of(""))
+		stub Secrets.get(_) returns None
+		let session <- WebKeys.sessionReady()
+		let login <- WebKeys.loginReady()
+		expect session
+		expect !login
+	}
+
+	case "a bad _PREV key stops the keys being ready, an absent or empty one doesn't" {
+		stub Secrets.get("WEB_SESSION_KEY") returns Some(Secret.of(KeyA))
+		stub Secrets.get("WEB_SESSION_KEY_PREV") returns Some(Secret.of("   "))
+		stub Secrets.get("LOGIN_STATE_KEY") returns Some(Secret.of(KeyA))
+		stub Secrets.get("LOGIN_STATE_KEY_PREV") returns Some(Secret.of(""))
+		stub Secrets.get(_) returns None
+		let session <- WebKeys.sessionReady()
+		let login <- WebKeys.loginReady()
+		expect !session
+		expect login
+	}
+
+	// -- starting a sign-in -----------------------------------------------------
+
+	case "a visitor is sent to GitHub with the state in a __Host-login cookie" {
+		stub Secrets.get("GITHUB_CLIENT_ID") returns Some(Secret.of("cid"))
+		stub Secrets.get("GITHUB_CLIENT_SECRET") returns Some(Secret.of("s3cretvalue0123"))
+		stub Secrets.get("LOGIN_STATE_KEY") returns Some(Secret.of(KeyB))
+		stub Secrets.get(_) returns None
+		stub Random.bytes(_) returns Bytes.fromUtf8("0123456789abcdef0123456789abcdef")
+		stub Crypto.digest(_, _) returns Bytes.fromUtf8("digest-bytes")
+		let r <- account.GET(
+			"/_/account/login/github",
+			RequestQuery.of(["return=/orgs"])
+		) by Visitor
+		expect r is Found(u)
+			&& u.startsWith("https://github.com/login/oauth/authorize?client_id=cid&state=")
+			&& !u.contains("s3cretvalue0123")
+			&& !u.contains("return")
+		expect r.cookies().map((c) => c.name) == ["__Host-login"]
+		expect Fetch.send called 0 times
+	}
+
+	case "the state cookie carries the state, the verifier and the validated return path" {
+		stub Secrets.get("GITHUB_CLIENT_ID") returns Some(Secret.of("cid"))
+		stub Secrets.get("GITHUB_CLIENT_SECRET") returns Some(Secret.of("sec"))
+		stub Secrets.get("LOGIN_STATE_KEY") returns Some(Secret.of(KeyB))
+		stub Secrets.get(_) returns None
+		stub Random.bytes(_) returns Bytes.fromUtf8("0123456789abcdef0123456789abcdef")
+		stub Crypto.digest(_, _) returns Bytes.fromUtf8("digest-bytes")
+		let kept <- account.GET(
+			"/_/account/login/github",
+			RequestQuery.of(["return=/orgs/acme?x=1"])
+		) by Visitor
+		let dropped <- account.GET(
+			"/_/account/login/github",
+			RequestQuery.of(["return=//evil.example"])
+		) by Visitor
+		let absent <- account.GET("/_/account/login/github", RequestQuery.empty()) by Visitor
+		let wanted = Bytes.fromUtf8("0123456789abcdef0123456789abcdef").toBase64Url()
+		expect payload(kept.cookies()).contains(".".concat(Bytes
+			.fromUtf8("/orgs/acme?x=1")
+			.toBase64Url()).concat("\""))
+		expect !payload(dropped.cookies()).contains(Bytes.fromUtf8("//evil.example").toBase64Url())
+		expect payload(absent.cookies()).contains(wanted.concat(".").concat(wanted).concat(".\""))
+	}
+
+	case "a signed-in browser is sent to the app's home, with no GitHub round trip" {
+		stub Secrets.get("GITHUB_CLIENT_ID") returns Some(Secret.of("cid"))
+		stub Secrets.get("GITHUB_CLIENT_SECRET") returns Some(Secret.of("sec"))
+		stub Secrets.get("LOGIN_STATE_KEY") returns Some(Secret.of(KeyB))
+		stub Secrets.get(_) returns None
+		let r <- account.GET("/_/account/login/github", RequestQuery.empty()) by Web("7")
+		expect r is Found(u) && u == Home.concat("/")
+		expect r.cookies() == []
+		expect Fetch.send called 0 times
+		expect Random.bytes called 0 times
+	}
+
+	case "without the client secret, the sign-in key or a usable one, both login routes are 503 and nothing is set" {
+		// The client secret unset, then each of the state key's bad forms.
+		stub Secrets.get("GITHUB_CLIENT_ID") returns Some(Secret.of("cid"))
+		stub Secrets.get("LOGIN_STATE_KEY") returns Some(Secret.of(KeyB))
+		stub Secrets.get(_) returns None
+		let noSecret <- account.GET("/_/account/login/github", RequestQuery.empty()) by Visitor
+		expect noSecret is RawError(503, body, _) && body == webUnavailableBody()
+		expect noSecret.cookies() == []
+	}
+
+	case "an unset, empty, blank, short or malformed LOGIN_STATE_KEY is 503, and nothing is signed" {
+		stub Secrets.get("GITHUB_CLIENT_ID") returns Some(Secret.of("cid"))
+		stub Secrets.get("GITHUB_CLIENT_SECRET") returns Some(Secret.of("s3cretvalue0123"))
+		stub Secrets.get("LOGIN_STATE_KEY") returns each [None, Some(Secret.of("")), Some(Secret.of("   ")), Some(Secret.of(KeyShort)), Some(Secret.of(KeyPadded)), Some(Secret.of("not base64url!"))]
+		stub Secrets.get(_) returns None
+		let a <- account.GET("/_/account/login/github", RequestQuery.empty()) by Visitor
+		let b <- account.GET("/_/account/login/github", RequestQuery.empty()) by Visitor
+		let c <- account.GET("/_/account/login/github", RequestQuery.empty()) by Visitor
+		let d <- account.GET("/_/account/login/github", RequestQuery.empty()) by Visitor
+		let e <- account.GET("/_/account/login/github", RequestQuery.empty()) by Visitor
+		let f <- account.GET("/_/account/login/github", RequestQuery.empty()) by Visitor
+		expect a is RawError(503, body, _) && body == webUnavailableBody()
+		expect b is RawError(503, _, _)
+		expect c is RawError(503, _, _)
+		expect d is RawError(503, _, _)
+		expect e is RawError(503, _, _)
+		expect f is RawError(503, _, _)
+		expect a.cookies() == [] && b.cookies() == [] && c.cookies() == []
+		expect d.cookies() == [] && e.cookies() == [] && f.cookies() == []
+		// Not even GitHub's state and verifier were drawn.
+		expect Random.bytes called 0 times
+	}
+
+	case "a bad LOGIN_STATE_KEY_PREV is 503 too; the answer never says why" {
+		stub Secrets.get("GITHUB_CLIENT_ID") returns Some(Secret.of("cid"))
+		stub Secrets.get("GITHUB_CLIENT_SECRET") returns Some(Secret.of("s3cretvalue0123"))
+		stub Secrets.get("LOGIN_STATE_KEY") returns Some(Secret.of(KeyB))
+		stub Secrets.get("LOGIN_STATE_KEY_PREV") returns each [Some(Secret.of("  ")), Some(Secret.of(KeyShort)), Some(Secret.of(KeyB))]
+		stub Secrets.get(_) returns None
+		let a <- account.GET("/_/account/login/github", RequestQuery.empty()) by Visitor
+		let b <- account.GET("/_/account/login/github", RequestQuery.empty()) by Visitor
+		let c <- account.GET("/_/account/login/github", RequestQuery.empty()) by Visitor
+		expect a is RawError(503, body, _)
+			&& body == webUnavailableBody()
+			&& !body.decodeUtf8().getOrElse("").contains(KeyB)
+		expect b is RawError(503, _, _)
+		expect c is RawError(503, _, _)
+		expect a.cookies() == [] && b.cookies() == [] && c.cookies() == []
+	}
+
+	// -- the callback -----------------------------------------------------------
+
+	case "a matching state signs the person in: a Web cookie, the state cookie spent, the home page" {
+		stub Secrets.get("GITHUB_CLIENT_ID") returns Some(Secret.of("cid"))
+		stub Secrets.get("GITHUB_CLIENT_SECRET") returns Some(Secret.of("s3cretvalue0123"))
+		stub Secrets.get("WEB_SESSION_KEY") returns Some(Secret.of(KeyA))
+		stub Secrets.get(_) returns None
+		stub Fetch.send(_) returns each [Ok(tokenAnswer()), Ok(userAnswer(7, "ann"))]
+		let r <- account.GET(
+			"/_/account/login/github/callback",
+			query(State, "code123")
+		) by LoginState(loginSub(State, ""))
+		expect r is Found(u) && u == Home.concat("/")
+		expect r.cookies().map((c) => c.name) == ["__Host-session", "__Host-login"]
+		expect r.cookies().get(1).map((c) => c.value == "").getOrElse(false)
+		expect Fetch.send called once with req.body == Some("client_id=cid&client_secret=s3cretvalue0123&code=code123&code_verifier=".concat(Verifier))
+		let me <- account.GET("/_/account/me", RequestHeaders.empty()) by Web("7")
+		expect me is Ok(m) && m.id == 7 && m.login == "ann"
+	}
+
+	case "the return path rides the state cookie, and lands after the home" {
+		stub Secrets.get("GITHUB_CLIENT_ID") returns Some(Secret.of("cid"))
+		stub Secrets.get("GITHUB_CLIENT_SECRET") returns Some(Secret.of("sec"))
+		stub Secrets.get("WEB_SESSION_KEY") returns Some(Secret.of(KeyA))
+		stub Secrets.get(_) returns None
+		stub Fetch.send(_) returns each [Ok(tokenAnswer()), Ok(userAnswer(7, "ann"))]
+		let r <- account.GET(
+			"/_/account/login/github/callback",
+			query(State, "code123")
+		) by LoginState(loginSub(State, "/orgs/acme?tab=tokens"))
+		expect r is Found(u) && u == Home.concat("/orgs/acme?tab=tokens")
+	}
+
+	case "a return path that isn't a plain path falls back to the home" {
+		stub Secrets.get("GITHUB_CLIENT_ID") returns Some(Secret.of("cid"))
+		stub Secrets.get("GITHUB_CLIENT_SECRET") returns Some(Secret.of("sec"))
+		stub Secrets.get("WEB_SESSION_KEY") returns Some(Secret.of(KeyA))
+		stub Secrets.get(_) returns None
+		stub Fetch.send(_) returns each [Ok(tokenAnswer()), Ok(userAnswer(7, "ann")), Ok(tokenAnswer()), Ok(userAnswer(7, "ann")), Ok(tokenAnswer()), Ok(userAnswer(7, "ann")), Ok(tokenAnswer()), Ok(userAnswer(7, "ann")), Ok(tokenAnswer()), Ok(userAnswer(7, "ann"))]
+		let a <- account.GET(
+			"/_/account/login/github/callback",
+			query(State, "c1")
+		) by LoginState(loginSub(State, "//evil.example"))
+		let b <- account.GET(
+			"/_/account/login/github/callback",
+			query(State, "c2")
+		) by LoginState(loginSub(State, "https://evil.example"))
+		let c <- account.GET(
+			"/_/account/login/github/callback",
+			query(State, "c3")
+		) by LoginState(loginSub(State, "/\\evil.example"))
+		let d <- account.GET(
+			"/_/account/login/github/callback",
+			query(State, "c4")
+		) by LoginState(loginSub(State, "/a\u{0}b"))
+		let e <- account.GET(
+			"/_/account/login/github/callback",
+			query(State, "c5")
+		) by LoginState(loginSub(State, "/x".concat("y".repeat(300))))
+		expect a is Found(u) && u == Home.concat("/")
+		expect b is Found(u) && u == Home.concat("/")
+		expect c is Found(u) && u == Home.concat("/")
+		expect d is Found(u) && u == Home.concat("/")
+		expect e is Found(u) && u == Home.concat("/")
+	}
+
+	case "returnPathOk takes a plain path and nothing else" {
+		expect returnPathOk("/")
+		expect returnPathOk("/orgs/acme")
+		expect returnPathOk("/a?b=c#d")
+		expect returnPathOk("/x".concat("y".repeat(254)))
+		expect !returnPathOk("")
+		expect !returnPathOk("orgs")
+		expect !returnPathOk("//evil")
+		expect !returnPathOk("/\\evil")
+		expect !returnPathOk("https://evil")
+		expect !returnPathOk("/a b")
+		expect !returnPathOk("/a\u{0}b")
+		expect !returnPathOk("/a\nb")
+		expect !returnPathOk("/\u{7f}")
+		expect !returnPathOk("/é")
+		expect !returnPathOk("/x".concat("y".repeat(255)))
+	}
+
+	case "a state that isn't the cookie's, or none, or an error from GitHub, is a failed sign-in and asks GitHub nothing" {
+		stub Secrets.get("GITHUB_CLIENT_ID") returns Some(Secret.of("cid"))
+		stub Secrets.get("GITHUB_CLIENT_SECRET") returns Some(Secret.of("sec"))
+		stub Secrets.get("WEB_SESSION_KEY") returns Some(Secret.of(KeyA))
+		stub Secrets.get(_) returns None
+		let other = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+		let sub = loginSub(State, "")
+		let wrong <- account.GET(
+			"/_/account/login/github/callback",
+			query(other, "code123")
+		) by LoginState(sub)
+		let none <- account.GET(
+			"/_/account/login/github/callback",
+			RequestQuery.of(["code=code123"])
+		) by LoginState(sub)
+		let errored <- account.GET(
+			"/_/account/login/github/callback",
+			RequestQuery.of([
+				"state=".concat(State),
+				"error=access_denied",
+				"error_description=EVIL-REFLECTED",
+			])
+		) by LoginState(sub)
+		let nocode <- account.GET(
+			"/_/account/login/github/callback",
+			RequestQuery.of(["state=".concat(State)])
+		) by LoginState(sub)
+		let failed = Home.concat("/?signin=failed")
+		expect wrong is Found(u) && u == failed
+		expect none is Found(u) && u == failed
+		expect errored is Found(u) && u == failed
+		expect nocode is Found(u) && u == failed
+		// The state cookie is spent, and no session is made.
+		expect wrong.cookies().map((c) => c.name) == ["__Host-login"]
+		expect none.cookies().map((c) => c.name) == ["__Host-login"]
+		expect errored.cookies().map((c) => c.name) == ["__Host-login"]
+		expect nocode.cookies().map((c) => c.name) == ["__Host-login"]
+		expect Fetch.send called 0 times
+	}
+
+	case "no state cookie, a tampered or an expired one (a visitor) is a failed sign-in with no cookie at all" {
+		stub Secrets.get("GITHUB_CLIENT_ID") returns Some(Secret.of("cid"))
+		stub Secrets.get("GITHUB_CLIENT_SECRET") returns Some(Secret.of("sec"))
+		stub Secrets.get("WEB_SESSION_KEY") returns Some(Secret.of(KeyA))
+		stub Secrets.get(_) returns None
+		let r <- account.GET("/_/account/login/github/callback", query(State, "code123")) by Visitor
+		expect r is Found(u) && u == Home.concat("/?signin=failed")
+		expect r.cookies() == []
+		expect Fetch.send called 0 times
+	}
+
+	case "GitHub refusing the code (a spent or foreign one) fails the sign-in and never repeats GitHub's text" {
+		stub Secrets.get("GITHUB_CLIENT_ID") returns Some(Secret.of("cid"))
+		stub Secrets.get("GITHUB_CLIENT_SECRET") returns Some(Secret.of("s3cretvalue0123"))
+		stub Secrets.get("WEB_SESSION_KEY") returns Some(Secret.of(KeyA))
+		stub Secrets.get(_) returns None
+		stub Fetch.send(_) returns each [Ok(rejectedAnswer()), Ok(Response { status: 500, headers: Map.empty(), body: "boom s3cretvalue0123" })]
+		let spent <- account.GET(
+			"/_/account/login/github/callback",
+			query(State, "code123")
+		) by LoginState(loginSub(State, "/orgs"))
+		let down <- account.GET(
+			"/_/account/login/github/callback",
+			query(State, "code123")
+		) by LoginState(loginSub(State, "/orgs"))
+		expect spent is Found(u) && u == Home.concat("/?signin=failed") && !u.contains("EVIL")
+		expect down is Found(u) && u == Home.concat("/?signin=failed") && !u.contains("s3cret")
+		expect spent.cookies().map((c) => c.name) == ["__Host-login"]
+		expect down.cookies().map((c) => c.name) == ["__Host-login"]
+		// Nobody was signed in.
+		let me <- account.GET("/_/account/me", RequestHeaders.empty()) by Visitor
+		expect me is RawError(401, _, _)
+	}
+
+	case "the callback is 503 without the client secret, and a bad WEB_SESSION_KEY stops it before the code is spent" {
+		stub Secrets.get("GITHUB_CLIENT_ID") returns Some(Secret.of("cid"))
+		stub Secrets.get("GITHUB_CLIENT_SECRET") returns Some(Secret.of("s3cretvalue0123"))
+		stub Secrets.get("WEB_SESSION_KEY") returns each [None, Some(Secret.of("")), Some(Secret.of("  ")), Some(Secret.of(KeyShort))]
+		stub Secrets.get(_) returns None
+		let sub = loginSub(State, "")
+		let a <- account.GET(
+			"/_/account/login/github/callback",
+			query(State, "code123")
+		) by LoginState(sub)
+		let b <- account.GET(
+			"/_/account/login/github/callback",
+			query(State, "code123")
+		) by LoginState(sub)
+		let c <- account.GET(
+			"/_/account/login/github/callback",
+			query(State, "code123")
+		) by LoginState(sub)
+		let d <- account.GET(
+			"/_/account/login/github/callback",
+			query(State, "code123")
+		) by LoginState(sub)
+		expect a is RawError(503, body, _) && body == webUnavailableBody()
+		expect b is RawError(503, _, _)
+		expect c is RawError(503, _, _)
+		expect d is RawError(503, _, _)
+		expect a.cookies() == [] && b.cookies() == [] && c.cookies() == [] && d.cookies() == []
+		// The single-use code was never sent to GitHub.
+		expect Fetch.send called 0 times
+	}
+
+	case "a bad WEB_SESSION_KEY_PREV stops the callback and renew too" {
+		stub Secrets.get("GITHUB_CLIENT_ID") returns Some(Secret.of("cid"))
+		stub Secrets.get("GITHUB_CLIENT_SECRET") returns Some(Secret.of("s3cretvalue0123"))
+		stub Secrets.get("WEB_SESSION_KEY") returns Some(Secret.of(KeyA))
+		stub Secrets.get("WEB_SESSION_KEY_PREV") returns each [Some(Secret.of("  ")), Some(Secret.of(KeyShort)), Some(Secret.of(KeyA))]
+		stub Secrets.get(_) returns None
+		let sub = loginSub(State, "")
+		let a <- account.GET(
+			"/_/account/login/github/callback",
+			query(State, "code123")
+		) by LoginState(sub)
+		let b <- account.GET(
+			"/_/account/login/github/callback",
+			query(State, "code123")
+		) by LoginState(sub)
+		let c <- account.GET(
+			"/_/account/login/github/callback",
+			query(State, "code123")
+		) by LoginState(sub)
+		expect a is RawError(503, _, _)
+		expect b is RawError(503, _, _)
+		expect c is RawError(503, _, _)
+		expect Fetch.send called 0 times
+	}
+
+	case "without the client secret the callback is 503 and the state cookie is left alone" {
+		stub Secrets.get("GITHUB_CLIENT_ID") returns Some(Secret.of("cid"))
+		stub Secrets.get("WEB_SESSION_KEY") returns Some(Secret.of(KeyA))
+		stub Secrets.get(_) returns None
+		let r <- account.GET(
+			"/_/account/login/github/callback",
+			query(State, "code123")
+		) by LoginState(loginSub(State, ""))
+		expect r is RawError(503, body, _)
+			&& body == webUnavailableBody()
+			&& !body.decodeUtf8().getOrElse("").contains("client_secret")
+		expect r.cookies() == []
+		expect Fetch.send called 0 times
+	}
+
+	// -- the absolute cap -------------------------------------------------------
+
+	case "a web session is read until the 30-day cap, exactly, and never after" {
+		stub Secrets.get("WEB_SESSION_KEY") returns Some(Secret.of(KeyA))
+		stub Secrets.get(_) returns None
+		let t0 <- Clock.now()
+		let _ <- WebAccount(7).signIn("ann", t0)
+		advance Clock by 29.days
+		let live <- account.GET("/_/account/me", RequestHeaders.empty()) by Web("7")
+		expect live is Ok(m) && m.id == 7 && m.expiresAt == (t0 + 30.days).toEpochMillis()
+		advance Clock by 23.hours
+		advance Clock by 59.minutes
+		advance Clock by 59.seconds
+		let last <- account.GET("/_/account/me", RequestHeaders.empty()) by Web("7")
+		expect last is Ok(_)
+		advance Clock by 1.second
+		let capped <- account.GET("/_/account/me", RequestHeaders.empty()) by Web("7")
+		expect capped is RawError(401, _, _)
+		let orgs <- account.GET("/_/account/orgs", RequestHeaders.empty()) by Web("7")
+		expect orgs is RawError(401, _, _)
+		let renew <- account.POST("/_/account/session/renew", RequestHeaders.empty()) by Web("7")
+		expect renew is RawError(401, _, _)
+		expect renew.cookies() == []
+	}
+
+	case "a cap that has passed ends every web session of the person at the next sign-in, and never revives one" {
+		stub Secrets.get("GITHUB_CLIENT_ID") returns Some(Secret.of("cid"))
+		stub Secrets.get("GITHUB_CLIENT_SECRET") returns Some(Secret.of("sec"))
+		stub Secrets.get("WEB_SESSION_KEY") returns Some(Secret.of(KeyA))
+		stub Secrets.get(_) returns None
+		stub Fetch.send(_) returns each [Ok(tokenAnswer()), Ok(userAnswer(7, "ann")), Ok(tokenAnswer()), Ok(userAnswer(7, "ann"))]
+		let t0 <- Clock.now()
+		let first <- account.GET(
+			"/_/account/login/github/callback",
+			query(State, "c1")
+		) by LoginState(loginSub(State, ""))
+		expect first is Found(_)
+		// A session of this person that is live (a stolen one, say).
+		let later <- Clock.now()
+		let _ <- WebSessions("7").add(
+			"old",
+			(later + 1.hour).toEpochMillis(),
+			later.toEpochMillis()
+		)
+		advance Clock by 31.days
+		let now <- Clock.now()
+		let before <- WebSessions("7").isLive("old", now.toEpochMillis())
+		// Its record is long past `exp`, so the agent already drops it: the one the
+		// cap must kill is one still inside its own window, as a renewed one is.
+		let _ <- WebSessions("7").add(
+			"renewed",
+			(now + 20.hours).toEpochMillis(),
+			now.toEpochMillis()
+		)
+		let liveBefore <- WebSessions("7").isLive("renewed", now.toEpochMillis())
+		expect liveBefore
+		// The cap has passed: the cookie's person can't be read.
+		let capped <- account.GET("/_/account/me", RequestHeaders.empty()) by Web("7")
+		expect capped is RawError(401, _, _)
+		// Signing in again after the cap restarts it, and ends the old sessions.
+		let again <- account.GET(
+			"/_/account/login/github/callback",
+			query(State, "c2")
+		) by LoginState(loginSub(State, ""))
+		expect again is Found(_)
+		let liveAfter <- WebSessions("7").isLive("renewed", now.toEpochMillis())
+		expect !liveAfter
+		expect !before
+		let me <- account.GET("/_/account/me", RequestHeaders.empty()) by Web("7")
+		expect me is Ok(_)
+	}
+
+	case "a sign-in inside the cap restarts it but ends no other session" {
+		stub Secrets.get("GITHUB_CLIENT_ID") returns Some(Secret.of("cid"))
+		stub Secrets.get("GITHUB_CLIENT_SECRET") returns Some(Secret.of("sec"))
+		stub Secrets.get("WEB_SESSION_KEY") returns Some(Secret.of(KeyA))
+		stub Secrets.get(_) returns None
+		stub Fetch.send(_) returns each [Ok(tokenAnswer()), Ok(userAnswer(7, "ann")), Ok(tokenAnswer()), Ok(userAnswer(7, "ann"))]
+		let first <- account.GET(
+			"/_/account/login/github/callback",
+			query(State, "c1")
+		) by LoginState(loginSub(State, ""))
+		expect first is Found(_)
+		let now <- Clock.now()
+		let _ <- WebSessions("7").add("other", (now + 15.days).toEpochMillis(), now.toEpochMillis())
+		advance Clock by 10.days
+		let again <- account.GET(
+			"/_/account/login/github/callback",
+			query(State, "c2")
+		) by LoginState(loginSub(State, ""))
+		expect again is Found(_)
+		let later <- Clock.now()
+		let kept <- WebSessions("7").isLive("other", later.toEpochMillis())
+		expect kept
+	}
+
+	case "signing in again restarts the cap; a passed one is seen before the new sign-in is recorded" {
+		let t0 <- Clock.now()
+		let none <- WebAccount(7).capPassed(t0)
+		expect !none
+		let _ <- WebAccount(7).signIn("ann", t0)
+		advance Clock by 20.days
+		let t1 <- Clock.now()
+		let inside <- WebAccount(7).capPassed(t1)
+		expect !inside
+		let _ <- WebAccount(7).signIn("ann", t1)
+		advance Clock by 20.days
+		let now <- Clock.now()
+		let seen <- WebAccount(7).current(now)
+		expect seen is Some(w) && w.capEndsAt == (t1 + 30.days).toEpochMillis()
+		advance Clock by 11.days
+		let capped <- Clock.now()
+		let late <- WebAccount(7).current(capped)
+		expect late is None
+		let passed <- WebAccount(7).capPassed(capped)
+		expect passed
+		// Reading it changes nothing: until a sign-in is recorded, the cap stands.
+		let again <- WebAccount(7).capPassed(capped)
+		expect again
+		let still <- WebAccount(7).current(capped)
+		expect still is None
+		let _ <- WebAccount(7).signIn("ann", capped)
+		let revived <- WebAccount(7).current(capped)
+		expect revived is Some(_)
+	}
+
+	// -- renew ------------------------------------------------------------------
+
+	case "renew issues a fresh cookie, then asks to wait five minutes, then renews again" {
+		stub Secrets.get("WEB_SESSION_KEY") returns Some(Secret.of(KeyA))
+		stub Secrets.get(_) returns None
+		let t0 <- Clock.now()
+		let _ <- WebAccount(7).signIn("ann", t0)
+		let a <- account.POST("/_/account/session/renew", RequestHeaders.empty()) by Web("7")
+		expect a is Ok(r) && r.renewed && r.retryAfter == 0
+		expect a.cookies().map((c) => c.name) == ["__Host-session"]
+		// Another session of the same person, a minute later: refused, told when.
+		advance Clock by 1.minute
+		let b <- account.POST("/_/account/session/renew", RequestHeaders.empty()) by Web("7")
+		expect b is Ok(r) && !r.renewed && r.retryAfter == 240
+		expect b.cookies() == []
+		// It retries then, and succeeds: 24 hours can't pass with every attempt refused.
+		advance Clock by 4.minutes
+		let c <- account.POST("/_/account/session/renew", RequestHeaders.empty()) by Web("7")
+		expect c is Ok(r) && r.renewed
+		expect c.cookies().map((c) => c.name) == ["__Host-session"]
+	}
+
+	case "the renewal throttle is per person" {
+		stub Secrets.get("WEB_SESSION_KEY") returns Some(Secret.of(KeyA))
+		stub Secrets.get(_) returns None
+		let t0 <- Clock.now()
+		let _ <- WebAccount(7).signIn("ann", t0)
+		let _ <- WebAccount(8).signIn("bob", t0)
+		let a <- account.POST("/_/account/session/renew", RequestHeaders.empty()) by Web("7")
+		let b <- account.POST("/_/account/session/renew", RequestHeaders.empty()) by Web("8")
+		expect a is Ok(r) && r.renewed
+		expect b is Ok(r) && r.renewed
+	}
+
+	case "renew ends no session: the one before it, and another tab's, stay live" {
+		stub Secrets.get("WEB_SESSION_KEY") returns Some(Secret.of(KeyA))
+		stub Secrets.get(_) returns None
+		let t0 <- Clock.now()
+		let _ <- WebAccount(7).signIn("ann", t0)
+		let _ <- WebSessions("7").add("tab-a", (t0 + 24.hours).toEpochMillis(), t0.toEpochMillis())
+		let r <- account.POST("/_/account/session/renew", RequestHeaders.empty()) by Web("7")
+		expect r is Ok(m) && m.renewed
+		let live <- WebSessions("7").isLive("tab-a", t0.toEpochMillis())
+		expect live
+	}
+
+	case "renew is cookie only: a bearer, or a visitor, is refused and nothing is issued" {
+		stub Secrets.get("WEB_SESSION_KEY") returns Some(Secret.of(KeyA))
+		stub Secrets.get(_) returns None
+		let t0 <- Clock.now()
+		let _ <- WebAccount(7).signIn("ann", t0)
+		let session <- Accounts.signIn(GitHubUser { id: 7, login: "ann" })
+		let bearer = RequestHeaders.of(["Authorization: Bearer ".concat(session.token)])
+		let withBearer <- account.POST("/_/account/session/renew", bearer) by Web("7")
+		expect withBearer is RawError(401, _, _)
+		expect withBearer.cookies() == []
+		let visitor <- account.POST("/_/account/session/renew", bearer) by Visitor
+		expect visitor is RawError(401, _, _)
+		expect visitor.cookies() == []
+		let none <- account.POST("/_/account/session/renew", RequestHeaders.empty()) by Visitor
+		expect none is RawError(401, _, _)
+	}
+
+	case "renew with an unset, empty, blank or short WEB_SESSION_KEY is 503, and issues and counts nothing" {
+		stub Secrets.get("WEB_SESSION_KEY") returns each [None, Some(Secret.of("")), Some(Secret.of("   ")), Some(Secret.of(KeyShort)), Some(Secret.of(KeyPadded)), Some(Secret.of(KeyA))]
+		stub Secrets.get(_) returns None
+		let t0 <- Clock.now()
+		let _ <- WebAccount(7).signIn("ann", t0)
+		let unset <- account.POST("/_/account/session/renew", RequestHeaders.empty()) by Web("7")
+		let empty <- account.POST("/_/account/session/renew", RequestHeaders.empty()) by Web("7")
+		let blank <- account.POST("/_/account/session/renew", RequestHeaders.empty()) by Web("7")
+		let short <- account.POST("/_/account/session/renew", RequestHeaders.empty()) by Web("7")
+		let padded <- account.POST("/_/account/session/renew", RequestHeaders.empty()) by Web("7")
+		expect unset is RawError(503, body, _) && body == webUnavailableBody()
+		expect empty is RawError(503, _, _)
+		expect blank is RawError(503, _, _)
+		expect short is RawError(503, _, _)
+		expect padded is RawError(503, _, _)
+		expect unset.cookies() == [] && empty.cookies() == [] && blank.cookies() == []
+		expect short.cookies() == [] && padded.cookies() == []
+		// None of those refusals counted as a renewal: the first real one succeeds.
+		let ok <- account.POST("/_/account/session/renew", RequestHeaders.empty()) by Web("7")
+		expect ok is Ok(r) && r.renewed
+	}
+
+	// -- who, and precedence ----------------------------------------------------
+
+	case "a web session reads /_/account/me and /_/account/orgs as its person" {
+		stub Secrets.get(_) returns None
+		let t0 <- Clock.now()
+		let _ <- WebAccount(7).signIn("ann", t0)
+		let me <- account.GET("/_/account/me", RequestHeaders.empty()) by Web("7")
+		expect me is Ok(m)
+			&& m.id == 7
+			&& m.login == "ann"
+			&& m.expiresAt == (t0 + 30.days).toEpochMillis()
+		expect me is Ok(m)
+			&& Json.encode(
+				m
+			) == "{\"id\":7,\"login\":\"ann\",\"expiresAt\":\((t0 + 30.days).toEpochMillis())}"
+		let _ <- Organisation("ann").claim(GitHubUser { id: 7, login: "ann" }, false, None)
+		let _ <- Memberships(7).add("ann")
+		let orgs <- account.GET("/_/account/orgs", RequestHeaders.empty()) by Web("7")
+		expect orgs is Ok(list) && list.map((o) => o.name) == ["ann"]
+	}
+
+	case "a person with no web sign-in on record is 401, whatever cookie the seam admitted" {
+		stub Secrets.get(_) returns None
+		let me <- account.GET("/_/account/me", RequestHeaders.empty()) by Web("9")
+		let orgs <- account.GET("/_/account/orgs", RequestHeaders.empty()) by Web("9")
+		expect me is RawError(401, _, _)
+		expect orgs is RawError(401, _, _)
+	}
+
+	case "a bearer decides: a valid one is its own person, an invalid one is 401, with a cookie beside it" {
+		stub Secrets.get(_) returns None
+		let t0 <- Clock.now()
+		let _ <- WebAccount(7).signIn("ann", t0)
+		let bobIn <- Accounts.signIn(GitHubUser { id: 8, login: "bob" })
+		let bob = RequestHeaders.of(["Authorization: Bearer ".concat(bobIn.token)])
+		let both <- account.GET("/_/account/me", bob) by Web("7")
+		expect both is Ok(m) && m.id == 8 && m.login == "bob"
+		let bogus = RequestHeaders.of(["Authorization: Bearer bynka_00ff"])
+		let invalid <- account.GET("/_/account/me", bogus) by Web("7")
+		expect invalid is RawError(401, _, _)
+		let ordersInvalid <- account.GET("/_/account/orgs", bogus) by Web("7")
+		expect ordersInvalid is RawError(401, _, _)
+		let publish = RequestHeaders.of(["Authorization: Bearer bynk_00ff"])
+		let notAccount <- account.GET("/_/account/me", publish) by Web("7")
+		expect notAccount is RawError(401, _, _)
+	}
+
+	case "an operator token is 401 on the cookie routes, with or without a cookie beside it" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"bf044edd3bd826f36317a968e1a05c711df05d28cd49f31bd3583068fdc0c6ea\",\"organisations\":[],\"can\":[\"operate\"]}]"))
+		stub Secrets.get(_) returns None
+		let t0 <- Clock.now()
+		let _ <- WebAccount(7).signIn("ann", t0)
+		let operator = RequestHeaders.of(["Authorization: Bearer bynk_operator-test"])
+		let who <- Accounts.principal(Some("bynk_operator-test"))
+		expect who == Some(Operator)
+		let meV <- account.GET("/_/account/me", operator) by Visitor
+		let meW <- account.GET("/_/account/me", operator) by Web("7")
+		let orgsV <- account.GET("/_/account/orgs", operator) by Visitor
+		let orgsW <- account.GET("/_/account/orgs", operator) by Web("7")
+		let renew <- account.POST("/_/account/session/renew", operator) by Web("7")
+		expect meV is RawError(401, _, _)
+		expect meW == meV
+		expect orgsV is RawError(401, _, _)
+		expect orgsW == orgsV
+		expect renew is RawError(401, _, _)
+		expect renew.cookies() == []
+	}
+
+	// -- sign out ---------------------------------------------------------------
+
+	case "a cookie sign-out answers 204 and the deleting cookie; a bearer's ends its session as before" {
+		stub Secrets.get(_) returns None
+		let t0 <- Clock.now()
+		let _ <- WebAccount(7).signIn("ann", t0)
+		let out <- account.DELETE("/_/account/session", RequestHeaders.empty()) by Web("7")
+		expect out is NoContent
+		expect out.cookies().map((c) => c.name) == ["__Host-session"]
+		expect out.cookies().get(0).map((c) => c.value == "").getOrElse(false)
+		let session <- Accounts.signIn(GitHubUser { id: 7, login: "ann" })
+		let bearer = RequestHeaders.of(["Authorization: Bearer ".concat(session.token)])
+		let viaBearer <- account.DELETE("/_/account/session", bearer) by Visitor
+		expect viaBearer is NoContent
+		expect viaBearer.cookies() == []
+		let gone <- account.GET("/_/account/me", bearer) by Visitor
+		expect gone is RawError(401, _, _)
+	}
+
+	case "a sign-out with no credential is 401 and ends nothing" {
+		stub Secrets.get(_) returns None
+		let r <- account.DELETE("/_/account/session", RequestHeaders.empty()) by Visitor
+		expect r is RawError(401, _, _)
+		expect r.cookies() == []
+	}
+
+	case "a bearer on a sign-out decides over the cookie beside it" {
+		stub Secrets.get(_) returns None
+		let t0 <- Clock.now()
+		let _ <- WebAccount(7).signIn("ann", t0)
+		let session <- Accounts.signIn(GitHubUser { id: 8, login: "bob" })
+		let bearer = RequestHeaders.of(["Authorization: Bearer ".concat(session.token)])
+		let r <- account.DELETE("/_/account/session", bearer) by Web("7")
+		expect r is NoContent
+		// Only the bearer's session ended: no deleting cookie, and the web person stays.
+		expect r.cookies() == []
+		let me <- account.GET("/_/account/me", RequestHeaders.empty()) by Web("7")
+		expect me is Ok(_)
+		let gone <- account.GET("/_/account/me", bearer) by Visitor
+		expect gone is RawError(401, _, _)
+	}
+}

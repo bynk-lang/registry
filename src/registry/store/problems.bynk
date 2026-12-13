@@ -98,6 +98,22 @@ fn githubUnavailable[T](why: String) -> HttpResult[T] {
 	RawError(BadGateway, problem("github", why), "application/json")
 }
 
+---
+The web sign-in can't run: the OAuth app's client id or secret, or a signing
+key, isn't usable. A fixed code and message, never the reason, and never a
+fall-back to the device flow.
+---
+fn webUnavailable[T]() -> HttpResult[T] {
+	RawError(ServiceUnavailable, webUnavailableBody(), "application/json")
+}
+
+---
+The body of `webUnavailable`.
+---
+fn webUnavailableBody() -> Bytes {
+	problem("web_sign_in_unavailable", "web sign-in isn't available; use `bynk login`")
+}
+
 fn signInFirst[T]() -> HttpResult[T] {
 	RawError(
 		Unauthorized,

@@ -24,9 +24,11 @@ workers_dev = false
 # allow every origin and don't use it.
 [env.production.vars]
 APP_ORIGINS = ["https://packages.bynk-lang.dev"]
+APP_HOME = "https://packages.bynk-lang.dev"
 
 # Staging also trusts local development servers. With credentials, any page a
 # staging user serves on those ports can call the staging account APIs as
 # them: acceptable for staging, never for production, so don't copy this list.
 [env.staging.vars]
 APP_ORIGINS = ["https://packages-staging.bynk-lang.dev", "http://localhost:5173", "http://localhost:8787"]
+APP_HOME = "https://packages-staging.bynk-lang.dev"
