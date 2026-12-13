@@ -41,9 +41,13 @@ c["api"] = "_/api"
 open(p, "w").write(json.dumps(c, indent=2) + "\n")
 PY
 full="$("$bynk" registry token "$work/tokens.toml" --org "$org" 2>/dev/null | tail -1)"
-tokens="$(python3 - "$work/tokens.toml" <<'PY'
-import json, sys, tomllib
-print(json.dumps(tomllib.load(open(sys.argv[1], "rb"))["token"], separators=(",", ":")))
+# ... and an operator token that can `operate`, to backfill the catalogue.
+operator="bynk_$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+tokens="$(python3 - "$work/tokens.toml" "$operator" <<'PY'
+import hashlib, json, sys, tomllib
+table = tomllib.load(open(sys.argv[1], "rb"))["token"]
+table.append({"sha256": hashlib.sha256(sys.argv[2].encode()).hexdigest(), "organisations": [], "can": ["operate"]})
+print(json.dumps(table, separators=(",", ":")))
 PY
 )"
 (cd "$work" && "$here/seed/seed.sh" "$work/reg" --bucket registry-store-store --local --persist-to "$work/persist")
@@ -79,6 +83,22 @@ mkdir -p "$pkg/src"
 printf '[package]\nname = "%s/greeting"\nversion = "0.1.0"\n\n%s\n' "$org" "$(routing)" >"$pkg/bynk.toml"
 printf 'commons greeting\n\nfn greet(name: String) -> String {\n  "hello \\(name)"\n}\n' >"$pkg/src/greeting.bynk"
 (cd "$pkg" && BYNK_REGISTRY_FIRST_PARTY_TOKEN="$full" "$bynk" publish) >/dev/null 2>&1 || fail "bynk publish failed"
+
+# The catalogue (#30) is derived, so the export must not copy it: backfill it
+# here, so the store bucket really holds its rows, marker and document.
+backfill() { # backfill: run the whole backfill, to its end
+  local position='{"phase":"packages","cursor":"","offset":0,"failures":0}' answer
+  for _ in $(seq 1 10); do
+    answer="$(curl -s -X POST -H "authorization: Bearer $operator" -H 'content-type: application/json' --data "$position" "$url/_/operator/catalogue/backfill")"
+    [[ "$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["done"])' "$answer")" == True ]] && break
+    position="$(python3 -c 'import json,sys; print(json.dumps(json.loads(sys.argv[1])["next"]))' "$answer")"
+  done
+  [[ "$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["ready"])' "$answer")" == True ]] || fail "the backfill didn't finish ready: $answer"
+}
+packages_of() { python3 -c 'import json,sys; print(json.dumps(json.loads(sys.argv[1])["packages"]))' "$1"; }
+backfill
+catalogue_before="$(packages_of "$(curl -s "$url/_/catalogue.json")")"
+[[ "$catalogue_before" == *"$org/greeting"* ]] || fail "the catalogue doesn't list what was published: $catalogue_before"
 
 # `last <json status>`: the last finished pass, `{}` when none (an `Option`
 # is `{"kind", "value"}` in the service's JSON).
@@ -118,6 +138,13 @@ get() { # get <key>: the backup's object, into $work/restored/<key>
   "${wrangler[@]}" r2 object get "registry-store-backup/$1" --local --persist-to "$work/persist" \
     --file "$work/restored/$1" >/dev/null 2>&1 || fail "the backup has no $1"
 }
+# The backup is a registry, not the catalogue: its rows, marker and document are
+# derived, and a restore rebuilds them (the backfill below).
+for derived in "_/catalogue/$org/greeting" _/catalogue/_ready _/served/catalogue.json; do
+  if "${wrangler[@]}" r2 object get "registry-store-backup/$derived" --local --persist-to "$work/persist"     --file "$work/derived" >/dev/null 2>&1; then
+    fail "the backup holds $derived: the export must skip the catalogue's derived objects"
+  fi
+done
 get config.json
 get "$org/greeting"
 get "agents/packages/$org/greeting.json"
@@ -138,6 +165,13 @@ PY
 rm -rf "$work/restored/agents"
 (cd "$work" && "$here/seed/seed.sh" "$work/restored" --bucket registry-store-store --local --persist-to "$work/fresh") >/dev/null
 start_dev "$work/fresh"
+
+# The restored registry has no catalogue until the backfill, and the backfill
+# gives the same one.
+[[ "$(curl -s -o /dev/null -w '%{http_code}' "$url/_/catalogue.json")" == 404 ]] || fail "a restore brought the catalogue back without a backfill"
+backfill
+[[ "$(packages_of "$(curl -s "$url/_/catalogue.json")")" == "$catalogue_before" ]] || fail "a restore and a backfill gave a different catalogue"
+echo "check-export: the backup holds no catalogue object, and a restore plus a backfill gives the same catalogue"
 
 # 5. The restored registry serves what was published, verified as any client
 # would, and a consumer resolves and locks it.

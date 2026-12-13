@@ -5,7 +5,7 @@ context registry.store
 
 uses registry.paths
 consumes registry.admission { Line, Admitted }
-consumes bynk { CallOutcome, Logger }
+consumes bynk { Logger, CallOutcome }
 
 ---
 One package's index: its lines, in publish order. The single writer (track
@@ -25,7 +25,7 @@ agent PackageIndex {
 	index file is rewritten here, inside the call, so writes land in the order
 	the appends were decided.
 	---
-	on call append(line: Line) -> Effect[Appended] given IndexFiles, Logger {
+	on call append(line: Line) -> Effect[Appended] given IndexFiles, CatalogueRows {
 		let known <- IndexFiles.known(self.name, adopted, lines)
 		let Ok(current) = known else match {
 			Err(why) => Unreadable(why),
@@ -42,6 +42,7 @@ agent PackageIndex {
 					if old.checksum == line.checksum {
 						// Rewriting repairs a projection a failed write left behind.
 						let _ <- IndexFiles.write(self.name, current)
+						let _ <- CatalogueRows.publish(self.name, current)
 						Retry(old)
 					} else {
 						Exists
@@ -52,11 +53,7 @@ agent PackageIndex {
 				let next = current.append(line)
 				lines := next
 				let _ <- IndexFiles.write(self.name, next)
-				let row <- CatalogueWriter(self.name).row.outcome("{}")
-				let _ <- match row {
-					Handled(_) => Effect.pure(()),
-					_ => Logger.warn("the catalogue row of \(self.name) wasn't written"),
-				}
+				let _ <- CatalogueRows.publish(self.name, next)
 				Fresh(line)
 			},
 		}
@@ -68,6 +65,24 @@ agent PackageIndex {
 	---
 	on call snapshot() -> Effect[Result[List[Line], String]] given IndexFiles {
 		IndexFiles.known(self.name, adopted, lines)
+	}
+
+	---
+	Rewrite the package's catalogue row from its lines (the backfill, #30): adopt
+	the index file if this agent hasn't yet, and write the row. Unlike a publish
+	this lets a faulting row write fault the call, so the backfill can count it.
+	---
+	on call refresh() -> Effect[Refreshed] given IndexFiles, CatalogueRows {
+		let known <- IndexFiles.known(self.name, adopted, lines)
+		match known {
+			Err(why) => RefreshUnreadable(why),
+			Ok(current) => {
+				adopted := true
+				lines := current
+				let _ <- CatalogueRows.write(self.name, current)
+				RowRefreshed
+			},
+		}
 	}
 
 	---
@@ -100,7 +115,10 @@ agent PackageIndex {
 	Set `version`'s `yanked` flag, and rewrite the index file. Nothing is
 	re-signed: a line's signature doesn't cover `yanked`.
 	---
-	on call setYanked(version: String, yanked: Bool) -> Effect[YankResult] given IndexFiles {
+	on call setYanked(version: String, yanked: Bool)
+		-> Effect[YankResult]
+		given IndexFiles, CatalogueRows
+	{
 		let known <- IndexFiles.known(self.name, adopted, lines)
 		match known {
 			Err(why) => IndexUnreadable(why),
@@ -119,6 +137,7 @@ agent PackageIndex {
 						})
 						lines := next
 						let _ <- IndexFiles.write(self.name, next)
+						let _ <- CatalogueRows.publish(self.name, next)
 						Changed
 					} else {
 						NoSuchVersion
@@ -135,7 +154,10 @@ agent PackageIndex {
 	reason. `shared` says another live version here names the same tree, so its
 	archive must stay.
 	---
-	on call withdraw(version: String, reason: String) -> Effect[Withdrawal] given IndexFiles {
+	on call withdraw(version: String, reason: String)
+		-> Effect[Withdrawal]
+		given IndexFiles, CatalogueRows
+	{
 		let known <- IndexFiles.known(self.name, adopted, lines)
 		let Ok(current) = known else match {
 			Err(why) => WithdrawUnreadable(why),
@@ -153,6 +175,7 @@ agent PackageIndex {
 			let next = current.map((l) => if l.version == version { down } else { l })
 			lines := next
 			let _ <- IndexFiles.write(self.name, next)
+			let _ <- CatalogueRows.publish(self.name, next)
 			WithdrawnNow(down, shared)
 		}
 	}
@@ -168,6 +191,13 @@ type Withdrawal =
 	| AlreadyWithdrawn(line: Line, shared: Bool)
 	| NotHere
 	| WithdrawUnreadable(why: String)
+
+---
+What refreshing a package's catalogue row did.
+---
+type Refreshed =
+	| RowRefreshed
+	| RefreshUnreadable(why: String)
 
 ---
 What appending a line did.
@@ -402,26 +432,29 @@ fn renderLine(l: Line) -> String {
 		.concat("}")
 }
 
-
 ---
-SPIKE: a stateless writer of one catalogue row.
+A package's catalogue row (`catalogue.bynk`), written after each change to its
+lines. `publish` is the last effect of a change and swallows a failed write:
+the call to the `CatalogueWriter` agent is made with `.outcome` (ADR 0944), so
+a fault or an unreachable writer is a logged warning and the change answers as
+it would have. The index file is the authority and the next change, a retry or
+the backfill repairs the row. `write` lets a failure surface, for the backfill.
 ---
-agent CatalogueWriter {
-	key name: String
-
-	store unused: Cell[Bool] = false
-
-	on call row(body: String) -> Effect[()] given Store {
-		match catalogueKey(self.name) {
-			None => Effect.pure(()),
-			Some(key) => {
-				let _ <- Store.put(key, Bytes.fromUtf8(body))
-				Effect.pure(())
-			},
-		}
-	}
+capability CatalogueRows {
+	fn publish(name: String, lines: List[Line]) -> Effect[()]
+	fn write(name: String, lines: List[Line]) -> Effect[()]
 }
 
-fn catalogueKey(name: String) -> Option[String] {
-	Some("_/catalogue/\(name)")
+provides CatalogueRows = WriterRows given Logger, Store {
+	fn publish(name: String, lines: List[Line]) -> Effect[()] {
+		let done <- CatalogueWriter(name).row.outcome(renderRow(catalogueRow(name, lines)))
+		match done {
+			Handled(_) => Effect.pure(()),
+			_ => Logger.warn("the catalogue row of \(name) wasn't written"),
+		}
+	}
+
+	fn write(name: String, lines: List[Line]) -> Effect[()] {
+		CatalogueWriter(name).row(renderRow(catalogueRow(name, lines)))
+	}
 }

@@ -67,6 +67,20 @@ service files from http {
 		Raw(body, "application/x-ndjson")
 	}
 
+	// The package catalogue (#30), the assembled document: `404` until the
+	// rows have been backfilled and a first document written, then the same
+	// bytes for everyone. It is not the protocol: `bynk` doesn't read it. It
+	// names its one key and nothing else under `_/catalogue/` or `_/served/` is
+	// reachable (the router never maps them).
+	@cache(maxAge: 60.seconds, scope: public)
+	on GET("/_/catalogue.json") () -> Effect[HttpResult[()]] by Visitor given Store {
+		let found <- Store.get(CatalogueDocumentKey)
+		match found {
+			Some(body) => Raw(body, "application/json"),
+			None => NotFound,
+		}
+	}
+
 	@cache(maxAge: 365.days, scope: public, immutable: true)
 	on GET("/_/dl/sha256/:hex") (hex: String) -> Effect[HttpResult[()]] by Visitor given Store {
 		let Some(key) = archiveKey(hex) else { NotFound }

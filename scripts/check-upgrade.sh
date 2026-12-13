@@ -18,6 +18,13 @@
 # production has one if it has run). There is no migration on purpose; the
 # check keeps that honest, and fails if it ever changes silently.
 #
+# The package catalogue (#30) is derived, so it is not migrated either: the older
+# tree publishes two versions of a package, yanks one, and blocks a second
+# organisation that holds a package; this tree then has no catalogue (404) until
+# the backfill, which lists the package with the right counts, leaves the blocked
+# organisation's out, and gives the same document when repeated; a publish after
+# the upgrade reaches the document on the next minute tick.
+#
 #   BYNK=<path to bynk> scripts/check-upgrade.sh [<git ref of the older tree>]
 #
 # Needs the admission module (scripts/admission-module.sh), git, curl, node
@@ -86,7 +93,7 @@ persist="$work/persist"
 serve() {
   rm -f "$work/ready.json"
   "$bynk" dev "$1" --ready-json "$work/ready.json" -- \
-    --persist-to "$persist" \
+    --persist-to "$persist" --test-scheduled \
     --var "REGISTRY_SIGNING_KEY:$(base64 -w0 <"$work/online.key")" \
     --var "REGISTRY_SIGNING_PUBLIC:$public" \
     --var "REGISTRY_TOKENS:$operator_table" \
@@ -160,6 +167,21 @@ printf 'commons probe\n\nfn value() -> String {\n  "upgrade"\n}\n' >"$work/probe
 archive="$(find "$work/pack" -path '*/sha256/*' -type f | head -1)"
 hex="$(basename "$archive")"
 code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
+# `pack <org> <version>`: a real archive for `<org>/probe`, its path on stdout.
+pack() {
+  local dir="$work/pack-$1-$2"
+  mkdir -p "$dir/pkg/src"
+  printf '[package]\nname = "%s/probe"\nversion = "%s"\n' "$1" "$2" >"$dir/pkg/bynk.toml"
+  printf 'commons probe\n\nfn value() -> String {\n  "upgrade %s"\n}\n' "$2" >"$dir/pkg/src/probe.bynk"
+  "$bynk" registry init "$dir/reg" --id scratch --key-out "$dir/key" >/dev/null 2>&1
+  "$bynk" registry add "$dir/reg" "$dir/pkg" --key "$dir/key" >/dev/null 2>&1 || fail "couldn't pack $1/probe $2"
+  find "$dir/reg" -path '*/sha256/*' -type f | head -1
+}
+put_version() { # put_version <token> <org> <version>: publish a real archive, expecting 201
+  local got
+  got="$(curl -s -o "$work/body" -w '%{http_code}' -X PUT -H "authorization: Bearer $1" -H 'content-type: application/vnd.bynk.tree-v1' --data-binary "@$(pack "$2" "$3")" "$url$route/api/$2/probe/$3")"
+  [[ "$got" == 201 ]] || fail "publishing $2/probe $3 gave $got: $(cat "$work/body")"
+}
 
 # 3. The older tree writes the state.
 serve "$work/old"
@@ -182,6 +204,15 @@ if [[ -z "$old_route" ]]; then
 else
   [[ "$(code "$url/_/dl/sha256/$hex")" == 200 ]] || fail "$base doesn't serve its own archive at /_/dl/sha256/<hex>"
 fi
+# ... a second version of that package, one of the two yanked, and a second
+# organisation that holds a package and is then blocked (#30).
+borg=blocked-fixture
+put_version "$kept" "$org" 0.2.0
+expect 200 POST "$route/api/$org/probe/0.1.0/yank" "$kept" >/dev/null
+expect 201 POST "$route/account/orgs/$borg" "$ann" '{"block":false}' >/dev/null
+bkept="$(field "$(expect 201 POST "$route/account/orgs/$borg/tokens" "$ann" '{"can":["publish"],"days":7,"note":"b"}')" token)"
+put_version "$bkept" "$borg" 0.1.0
+expect 200 PUT "$route/account/orgs/$borg/blocked" "$ann" '{"blocked":true}' >/dev/null
 stop
 echo "check-upgrade: $base wrote a session, an organisation, tokens and a trusted publisher, and exchanged through it"
 
@@ -267,3 +298,48 @@ else
   [[ "$(code "$url/_/dl/sha256/$hex")" == 200 ]] || fail "an archive stored under _/dl/ isn't served after the upgrade"
   echo "check-upgrade: an archive stored under _/dl/ by $base is served after the upgrade"
 fi
+
+# 7. The package catalogue (#30). The older tree wrote no rows and no document,
+# so this tree has none until an operator backfills; the backfill gives the
+# right document, a repeat gives the same one, and a publish after the upgrade
+# reaches it on the next tick. (Run last: it publishes.)
+export CALL_IP=10.6.6.6
+[[ "$(code "$url/_/catalogue.json")" == 404 ]] || fail "this tree serves a catalogue before any backfill"
+backfill_path=/_/operator/catalogue/backfill
+backfill() { # backfill: run the whole backfill to its end; prints the last answer
+  local position='{"phase":"packages","cursor":"","offset":0,"failures":0}' answer
+  for _ in $(seq 1 10); do
+    answer="$(expect 200 POST "$backfill_path" "$operator" "$position")"
+    [[ "$(field "$answer" done)" == True ]] && break
+    position="$(python3 -c 'import json,sys; print(json.dumps(json.loads(sys.argv[1])["next"]))' "$answer")"
+  done
+  [[ "$(field "$answer" ready)" == True && "$(field "$answer" failures)" == 0 ]] || fail "the backfill didn't finish ready: $answer"
+  echo "$answer"
+}
+expect 401 POST "$backfill_path" - '{"phase":"packages","cursor":"","offset":0,"failures":0}' >/dev/null
+expect 401 POST "$backfill_path" "$ann" '{"phase":"packages","cursor":"","offset":0,"failures":0}' >/dev/null
+[[ "$(code "$url/_/catalogue.json")" == 404 ]] || fail "a refused backfill made the catalogue servable"
+backfill >/dev/null
+doc="$(curl -s "$url/_/catalogue.json")"
+python3 - "$doc" "$org" "$borg" <<'PY' || fail "the catalogue after the backfill is wrong: $doc"
+import json, sys
+d = json.loads(sys.argv[1])
+org, borg = sys.argv[2:4]
+names = [p["name"] for p in d["packages"]]
+assert names == [f"{org}/probe"], names  # the blocked organisation's package is left out
+p = d["packages"][0]
+assert (p["versions"], p["yanked"], p["withdrawn"], p["latest"], p["allYanked"]) == (2, 1, 0, "0.2.0", False), p
+assert d["version"] == 1 and d["count"] == 1 and d["next"] is None, d
+PY
+backfill >/dev/null
+[[ "$(curl -s "$url/_/catalogue.json")" == "$doc" ]] || fail "a second backfill changed the catalogue"
+# A publish after the upgrade: the row is written at once and the next tick assembles it.
+put_version "$kept" "$org" 0.3.0
+curl -s -o /dev/null "$url/__scheduled?cron=*+*+*+*+*"
+python3 - "$(curl -s "$url/_/catalogue.json")" <<'PY' || fail "a publish after the upgrade isn't in the catalogue after the tick"
+import json, sys
+p = json.loads(sys.argv[1])["packages"][0]
+assert (p["versions"], p["latest"], p["yanked"]) == (3, "0.3.0", 1), p
+PY
+unset CALL_IP
+echo "check-upgrade: the catalogue is 404 after the upgrade, the backfill lists the package with the right counts and omits the blocked organisation's, a repeat changes nothing, and a later publish reaches it on the tick"
