@@ -1,0 +1,370 @@
+// Organisations (first-party registry R3, #2363): who a GitHub user is, who is
+// acting, and the `Organisation` agent that decides claims, members, blocks
+// and the publish tokens and trusted publishers an organisation lists.
+context registry.store
+
+---
+A GitHub user, by GitHub's numeric id (stable) and login (for display: a
+login can be renamed and reused, an id can't).
+---
+type GitHubUser = {
+	id: Int,
+	login: String,
+}
+
+---
+Who is acting on the account API: a signed-in person, or an operator token
+with the `operate` capability, which may act as any organisation's owner.
+---
+type Principal =
+	| Person(user: GitHubUser)
+	| Operator
+
+---
+What a claim did.
+---
+type Claimed =
+	| ClaimedNow
+	| AlreadyYours(blocked: Bool)
+	| Taken
+
+---
+What a change to an organisation did, or why it was refused.
+---
+type Changed = enum { Done, NoSuchOrg, NotOwner, NotMember, NoSuchMember, NoSuchToken, OwnerStays }
+
+---
+An organisation as its members see it.
+---
+type OrgView = {
+	name: String,
+	owner: GitHubUser,
+	members: List[GitHubUser],
+	blocked: Bool,
+	tokens: List[TokenInfo],
+	trusted: List[TrustedPublisher],
+}
+
+---
+An organisation, as the export (R5.2) keeps it.
+---
+type OrgExport = {
+	name: String,
+	owner: Option[GitHubUser],
+	members: List[GitHubUser],
+	blocked: Bool,
+	trusted: List[TrustedPublisher],
+}
+
+---
+What restoring an organisation did: restored it, found it already restored
+to that very state, or found the name claimed otherwise.
+---
+type Restored = enum { RestoredNow, AlreadyRestored, OtherwiseClaimed }
+
+---
+Whether an organisation exists and is blocked: what a publish needs to know.
+---
+type OrgStatus = {
+	claimed: Bool,
+	blocked: Bool,
+	listed: Bool,
+}
+
+---
+One organisation (track D4): its owner, its members, whether its name is
+blocked, and the publish tokens issued for it. Claims are first-come because
+this agent decides them one at a time.
+---
+agent Organisation {
+	key name: String
+
+	store owner: Cell[Option[GitHubUser]] = None
+	store members: Map[Int, GitHubUser]
+	store blocked: Cell[Bool] = false
+	store tokens: Map[String, TokenInfo] @indexed(by: mintedBy)
+	store trusted: Map[String, TrustedPublisher]
+
+	---
+	Version 2 kept each collection as one list in one record; each is now a
+	map keyed by its id, so a handler reads and writes only the entries it
+	touches.
+	---
+	migrate from 2 (old: OrganisationV2) {
+		members := Map.of(old.members.map((m) => MapEntry { key: m.id, value: m }))
+		tokens := Map.of(old.tokens.map((t) => MapEntry { key: t.id, value: t }))
+		trusted := Map.of(old.trusted.map((p) => MapEntry { key: p.id, value: p }))
+	}
+
+	---
+	Claim the name for `who`, who becomes its owner and first member; `block`
+	reserves the name without publishing (claim-blocking).
+	---
+	on call claim(who: GitHubUser, block: Bool) -> Effect[Claimed] {
+		match owner {
+			Some(o) => if o.id == who.id { AlreadyYours(blocked) } else { Taken },
+			None => {
+				owner := Some(who)
+				let _ <- members.put(who.id, who)
+				blocked := block
+				ClaimedNow
+			},
+		}
+	}
+
+	---
+	The organisation's state, for the export (R5.2): its owner, members, block
+	and trusted publishers. Token digests stay out: tokens are short-lived.
+	---
+	on call snapshot() -> Effect[OrgExport] {
+		let ms <- members.values.collect()
+		let ts <- trusted.values.collect()
+		OrgExport {
+			name: self.name,
+			owner: owner,
+			members: ms,
+			blocked: blocked,
+			trusted: ts,
+		}
+	}
+
+	---
+	Restore the organisation from its export (R5a.2): its owner, members, block
+	and trusted publishers. Only an unclaimed name is restored, so a restore
+	never overwrites; a repeat of the very state is `AlreadyRestored`, so an
+	interrupted restore can be finished. The maps list by key, and an export
+	may hold its members and publishers in any order, so both sides are sorted
+	by id before they are compared.
+	---
+	on call restore(state: OrgExport) -> Effect[Restored] {
+		match owner {
+			Some(o) => {
+				let ms <- members.values.collect()
+				let ts <- trusted.values.collect()
+				if Some(o) == state.owner
+					&& ms.sortBy((m) => m.id) == state.members.sortBy((m) => m.id)
+					&& blocked == state.blocked
+					&& ts.sortBy((p) => p.id) == state.trusted.sortBy((p) => p.id) {
+					AlreadyRestored
+				} else {
+					OtherwiseClaimed
+				}
+			},
+			None => {
+				owner := state.owner
+				blocked := state.blocked
+				let _ <- state.members.traverse((m) => members.put(m.id, m))
+				let _ <- state.trusted.traverse((p) => trusted.put(p.id, p))
+				RestoredNow
+			},
+		}
+	}
+
+	on call setBlocked(who: Principal, block: Bool) -> Effect[Changed] {
+		let Changed.Done = ownerCheck(owner, who) else match {
+			refused => refused,
+		}
+		blocked := block
+		Done
+	}
+
+	on call addMember(who: Principal, member: GitHubUser) -> Effect[Changed] {
+		let Changed.Done = ownerCheck(owner, who) else match {
+			refused => refused,
+		}
+		let _ <- members.put(member.id, member)
+		Done
+	}
+
+	on call removeMember(who: Principal, id: Int) -> Effect[Changed] {
+		let current = owner
+		let Changed.Done = ownerCheck(current, who) else match {
+			refused => refused,
+		}
+		let present <- members.contains(id)
+		if current.map((o) => o.id == id).getOrElse(false) {
+			OwnerStays
+		} else {
+			if !present {
+				NoSuchMember
+			} else {
+				let _ <- members.remove(id)
+				// Their tokens go with them: a token works only while it is listed
+				// here, so unlisting them revokes them all at once.
+				let theirs <- tokens.filter((t) => t.mintedBy == id).collect()
+				let _ <- theirs.traverse((t) => tokens.remove(t.id))
+				Done
+			}
+		}
+	}
+
+	---
+	Record a token a member minted. Its grant is written after this, so a
+	failure between the two leaves a listed token that authorises nothing.
+	---
+	on call issue(who: Principal, info: TokenInfo, now: Int) -> Effect[Changed] {
+		let isMember <- match who {
+			Person(u) => members.contains(u.id),
+			Operator => Effect.pure(false),
+		}
+		let Changed.Done = memberCheck(owner, isMember, who) else match {
+			refused => refused,
+		}
+		// #2381 (R4): lapsed tokens are dropped as new ones are listed, so
+		// short-lived trusted-publishing tokens don't accumulate.
+		let lapsed <- tokens.values.filter((t) => t.expiresAt <= now).collect()
+		let _ <- lapsed.traverse((t) => tokens.remove(t.id))
+		let _ <- tokens.put(info.id, info)
+		Done
+	}
+
+	---
+	Whether `who` may revoke the token `id`: an owner may revoke any, a member
+	the ones they minted. Checked before the grant is revoked.
+	---
+	on call mayRevoke(who: Principal, id: String) -> Effect[Changed] {
+		let current = owner
+		let isMember <- match who {
+			Person(u) => members.contains(u.id),
+			Operator => Effect.pure(false),
+		}
+		let Changed.Done = memberCheck(current, isMember, who) else match {
+			refused => refused,
+		}
+		let listed <- tokens.get(id)
+		let Some(t) = listed else { NoSuchToken }
+		match who {
+			Operator => Done,
+			Person(u) => if t.mintedBy == u.id
+				|| current.map((o) => o.id == u.id).getOrElse(false) {
+				Done
+			} else {
+				NotOwner
+			},
+		}
+	}
+
+	---
+	Drop a revoked token from the list, after its grant was revoked.
+	---
+	on call forget(id: String) -> Effect[()] {
+		let _ <- tokens.remove(id)
+		Effect.pure(())
+	}
+
+	---
+	Register a trusted publisher (R4): owner only. It is listed here before it
+	is indexed by repository, so a half-done registration mints nothing.
+	---
+	on call addTrusted(who: Principal, publisher: TrustedPublisher) -> Effect[Changed] {
+		let Changed.Done = ownerCheck(owner, who) else match {
+			refused => refused,
+		}
+		let _ <- trusted.put(publisher.id, publisher)
+		Done
+	}
+
+	---
+	The trusted publisher `id`, for its owner to remove: un-indexed by
+	repository first, then dropped here with `forgetTrusted`.
+	---
+	on call findTrusted(who: Principal, id: String) -> Effect[Result[TrustedPublisher, Changed]] {
+		let Changed.Done = ownerCheck(owner, who) else match {
+			refused => Err(refused),
+		}
+		let found <- trusted.get(id)
+		match found {
+			Some(p) => Ok(p),
+			None => Err(NoSuchToken),
+		}
+	}
+
+	on call forgetTrusted(id: String) -> Effect[()] {
+		let _ <- trusted.remove(id)
+		Effect.pure(())
+	}
+
+	---
+	The ids of the trusted publishers still listed: an exchange mints only
+	through a listed one.
+	---
+	on call listedTrusted() -> Effect[List[String]] {
+		trusted.keys.collect()
+	}
+
+	on call view(who: Principal) -> Effect[Option[OrgView]] {
+		let isMember <- match who {
+			Person(u) => members.contains(u.id),
+			Operator => Effect.pure(false),
+		}
+		let Changed.Done = memberCheck(owner, isMember, who) else { None }
+		let Some(o) = owner else { None }
+		let ms <- members.values.collect()
+		let ts <- tokens.values.collect()
+		let ps <- trusted.values.collect()
+		Some(OrgView {
+			name: self.name,
+			owner: o,
+			members: ms,
+			blocked: blocked,
+			tokens: ts,
+			trusted: ps,
+		})
+	}
+
+	---
+	What a publish with the token `token` (its digest; `None` for an operator
+	token, which this organisation doesn't list) needs to know: whether the
+	name is blocked, and whether the token is still listed. A token works only
+	while listed, so removing its minter, or revoking it, ends it.
+	---
+	on call status(token: Option[String]) -> Effect[OrgStatus] {
+		let listed <- match token {
+			Some(id) => tokens.contains(id),
+			None => Effect.pure(true),
+		}
+		let current = owner
+		OrgStatus {
+			claimed: current.isSome(),
+			blocked: blocked,
+			listed: listed,
+		}
+	}
+}
+
+---
+An `Organisation` as version 2 stored it, for its `migrate from 2` step.
+---
+type OrganisationV2 = {
+	owner: Option[GitHubUser],
+	members: List[GitHubUser],
+	blocked: Bool,
+	tokens: List[TokenInfo],
+	trusted: List[TrustedPublisher],
+}
+
+---
+Whether `who` owns the organisation (an operator acts as owner).
+---
+fn ownerCheck(owner: Option[GitHubUser], who: Principal) -> Changed {
+	match owner {
+		None => NoSuchOrg,
+		Some(o) => match who {
+			Operator => Done,
+			Person(u) => if u.id == o.id { Done } else { NotOwner },
+		},
+	}
+}
+
+---
+Whether `who` is a member (an operator acts as owner, so as a member too).
+---
+fn memberCheck(owner: Option[GitHubUser], isMember: Bool, who: Principal) -> Changed {
+	match owner {
+		None => NoSuchOrg,
+		Some(_) => match who {
+			Operator => Done,
+			Person(_) => if isMember { Done } else { NotMember },
+		},
+	}
+}

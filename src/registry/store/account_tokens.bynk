@@ -1,0 +1,317 @@
+// Account tokens and publish tokens (first-party registry R3, #2363): the
+// `Session` and `PublishToken` agents, and `Accounts`, which signs people in,
+// says who a request is, and mints and revokes publish tokens.
+context registry.store
+
+consumes bynk { Secrets, Random, Clock }
+consumes bynk.crypto { Crypto, Digest }
+
+---
+A publish token as its organisation lists it. `id` is the token's sha256 (hex):
+never the token itself, which is shown once and not kept.
+---
+type TokenInfo = {
+	id: String,
+	can: List[String],
+	expiresAt: Int,
+	note: String,
+	mintedBy: Int,
+}
+
+---
+What a publish token may do, as the publish path checks it: one organisation,
+some of `publish`/`yank`, until `expiresAt`, unless revoked.
+---
+type Grant = {
+	org: String,
+	can: List[String],
+	expiresAt: Instant,
+	revoked: Bool,
+}
+
+---
+A `Grant` as version 1 stored it, with `expiresAt` in epoch milliseconds.
+---
+type GrantV1 = {
+	org: String,
+	can: List[String],
+	expiresAt: Int,
+	revoked: Bool,
+}
+
+---
+A `PublishToken` as version 1 stored it, for its `migrate from 1` step.
+---
+type PublishTokenV1 = {
+	grant: Option[GrantV1],
+}
+
+---
+A `Session` as version 1 stored it, for its `migrate from 1` step.
+---
+type SessionV1 = {
+	user: Option[GitHubUser],
+	expiresAt: Int,
+}
+
+---
+A publish token checked at publish time.
+---
+type TokenCheck = enum { Allowed, NotIssued, Lapsed, Revoked, OtherOrg, CantDo }
+
+---
+One publish token, keyed by the sha256 (hex) of the token: the one lookup a
+publish makes to authorise it.
+---
+agent PublishToken {
+	key digest: String
+
+	store grant: Cell[Option[Grant]] = None
+
+	---
+	Version 1 kept `expiresAt` as epoch milliseconds.
+	---
+	migrate from 1 (old: PublishTokenV1) {
+		grant := old.grant.map((g) => Grant {
+			org: g.org,
+			can: g.can,
+			expiresAt: Instant.fromEpochMillis(g.expiresAt),
+			revoked: g.revoked,
+		})
+	}
+
+	on call set(g: Grant) -> Effect[()] {
+		grant := Some(g)
+		Effect.pure(())
+	}
+
+	---
+	Revoke the token. Revoked before its organisation forgets it, so a failure
+	in between leaves a dead token still listed, never a live one unlisted.
+	---
+	on call revoke() -> Effect[()] {
+		let _ <- grant.update((current: Option[Grant]) => current.map((g: Grant) => Grant {
+			...g,
+			revoked: true,
+		}))
+		Effect.pure(())
+	}
+
+	on call check(org: String, can: String, now: Instant) -> Effect[TokenCheck] {
+		match grant {
+			None => NotIssued,
+			Some(g) => if g.revoked {
+				Revoked
+			} else {
+				if now >= g.expiresAt {
+					Lapsed
+				} else {
+					if g.org != org {
+						OtherOrg
+					} else {
+						if !g.can.any((c) => c == can) { CantDo } else { Allowed }
+					}
+				}
+			},
+		}
+	}
+}
+
+---
+A signed-in session, keyed by the sha256 (hex) of its account token.
+---
+agent Session {
+	key digest: String
+
+	store user: Cell[Option[GitHubUser]] = None
+	store expiresAt: Cell[Option[Instant]] = None
+
+	---
+	Version 1 kept `expiresAt` as epoch milliseconds, `0` with no session.
+	---
+	migrate from 1 (old: SessionV1) {
+		expiresAt := if old.user.isSome() {
+			Some(Instant.fromEpochMillis(old.expiresAt))
+		} else {
+			None
+		}
+	}
+
+	on call start(u: GitHubUser, until: Instant) -> Effect[()] {
+		user := Some(u)
+		expiresAt := Some(until)
+		Effect.pure(())
+	}
+
+	on call who(now: Instant) -> Effect[Option[GitHubUser]] {
+		let until = expiresAt
+		if until.map((t) => now < t).getOrElse(false) { user } else { None }
+	}
+
+	on call end() -> Effect[()] {
+		user := None
+		expiresAt := None
+		Effect.pure(())
+	}
+}
+
+---
+Who an account request comes from: the session its account token
+(`bynka_…`) names, or an operator token with `operate`.
+---
+capability Accounts {
+	fn principal(token: Option[String]) -> Effect[Option[Principal]]
+	---
+	Mint a session for `user`: the account token, shown once.
+	---
+	fn signIn(user: GitHubUser) -> Effect[SignedIn]
+	fn signOut(token: Option[String]) -> Effect[()]
+	---
+	Mint a publish token for `org`, as `who`, lasting `lasts`:
+	the token (shown once) and how it is listed, or why it was refused.
+	---
+	fn mint(
+		who: Principal,
+		org: String,
+		can: List[String],
+		lasts: Duration,
+		note: String
+	) -> Effect[Result[Minted, Changed]]
+	fn revoke(who: Principal, org: String, id: String) -> Effect[Changed]
+}
+
+---
+A new session: the account token, shown once, and when it lapses.
+---
+type SignedIn = {
+	token: String,
+	login: String,
+	expiresAt: Int,
+}
+
+---
+A new publish token: the token, shown once, and how it is listed.
+---
+type Minted = {
+	token: String,
+	info: TokenInfo,
+}
+
+---
+A day, in milliseconds.
+---
+const Day: Duration = 1.day
+
+---
+A session lasts 30 days.
+---
+const SessionLasts: Duration = 30.days
+
+provides Accounts = AgentAccounts given Secrets, Random, Clock, Crypto {
+	fn principal(token: Option[String]) -> Effect[Option[Principal]] {
+		match token {
+			None => Effect.pure(None),
+			Some(t) => {
+				let digest <- Crypto.digest(Sha256, Bytes.fromUtf8(t))
+				let hex = digest.toHex()
+				if t.startsWith("bynka_") {
+					let now <- Clock.now()
+					let found <- Session(hex).who(now)
+					Effect.pure(found.map((u) => Person(u)))
+				} else {
+					let table <- Secrets.get("REGISTRY_TOKENS")
+					let entries: List[OperatorToken] = match table {
+						Some(text) => match Json.decode[List[OperatorToken]](text.reveal()) {
+							Ok(es) => es,
+							Err(_) => [],
+						},
+						None => [],
+					}
+					let operate = entries.any((e) => e.sha256 == hex
+						&& e.can.any((c) => c == "operate"))
+					Effect.pure(if operate { Some(Operator) } else { None })
+				}
+			},
+		}
+	}
+
+	fn signIn(user: GitHubUser) -> Effect[SignedIn] {
+		let raw <- Random.bytes(32)
+		let token = "bynka_".concat(raw.toHex())
+		let digest <- Crypto.digest(Sha256, Bytes.fromUtf8(token))
+		let now <- Clock.now()
+		let until = now + SessionLasts
+		let _ <- Session(digest.toHex()).start(user, until)
+		Effect.pure(SignedIn { token: token, login: user.login, expiresAt: until.toEpochMillis() })
+	}
+
+	fn signOut(token: Option[String]) -> Effect[()] {
+		match token {
+			None => Effect.pure(()),
+			Some(t) => {
+				let digest <- Crypto.digest(Sha256, Bytes.fromUtf8(t))
+				Session(digest.toHex()).end()
+			},
+		}
+	}
+
+	fn mint(
+		who: Principal,
+		org: String,
+		can: List[String],
+		lasts: Duration,
+		note: String
+	) -> Effect[Result[Minted, Changed]] {
+		let raw <- Random.bytes(32)
+		let token = "bynk_".concat(raw.toHex())
+		let digest <- Crypto.digest(Sha256, Bytes.fromUtf8(token))
+		let id = digest.toHex()
+		let now <- Clock.now()
+		let until = now + lasts
+		let minter = match who {
+			Person(u) => u.id,
+			Operator => 0,
+		}
+		let info = TokenInfo {
+			id: id,
+			can: can,
+			expiresAt: until.toEpochMillis(),
+			note: note,
+			mintedBy: minter,
+		}
+		let recorded <- Organisation(org).issue(who, info, now.toEpochMillis())
+		match recorded {
+			Done => {
+				let _ <- PublishToken(id).set(Grant {
+					org: org,
+					can: can,
+					expiresAt: until,
+					revoked: false,
+				})
+				Effect.pure(Ok(Minted { token: token, info: info }))
+			},
+			refused => Effect.pure(Err(refused)),
+		}
+	}
+
+	fn revoke(who: Principal, org: String, id: String) -> Effect[Changed] {
+		let may <- Organisation(org).mayRevoke(who, id)
+		match may {
+			Done => {
+				let _ <- PublishToken(id).revoke()
+				let _ <- Organisation(org).forget(id)
+				Effect.pure(Done)
+			},
+			refused => Effect.pure(refused),
+		}
+	}
+}
+
+---
+An operator token's entry in `REGISTRY_TOKENS`, as the account API reads it:
+only the digest and the capabilities matter here.
+---
+type OperatorToken = {
+	sha256: String,
+	can: List[String],
+}

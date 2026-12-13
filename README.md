@@ -55,7 +55,10 @@ service is seen there before it is released.
 | `src/registry/store/publication.bynk` | The publication rule: every registry dependency of an upload resolves here |
 | `src/registry/ranges.bynk` | `commons registry.ranges`: whether a dependency's range admits a version, as Cargo reads ranges |
 | `src/registry/store/trusted.bynk` | Trusted publishing: the `Workload` actor (GitHub Actions OIDC), trusted publishers, and the exchange |
-| `src/registry/store/accounts.bynk` | Accounts: the `account` service, GitHub's device flow, and the `Organisation`, `PublishToken` and `Session` agents |
+| `src/registry/store/accounts.bynk` | The account API: the `account` service and its requests and answers |
+| `src/registry/store/organisations.bynk` | Organisations: `GitHubUser`, `Principal`, and the `Organisation` agent that decides claims, members and blocks |
+| `src/registry/store/account_tokens.bynk` | Account and publish tokens: the `Session` and `PublishToken` agents, and `Accounts`, which signs people in and mints and revokes publish tokens |
+| `src/registry/store/github.bynk` | GitHub: the device flow, the user and repository lookups, and `Claimants` |
 | `src/registry/store/problems.bynk` | The refusals every service shares: the protocol's `{"error", "message"}` body, and the answers for a refused token, a missing session or organisation, a refused change and GitHub failing |
 | `src/registry/store/operator.bynk` | The operator routes: the takedown, its `Takedowns` log, and restoring an organisation |
 | `src/registry/admission.bynk` | `adapter registry.admission`: the shared rules (`bynk-registry-core`) as a wasm module |
