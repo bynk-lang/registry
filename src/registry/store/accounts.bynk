@@ -712,13 +712,18 @@ service account from http {
 	}
 
 	@rateLimit(AccountLimit, key: clientIp)
+	@cache(noStore: true)
 	on GET("/_/account/orgs/:org") (org: String, headers: RequestHeaders)
 		-> Effect[HttpResult[OrgView]]
-		by v: Visitor
+		by who: Web | Visitor
 		given Accounts
 	{
-		let who <- Accounts.principal(headers.bearer())
-		let Some(p) = who else { signInFirst[OrgView]() }
+		let web: Option[Int] = match who {
+			Web(w) => Int.parse(w),
+			Visitor => None,
+		}
+		let caller <- Accounts.principalOrWeb(headers.bearer(), web)
+		let Some(p) = caller else { signInFirst[OrgView]() }
 		let seen <- Organisation(org).view(p)
 		let Some(view) = seen else { noSuchOrg[OrgView](org) }
 		Ok(view)

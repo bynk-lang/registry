@@ -556,7 +556,7 @@ curl -X POST https://<registry>/_/account/orgs/acme/tokens -H "authorization: Be
 | `GET /_/account/me` | the session | who is signed in: `{"id", "login", "expiresAt"}` (`expiresAt` in epoch milliseconds, as at sign-in; for a web session it is the end of the 30-day cap, the latest it can last). `401` for no credential, a malformed or unknown token, a lapsed or signed-out session and an operator token: it is about people, and doesn't say what kind of credential it was given. Never echoes either; `no-store` |
 | `POST /_/account/orgs/<org>` `{"block", "owner"?}` | a person (an account token or a web session), for their own GitHub login's name only (any other name is `403 claims_closed`); an operator, for someone (`owner`) | claim a free name; `block: true` holds it without publishing. A person's claim is bound to their GitHub account (see above): `201` with `github`, or `400 unmappable`, `403 reserved`, `409 taken`, `409 already_bound`, `409 github_changed`, `502 github`. An operator's is unbound |
 | `GET /_/account/orgs` | the session | the organisations the person owns or belongs to: `[{"name", "role": "owner" \| "member", "blocked"}]`, by name. An operator token, as no credential, is `401`; `no-store` |
-| `GET /_/account/orgs/<org>` | members | the owner, members, whether it is blocked, its tokens (never the tokens themselves), its trusted publishers, and `github`: what the name is bound to, if anything |
+| `GET /_/account/orgs/<org>` | members (token or web session) | the owner, members, whether it is blocked, its tokens (never the tokens themselves), its trusted publishers, and `github`: what the name is bound to, if anything; `no-store` |
 | `PUT /_/account/orgs/<org>/blocked` `{"blocked"}` | the owner (token or web session) | block or unblock; the catalogue's document follows on the next read (see "Catalogue") |
 | `PUT /_/account/orgs/<org>/members/<login>` | the owner (token or web session) | add a member (stored by GitHub's numeric id) |
 | `DELETE /_/account/orgs/<org>/members/<id>` | the owner (token or web session) | remove a member (the owner stays) |
@@ -612,16 +612,16 @@ its 30-day `bynka_…` token are unchanged for the CLI.
   accepted. "Sign out everywhere" (`DELETE /_/account/sessions`) ends them all
   (web sessions only: see the table).
 - **A cookie is for people, and for these routes.** `GET /_/account/me`,
-  `GET /_/account/orgs`, `POST /_/account/session/renew`, `DELETE
-  /_/account/session` and `DELETE /_/account/sessions` read it, and so do the
+  `GET /_/account/orgs`, `GET /_/account/orgs/<org>`, `POST
+  /_/account/session/renew`, `DELETE /_/account/session` and `DELETE
+  /_/account/sessions` read it, and so do the
   routes where a person changes something: claim, `blocked`, members, publish
   tokens, and trusted publishers (register and delete). On those, a cookie acts
   as its person exactly as that person's account token would: a person's claim is
   still only their own login's name (any other is `403 claims_closed`, whatever
   the credential), and naming an `owner` is an operator's act, which a cookie
   never is. Every other route, the publish API and its yank, the trusted-publishing
-  exchange, the operator and status routes, the public reads and `GET
-  /_/account/orgs/<org>`, declares no cookie, so a cookie there is never read and
+  exchange, the operator and status routes and the public reads declare no cookie, so a cookie there is never read and
   the request is answered as if it had none (`401` where a credential is needed).
   `scripts/check-cookie-routes.sh` holds the list by route, and CI fails when a
   route outside it gains a cookie arm (`scripts/test-check-cookie-routes.sh`

@@ -454,9 +454,8 @@ expect 204 "a bearer sign-out from an unlisted origin" DELETE /_/account/session
 echo "check-web-signin: the device flow and its bearer sign-out are unchanged"
 
 # 9. A cookie reaches no route outside the list (#35, slice 3): the publish API,
-# its yank, the trusted exchange, the operator and status routes, and the read of
-# one organisation are `401` and change nothing. (The routes the cookie *does*
-# take are 10 to 13; scripts/check-cookie-routes.sh holds the list in the source.)
+# its yank, the trusted exchange and the operator and status routes are `401` and
+# change nothing. (The routes the cookie *does* take are 10 to 13; scripts/check-cookie-routes.sh holds the list in the source.)
 signed_in
 good="$session"
 sub="$(field "$(as_cookie "$good" GET /_/account/me >/dev/null; cat "$work/b")" id)"
@@ -470,8 +469,7 @@ for line in \
   "POST /_/operator/catalogue/backfill application/json {\"phase\":\"\",\"cursor\":\"\",\"offset\":0,\"failures\":0}" \
   "POST /_/operator/withdraw/acme/probe/0.0.1 application/json {\"reason\":\"x\"}" \
   "GET /_/operator/takedowns application/json" \
-  "POST /_/operator/memberships/rebuild application/json {\"offset\":0}" \
-  "GET /_/account/orgs/$login application/json"; do
+  "POST /_/operator/memberships/rebuild application/json {\"offset\":0}"; do
   set -- $line
   data='{}'
   [[ $# -ge 4 ]] && data="$4"
@@ -493,7 +491,7 @@ done
 expect 404 "the person's organisation, after the cookie's attempts" GET "/_/account/orgs/$login" -H "authorization: Bearer $operator"
 expect 200 "the cookie's organisations, still none" GET /_/account/orgs -H "cookie: __Host-session=$good"
 [[ "$(cat "$work/b")" == "[]" ]] || fail "the cookie's attempts left an organisation: $(cat "$work/b")"
-echo "check-web-signin: a cookie on the publish API and yank, the trusted exchange, the operator routes and the read of one organisation is 401, a status route answers as it does without one, and nothing changed"
+echo "check-web-signin: a cookie on the publish API and yank, the trusted exchange, and the operator routes is 401, a status route answers as it does without one, and nothing changed"
 
 # A device-flow account token for a person (`device_token <login>`): the next
 # authorisation signs in the next of three, so ask until it is the one wanted.
@@ -676,6 +674,61 @@ got="$(as_cookie "$cookie" POST "/_/account/orgs/other-$org" -H "origin: $listed
 expect 200 "the cookie, after the precedence cases" GET /_/account/me -H "cookie: __Host-session=$cookie"
 echo "check-web-signin: a bearer decides on the state-changing routes: another person's acts, an invalid one is 401 beside a good cookie, an operator token stays the operator"
 
+# 10g. The read of one organisation takes the cookie (#77): a member reads it as
+# their bearer would, a non-member is refused as their bearer is, a bearer
+# decides, an operator token stays the operator, nothing is cacheable.
+detail="/_/account/orgs/$org"
+next_ip
+expect 200 "the detail, by the owner's bearer" GET "$detail" -H "authorization: Bearer $owner_token"
+bearer_detail="$(cat "$work/b")"
+next_ip
+expect 200 "the detail, by the owner's cookie" GET "$detail" -H "cookie: __Host-session=$cookie"
+no_store "the detail with a cookie"
+no_set_cookie "the detail with a cookie"
+[[ "$(cat "$work/b")" == "$bearer_detail" ]] || fail "the cookie's detail differs from the bearer's: $(cat "$work/b")"
+body_has_no "the detail with a cookie" "$cookie" "$minted" "$web_key"
+# A member who isn't the owner reads it by cookie, too.
+next_ip
+expect 200 "a member added by the owner" PUT "/_/account/orgs/$org/members/$other_login" -H "authorization: Bearer $owner_token"
+next_ip
+expect 200 "the detail, by a member's cookie" GET "$detail" -H "cookie: __Host-session=$other_cookie"
+next_ip
+expect 200 "the member removed again" DELETE "/_/account/orgs/$org/members/$other_id" -H "authorization: Bearer $owner_token"
+# A non-member is refused by cookie exactly as by bearer, and nothing leaks.
+next_ip
+bearer_status="$(req GET "$detail" -H "authorization: Bearer $other_token")"; bearer_refusal="$(cat "$work/b")"
+next_ip
+cookie_status="$(as_cookie "$other_cookie" GET "$detail")"
+[[ "$bearer_status" != 200 && "$cookie_status" == "$bearer_status" && "$(cat "$work/b")" == "$bearer_refusal" ]] || fail "a non-member by cookie answered $cookie_status '$(cat "$work/b")', by bearer $bearer_status '$bearer_refusal'"
+no_store "the detail refused to a non-member's cookie"
+body_has_no "the detail refused to a non-member's cookie" "$other_login" "$login" "conformance-fixture"
+# An organisation that doesn't exist is the same refusal as one the person isn't in.
+next_ip
+[[ "$(as_cookie "$cookie" GET "/_/account/orgs/nobody-$org")" == "$bearer_status" ]] || fail "a missing organisation by cookie wasn't the refusal a non-member gets"
+# No credential is 401, and answers nothing of the organisation.
+next_ip
+expect 401 "the detail with nothing" GET "$detail"
+body_has_no "the detail with nothing" "$login" "conformance-fixture"
+# A bearer decides: invalid, publish and malformed bearers beside a good cookie are 401.
+for bad in "bynka_00ff" "bynk_$(python3 -c 'import secrets; print(secrets.token_hex(32))')" "not-a-token"; do
+  next_ip
+  got="$(as_cookie "$cookie" GET "$detail" -H "authorization: Bearer $bad")"
+  [[ "$got" == 401 ]] || fail "the detail with the bearer '$bad' beside a good cookie answered $got, not 401: $(cat "$work/b")"
+  body_has_no "the detail with a bad bearer" "$login" "conformance-fixture"
+done
+# Another person's bearer beside the owner's cookie is that person: refused, not the owner's view.
+next_ip
+got="$(as_cookie "$cookie" GET "$detail" -H "authorization: Bearer $other_token")"
+[[ "$got" == "$bearer_status" && "$(cat "$work/b")" == "$bearer_refusal" ]] || fail "another person's bearer beside the owner's cookie answered $got: $(cat "$work/b")"
+# An operator token stays the operator: it reads any organisation, with or without a cookie beside it.
+next_ip
+expect 200 "the detail, by the operator" GET "$detail" -H "authorization: Bearer $operator"
+next_ip
+expect 200 "the detail, by the operator with a cookie beside it" GET "$detail" -H "authorization: Bearer $operator" -H "cookie: __Host-session=$other_cookie"
+[[ "$(cat "$work/b")" == "$bearer_detail" ]] || fail "the operator's view beside a non-member's cookie wasn't the operator's"
+[[ "$(org_state)" == "$before" ]] || fail "a read changed the organisation"
+echo "check-web-signin: the detail of an organisation by cookie: a member reads what their bearer reads, a non-member (or a missing name) gets the bearer's refusal, an invalid bearer beside a cookie is 401, an operator stays the operator, no credential is 401, and nothing is cacheable"
+
 # 11. Sign out everywhere: every web session of the person ends; their device-flow
 # account token doesn't; another person's web session doesn't.
 second="$(web_cookie "$login")"
@@ -761,11 +814,15 @@ for bad in "" "   " "$short" "not base64url!" "${web_key}="; do
   got="$(as_cookie "$signed" GET /_/account/me)"
   # The seam faults on a bad key (and logs which), rather than let a cookie through.
   [[ "$got" == 500 ]] || fail "a cookie under WEB_SESSION_KEY='$bad' answered $got, not the seam's 500"
-  # Whatever the status, a bad key never yields a signed-in answer: not on /me, not on /orgs.
+  # Whatever the status, a bad key never yields a signed-in answer: not on /me, /orgs or an organisation's detail.
   next_ip
   got="$(as_cookie "$signed" GET /_/account/orgs)"
   [[ "$got" == 500 ]] || fail "orgs with a cookie under WEB_SESSION_KEY='$bad' answered $got, not the seam's 500"
   body_has_no "orgs under a bad WEB_SESSION_KEY" '"name"' '"role"' "$web_key"
+  next_ip
+  got="$(as_cookie "$signed" GET "/_/account/orgs/$org")"
+  [[ "$got" == 500 ]] || fail "an organisation's detail with a cookie under WEB_SESSION_KEY='$bad' answered $got, not the seam's 500"
+  body_has_no "an organisation's detail under a bad WEB_SESSION_KEY" '"owner"' '"members"' "$web_key"
   no_set_cookie "a cookie under a bad WEB_SESSION_KEY"
   body_has_no "a cookie under a bad WEB_SESSION_KEY" "$web_key"
   # The bearer routes don't depend on it.

@@ -25,6 +25,7 @@ ALLOWED = {
     # The person's reads, renewal and sign-out (slice 2).
     ("GET", "/_/account/me"): {"Web"},
     ("GET", "/_/account/orgs"): {"Web"},
+    ("GET", "/_/account/orgs/:org"): {"Web"},
     ("POST", "/_/account/session/renew"): {"Web"},
     ("DELETE", "/_/account/session"): {"Web"},
     # The sign-in: the start reads a session only to skip GitHub when there is

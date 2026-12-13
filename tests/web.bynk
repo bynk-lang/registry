@@ -1115,6 +1115,109 @@ suite registry.store {
 		expect claim is RawError(400, _, _)
 	}
 
+	// -- the detail of one organisation ------------------------------------------
+
+	case "a cookie reads the detail of an organisation its person belongs to, as a bearer would, and a non-member is refused as by a bearer" {
+		stub Secrets.get(_) returns None
+		let t0 <- Clock.now()
+		let _ <- WebAccount(7).signIn("ann", t0)
+		let _ <- WebAccount(8).signIn("bob", t0)
+		let _ <- Organisation("acme").claim(ownerAnn(), false, None)
+		let annIn <- Accounts.signIn(GitHubUser { id: 7, login: "ann" })
+		let ann = RequestHeaders.of(["Authorization: Bearer ".concat(annIn.token)])
+		let byBearer <- account.GET("/_/account/orgs/:org", "acme", ann) by Visitor
+		let byCookie <- account.GET(
+			"/_/account/orgs/:org",
+			"acme",
+			RequestHeaders.empty()
+		) by Web("7")
+		expect byCookie is Ok(v) && v.name == "acme" && v.blocked == false
+		expect byCookie == byBearer
+		// Bob is no member: his cookie and his bearer meet the same refusal.
+		let bobIn <- Accounts.signIn(GitHubUser { id: 8, login: "bob" })
+		let bob = RequestHeaders.of(["Authorization: Bearer ".concat(bobIn.token)])
+		let bobBearer <- account.GET("/_/account/orgs/:org", "acme", bob) by Visitor
+		let bobCookie <- account.GET(
+			"/_/account/orgs/:org",
+			"acme",
+			RequestHeaders.empty()
+		) by Web("8")
+		expect bobCookie is RawError(404, _, _)
+		expect bobCookie == bobBearer
+		// A name that doesn't exist is the same refusal.
+		let missing <- account.GET(
+			"/_/account/orgs/:org",
+			"nowhere",
+			RequestHeaders.empty()
+		) by Web("7")
+		expect missing is RawError(404, _, _)
+	}
+
+	case "a member who isn't the owner reads the detail by cookie" {
+		stub Secrets.get(_) returns None
+		let t0 <- Clock.now()
+		let _ <- WebAccount(8).signIn("bob", t0)
+		let _ <- Organisation("acme").claim(ownerAnn(), false, None)
+		let _ <- Organisation("acme").addMember(Person(ownerAnn()), GitHubUser {
+			id: 8,
+			login: "bob",
+		})
+		let seen <- account.GET("/_/account/orgs/:org", "acme", RequestHeaders.empty()) by Web("8")
+		expect seen is Ok(v) && v.name == "acme"
+	}
+
+	case "the detail is 401 with no credential, a cookie with no live sign-in, or a capped one" {
+		stub Secrets.get(_) returns None
+		let t0 <- Clock.now()
+		let _ <- WebAccount(7).signIn("ann", t0)
+		let _ <- Organisation("acme").claim(ownerAnn(), false, None)
+		let nobody <- account.GET("/_/account/orgs/:org", "acme", RequestHeaders.empty()) by Visitor
+		let unknown <- account.GET(
+			"/_/account/orgs/:org",
+			"acme",
+			RequestHeaders.empty()
+		) by Web("9")
+		expect nobody is RawError(401, _, _)
+		expect unknown is RawError(401, _, _)
+		advance Clock by 30.days
+		let capped <- account.GET(
+			"/_/account/orgs/:org",
+			"acme",
+			RequestHeaders.empty()
+		) by Web("7")
+		expect capped is RawError(401, _, _)
+	}
+
+	case "a bearer decides on the detail: an invalid or publish bearer is 401 beside a valid cookie, another person's bearer is that person, and an operator stays the operator" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"bf044edd3bd826f36317a968e1a05c711df05d28cd49f31bd3583068fdc0c6ea\",\"organisations\":[],\"can\":[\"operate\"]}]"))
+		stub Secrets.get(_) returns None
+		let t0 <- Clock.now()
+		let _ <- WebAccount(7).signIn("ann", t0)
+		let _ <- Organisation("acme").claim(ownerAnn(), false, None)
+		let bogus = RequestHeaders.of(["Authorization: Bearer bynka_00ff"])
+		let invalid <- account.GET("/_/account/orgs/:org", "acme", bogus) by Web("7")
+		expect invalid is RawError(401, _, _)
+		let publish = RequestHeaders.of(["Authorization: Bearer bynk_00ff"])
+		let notAccount <- account.GET("/_/account/orgs/:org", "acme", publish) by Web("7")
+		expect notAccount is RawError(401, _, _)
+		let bobIn <- Accounts.signIn(GitHubUser { id: 8, login: "bob" })
+		let bob = RequestHeaders.of(["Authorization: Bearer ".concat(bobIn.token)])
+		let asBob <- account.GET("/_/account/orgs/:org", "acme", bob) by Web("7")
+		expect asBob is RawError(404, _, _)
+		// The operator reads any organisation, with or without a cookie beside it.
+		let operator = RequestHeaders.of(["Authorization: Bearer bynk_operator-test"])
+		let asOperator <- account.GET("/_/account/orgs/:org", "acme", operator) by Web("8")
+		expect asOperator is Ok(v) && v.name == "acme"
+		// And a cookie alone is never the operator: Bob's, a non-member's, sees nothing.
+		let _ <- WebAccount(8).signIn("bob", t0)
+		let cookieOnly <- account.GET(
+			"/_/account/orgs/:org",
+			"acme",
+			RequestHeaders.empty()
+		) by Web("8")
+		expect cookieOnly is RawError(404, _, _)
+	}
+
 	// -- sign out everywhere ------------------------------------------------------
 
 	case "sign out everywhere ends every web session of the person, and no other person's or device-flow token" {
