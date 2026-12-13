@@ -70,6 +70,7 @@ service is seen there before it is released.
 | `scripts/check-no-registry-deps.py` | E5: no registry dependencies |
 | `.github/workflows/ci.yml` | CI: the checks below, on the pinned release; `CI green` is the required check |
 | `src/registry/paths.bynk` | `commons registry.paths`: the object keys, and the name rules that guard them |
+| `review/` | Dated snapshots written for the maintainer (for example an issue triage). Their line references go stale, and they are not the specification |
 | `tests/` | Unit tests: the key rules, and the read paths against a stubbed bucket |
 | `seed/seed.sh` | Upload a `bynk registry` directory into the bucket |
 | `scripts/check-read-path.sh` | The read path end to end, and its caching headers, as CI runs it |
