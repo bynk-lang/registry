@@ -32,11 +32,6 @@ nothing and `GET /_/status/catalogue` says so.
 const CatalogueCeiling: Int = 1000
 
 ---
-The row count at which the registry should see the ceiling coming.
----
-const CatalogueAlarm: Int = 800
-
----
 One package's catalogue row, stored under `_/catalogue/<org>/<package>`. It
 records counts only, so the policy of which packages are listed can change
 without a rewrite (design, section 6). The document's entry for the package is
@@ -521,10 +516,6 @@ agent Catalogue {
 		let second <- if first == Lost { Assembler.attempt() } else { Effect.pure(first) }
 		if second == Lost { Assembler.attempt() } else { Effect.pure(second) }
 	}
-
-	on call status() -> Effect[CatalogueStatus] given Assembler {
-		Assembler.status()
-	}
 }
 
 ---
@@ -558,8 +549,12 @@ document was built from the rows as they stand now; `rows` approaching
 `ceiling` is the warning that the document will need paging.
 ---
 service catalogueStatus from http {
-	on GET("/_/status/catalogue") () -> Effect[HttpResult[CatalogueStatus]] by v: Visitor {
-		let s <- Catalogue(CatalogueKey).status()
+	on GET("/_/status/catalogue") ()
+		-> Effect[HttpResult[CatalogueStatus]]
+		by v: Visitor
+		given Assembler
+	{
+		let s <- Assembler.status()
 		Ok(s)
 	}
 }

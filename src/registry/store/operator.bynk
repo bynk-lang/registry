@@ -5,7 +5,7 @@
 context registry.store
 
 uses registry.paths
-consumes bynk { Secrets, Clock, CallOutcome }
+consumes bynk { Secrets, Clock, CallOutcome, Logger }
 consumes bynk.crypto { Crypto, Digest }
 consumes registry.admission { Line }
 
@@ -705,7 +705,7 @@ service operator from http {
 	on POST("/_/operator/catalogue/backfill") (body: BackfillPosition, headers: RequestHeaders)
 		-> Effect[HttpResult[BackfillAnswer]]
 		by v: Visitor
-		given Operators, Store
+		given Operators, Store, Logger
 	{
 		let who <- Operators.check(headers.bearer(), "operate")
 		match who {
@@ -730,13 +730,26 @@ service operator from http {
 					})
 					let indexes = page.keys.map((o) => o.key).filter((k) => isIndexKey(k))
 					let batch = indexes.skip(body.offset).take(BackfillPackages)
-					let failed <- batch.traverse((k) => {
-						let done <- PackageIndex(k).refresh.outcome()
-						Effect.pure(match done {
-							Handled(RowRefreshed) => 0,
-							_ => 1,
-						})
-					})
+					let failed <- batch.traverse(
+						(k) => {
+							let done <- PackageIndex(k).refresh.outcome()
+							match done {
+								Handled(RowRefreshed) => Effect.pure(0),
+								Handled(RefreshUnreadable(why)) => {
+									let _ <- Logger.warn(
+										"catalogue backfill: `\(k)` isn't refreshed: \(why)"
+									)
+									Effect.pure(1)
+								},
+								_ => {
+									let _ <- Logger.warn(
+										"catalogue backfill: the row write of `\(k)` faulted or its agent was busy"
+									)
+									Effect.pure(1)
+								},
+							}
+						}
+					)
 					let lost = failed.sum((n) => n)
 					let next = afterPackages(
 						body.cursor,

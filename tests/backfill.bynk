@@ -9,8 +9,7 @@ suite registry.store {
 	// on a tree an older build published.
 
 	case "a backfill needs an operator token that can operate, and refuses a bad position before touching anything" {
-		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"withdraw\"]}]"))
-		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"037aeaeaf4bbf26ddabe7256a8294dc52da48d575a1247b5c2598c47de7aebab\",\"organisations\":[],\"can\":[\"withdraw\"]}]"))
 		let start = BackfillPosition {
 			phase: "packages",
 			cursor: "",
@@ -34,15 +33,14 @@ suite registry.store {
 			start,
 			RequestHeaders.of(["Authorization: Bearer nope"])
 		) by Visitor
-		expect stranger is RawError(403, _, _) || stranger is RawError(401, _, _)
+		expect stranger is RawError(401, _, _)
 		// Nothing was written by any refusal.
 		expect Store.put called 0 times
 		expect Store.putWith called 0 times
 	}
 
 	case "a bad position is 400, and writes nothing" {
-		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"operate\"]}]"))
-		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"037aeaeaf4bbf26ddabe7256a8294dc52da48d575a1247b5c2598c47de7aebab\",\"organisations\":[],\"can\":[\"operate\"]}]"))
 		let headers = RequestHeaders.of(["Authorization: Bearer op"])
 		let phase <- operator.POST(
 			"/_/operator/catalogue/backfill",
@@ -81,8 +79,7 @@ suite registry.store {
 	}
 
 	case "a backfill rebuilds the rows of seeded packages and the markers of blocked organisations, marks ready, and assembles" {
-		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"operate\"]}]"))
-		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"037aeaeaf4bbf26ddabe7256a8294dc52da48d575a1247b5c2598c47de7aebab\",\"organisations\":[],\"can\":[\"operate\"]}]"))
 		let sample = (name: String, version: String, yanked: Bool) => Line {
 			name: name,
 			version: version,
@@ -240,8 +237,7 @@ suite registry.store {
 	}
 
 	case "a failed write is counted, and the catalogue is not marked ready" {
-		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"operate\"]}]"))
-		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"037aeaeaf4bbf26ddabe7256a8294dc52da48d575a1247b5c2598c47de7aebab\",\"organisations\":[],\"can\":[\"operate\"]}]"))
 		stub PackageIndex.refresh() faulted
 		let _ <- Store.put(
 			"acme/money",
@@ -279,8 +275,7 @@ suite registry.store {
 	}
 
 	case "a package whose index can't be read is a failure, not a row" {
-		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"operate\"]}]"))
-		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"037aeaeaf4bbf26ddabe7256a8294dc52da48d575a1247b5c2598c47de7aebab\",\"organisations\":[],\"can\":[\"operate\"]}]"))
 		let _ <- Store.put("acme/money", Bytes.fromUtf8("not json\n"))
 		let packages <- operator.POST(
 			"/_/operator/catalogue/backfill",

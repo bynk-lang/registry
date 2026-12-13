@@ -259,15 +259,18 @@ organisation's blocked marker (`_/catalogue/_blocked/<org>`) from its state
 (100 a call). The last call writes `_/catalogue/_ready` and assembles the
 document, but **only if no write failed anywhere in the run** (`failures` is
 carried in `next`): `ready` is `false` otherwise, and the catalogue stays `404`
-until a run finishes clean. It shares the account and operator limit (60 a
+until a run finishes clean. A package whose row couldn't be written is named in
+the service's log (`catalogue backfill: …`), with the reason: a corrupt index
+file fails on every run, so repair or restore that file, then run the whole
+backfill again from the start (`failures: 0`). It shares the account and operator limit (60 a
 minute per IP).
 
 **Size.** A row is about 120 bytes. A document page holds at most 1,000
 entries, one listing page of the bucket: past it `sync` writes nothing (the
 last document stays) rather than assemble from part. `GET /_/status/catalogue`
 (`{"rows", "ceiling", "generated", "inSync"}`, counts only, `no-store`, one
-list call) shows how near the ceiling the registry is: raise it at 800 rows,
-well before it is hit. Chunked assembly and the `next` pages will replace the
+list call) shows how near the ceiling the registry is: watch `rows` against `ceiling`, and
+plan the paging well before it is hit (the design's alarm is 800 rows). Chunked assembly and the `next` pages will replace the
 ceiling.
 
 ## Publishing
