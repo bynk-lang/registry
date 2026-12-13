@@ -266,17 +266,29 @@ staging holds, for the deploy's purge check (see "Deploying").
 ## Accounts
 
 People sign in with GitHub (the OAuth **device flow**: no password, no
-cookie, no GitHub credential kept), claim organisations, add members, and mint
-the publish tokens `bynk publish` uses. The `bynk` client drives it (R3.1,
+cookie, no GitHub credential kept), add members to the organisations they own,
+and mint the publish tokens `bynk publish` uses. The `bynk` client drives it (R3.1,
 bynk-lang/bynk#2378; see the CLI reference for `bynk login` and `bynk org`):
 
 ```bash
 bynk login --registry <name>                # prints a code to approve at GitHub, then waits
-bynk org claim acme                         # first come; --block holds the name
+bynk org claim acme                         # refused for a person for now (403 claims_closed): the registry's operators claim
 bynk org member add acme <github-login>
 bynk org token mint acme --days 90 --save   # into acme's slot in the credentials file, for bynk publish
 bynk org show acme
 ```
+
+**Claims are operator-only, for now.** Anyone signed in with GitHub could
+otherwise claim any free name, first come, which lets people squat names. Until
+claims are bound to GitHub organisations (a separate design), only a token with
+`operate` may claim: every other principal, a signed-in person included, is
+refused `403 claims_closed` whatever the name, before anything is stored (no
+owner, no membership index entry, no directory entry), with or without `block`.
+An unauthenticated request is still `401`. An operator claims for someone by
+naming their GitHub login (`owner`), who becomes the organisation's owner and
+then manages members, tokens and trusted publishers as before. This is an
+interim, fail-closed gate, and easy to lift. Ask the registry's operators to
+claim a name for you.
 
 The API underneath is JSON, so `curl` drives it too:
 
@@ -286,8 +298,9 @@ curl -X POST https://<registry>/_/account/login
 curl -X POST https://<registry>/_/account/login/poll -H 'content-type: application/json' -d '{"poll":"<poll>"}'
 #   400 authorization_pending — not yet; 429 slow_down — poll less often; 200 — {"token": "bynka_…"}
 
-# Claim an organisation (first come), add a member, mint a publish token.
-curl -X POST https://<registry>/_/account/orgs/acme -H "authorization: Bearer $ACCOUNT" -H 'content-type: application/json' -d '{"block":false}'
+# An operator claims an organisation for its owner (a person's claim is 403 claims_closed);
+# the owner then adds a member and mints a publish token.
+curl -X POST https://<registry>/_/account/orgs/acme -H "authorization: Bearer $OPERATOR" -H 'content-type: application/json' -d '{"block":false,"owner":"<github-login>"}'
 curl -X PUT  https://<registry>/_/account/orgs/acme/members/<github-login> -H "authorization: Bearer $ACCOUNT"
 curl -X POST https://<registry>/_/account/orgs/acme/tokens -H "authorization: Bearer $ACCOUNT" -H 'content-type: application/json' \
   -d '{"can":["publish","yank"],"days":90,"note":"laptop"}'
@@ -299,7 +312,7 @@ curl -X POST https://<registry>/_/account/orgs/acme/tokens -H "authorization: Be
 | `POST /_/account/login`, `POST /_/account/login/poll` | anyone | sign in; the account token lasts 30 days |
 | `DELETE /_/account/session` | the session | sign out |
 | `GET /_/account/me` | the session | who is signed in: `{"id", "login", "expiresAt"}` (`expiresAt` in epoch milliseconds, as at sign-in). `401` for no token, a malformed or unknown one, a lapsed or signed-out session and an operator token: it is about people, and doesn't say what kind of token it was given. Never echoes the token; `no-store` |
-| `POST /_/account/orgs/<org>` `{"block", "owner"?}` | a person; an operator for someone (`owner`) | claim a free name; `block: true` holds it without publishing |
+| `POST /_/account/orgs/<org>` `{"block", "owner"?}` | an operator only, for someone (`owner`); anyone else is `403 claims_closed` (interim, pending the GitHub-claims design) | claim a free name for `owner`; `block: true` holds it without publishing |
 | `GET /_/account/orgs` | the session | the organisations the person owns or belongs to: `[{"name", "role": "owner" \| "member", "blocked"}]`, by name. An operator token, as no token, is `401` |
 | `GET /_/account/orgs/<org>` | members | the owner, members, whether it is blocked, and its tokens (never the tokens themselves) |
 | `PUT /_/account/orgs/<org>/blocked` `{"blocked"}` | the owner | block or unblock |
@@ -797,8 +810,8 @@ and checks each refusal, and checks that a yanked version in range and a
 same-tree retry are accepted.
 
 `check-accounts.sh` serves the same empty registry with `scripts/fake-github.py`
-standing in for GitHub. It signs two people in through the device flow, claims
-organisations, adds a member, mints publish tokens, runs the full conformance
+standing in for GitHub. It signs two people in through the device flow, has an
+operator claim organisations (and a person's claim refused), adds a member, mints publish tokens, runs the full conformance
 with an account-minted token, and checks that revoked tokens, blocked names,
 reserved names and signed-out sessions are refused.
 

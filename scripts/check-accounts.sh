@@ -153,14 +153,34 @@ done
 [[ "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$url/account/login")" != 2* ]] || fail "the old POST /account/login isn't refused"
 echo "check-accounts: /_/account/me names a live session; no token, an operator's, a malformed one and a publish token are 401"
 
-# 5. Organisations: claims are first come; members are added by login; a
-# reserved name is refused, and an operator claims it for someone.
-expect 201 POST "/_/account/orgs/$org" "$ann" '{"block":false}' >/dev/null
-expect 409 POST "/_/account/orgs/$org" "$bob" '{"block":false}' >/dev/null
-expect 201 POST /_/account/orgs/someone-else "$ann" '{"block":false}' >/dev/null
+# 5. Organisations: claims are operator-only for now (interim, pending the
+# GitHub-claims design). A person's claim of any name is refused, with or
+# without `block`, and leaves no trace; an operator claims for an owner, first
+# come; members are added by login; a reserved name is an operator's to claim.
+refused_claim() { # refused_claim <org> <token> <body>: 403 claims_closed
+  local body; body="$(expect 403 POST "/_/account/orgs/$1" "$2" "$3")"
+  [[ "$(field "$body" error)" == claims_closed ]] || fail "a person's claim of $1 wasn't claims_closed: $body"
+}
+expect 401 POST "/_/account/orgs/$org" - '{"block":false}' >/dev/null
+refused_claim "$org" "$ann" '{"block":false}'
+refused_claim squat "$ann" '{"block":false}'
+refused_claim squat-held "$ann" '{"block":true}'
+refused_claim "$org" "$bob" '{"block":false}'
+refused_claim someone-else "$ann" '{"block":false,"owner":"ann"}'
+# Nothing was stored: no organisation, no membership entry, for anyone.
+expect 404 GET /_/account/orgs/squat "$ann" >/dev/null
+expect 404 GET /_/account/orgs/squat-held "$ann" >/dev/null
+expect 404 GET "/_/account/orgs/$org" "$ann" >/dev/null
+[[ -z "$(listing "$ann")" && -z "$(listing "$bob")" ]] || fail "a refused claim left an entry: ann $(listing "$ann"), bob $(listing "$bob")"
+# An operator must name the owner.
+expect 400 POST "/_/account/orgs/$org" "$operator" '{"block":false}' >/dev/null
+expect 201 POST "/_/account/orgs/$org" "$operator" '{"block":false,"owner":"ann"}' >/dev/null
+expect 409 POST "/_/account/orgs/$org" "$operator" '{"block":false,"owner":"bob"}' >/dev/null
+refused_claim "$org" "$bob" '{"block":false}'
+expect 201 POST /_/account/orgs/someone-else "$operator" '{"block":false,"owner":"ann"}' >/dev/null
 expect 200 PUT "/_/account/orgs/$org/members/bob" "$ann" >/dev/null
 expect 403 PUT "/_/account/orgs/$org/members/cy" "$bob" >/dev/null
-expect 403 POST /_/account/orgs/npm "$ann" '{"block":false}' >/dev/null
+refused_claim npm "$ann" '{"block":false}'
 expect 201 POST /_/account/orgs/npm "$operator" '{"block":true,"owner":"cy"}' >/dev/null
 echo "check-accounts: claims, members and reserved names behave"
 
@@ -252,7 +272,7 @@ expect 404 DELETE "/_/account/orgs/$org/tokens/$id" "$cy" >/dev/null
 expect 200 DELETE "/_/account/orgs/$org/tokens/$id" "$ann" >/dev/null
 status="$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "authorization: Bearer $full" -H 'content-type: application/vnd.bynk.tree-v1' --data-binary x "$url/_/api/$org/probe/0.0.1")"
 [[ "$status" == 401 ]] || fail "a revoked token was answered $status, not 401"
-expect 201 POST /_/account/orgs/held "$ann" '{"block":true}' >/dev/null
+expect 201 POST /_/account/orgs/held "$operator" '{"block":true,"owner":"ann"}' >/dev/null
 # A blocked organisation is flagged to its owner, and never listed to anyone else.
 [[ "$(listing "$ann")" == "$org:owner:false,held:owner:true,someone-else:owner:false" ]] || fail "ann with a blocked organisation: $(listing "$ann")"
 [[ "$(listing "$bob")" == "$org:member:false" ]] || fail "bob sees a blocked organisation he isn't in: $(listing "$bob")"
@@ -267,7 +287,8 @@ echo "check-accounts: revoked tokens, blocked names and signed-out sessions (/_/
 
 unset CALL_IP
 # 9. The real client (R3.1, #2378): sign in with `bynk login` (the fake signs
-# in ann again), claim an organisation, add a member, mint a token straight
+# in ann again), have an operator claim the organisations (the client's own
+# claim is refused: claims are operator-only for now), add a member, mint a token straight
 # into the credentials file, and `bynk publish` with it.
 export XDG_CONFIG_HOME="$work/config"
 client_org=client-org
@@ -286,7 +307,11 @@ pkg="$work/client/$client_org"
 (cd "$pkg" && "$bynk" login --registry first-party) 2>"$work/login.err" ||
   fail "bynk login failed: $(cat "$work/login.err")"
 grep -q 'as ann' "$work/login.err" || fail "bynk login didn't sign ann in: $(cat "$work/login.err")"
-(cd "$pkg" && "$bynk" org claim "$client_org") || fail "bynk org claim failed"
+# The client's claim, as a person, is refused and claims nothing.
+(cd "$pkg" && "$bynk" org claim "$client_org") 2>"$work/claim.err" && fail "bynk org claim worked for a person"
+grep -q claims_closed "$work/claim.err" || fail "bynk org claim's refusal isn't claims_closed: $(cat "$work/claim.err")"
+expect 404 GET "/_/account/orgs/$client_org" "$ann" >/dev/null
+expect 201 POST "/_/account/orgs/$client_org" "$operator" "{\"block\":false,\"owner\":\"ann\"}" >/dev/null
 (cd "$pkg" && "$bynk" org member add "$client_org" bob) || fail "bynk org member add failed"
 (cd "$pkg" && "$bynk" org token mint "$client_org" --days 1 --note client --save) || fail "bynk org token mint --save failed"
 (cd "$pkg" && "$bynk" org show "$client_org") >"$work/show.txt" || fail "bynk org show failed"
@@ -294,19 +319,19 @@ grep -q 'members: ann (#101), bob (#102)' "$work/show.txt" || fail "bynk org sho
 (cd "$pkg" && "$bynk" publish) || fail "bynk publish with the saved token failed"
 # R3.2 (#2383): a second organisation's token goes in its own slot, and each
 # package publishes with its organisation's token — no variable, no `--force`.
-(cd "$pkg" && "$bynk" org claim "$labs_org") || fail "bynk org claim $labs_org failed"
+expect 201 POST "/_/account/orgs/$labs_org" "$operator" "{\"block\":false,\"owner\":\"ann\"}" >/dev/null
 (cd "$pkg" && "$bynk" org token mint "$labs_org" --days 1 --note client --save) || fail "bynk org token mint $labs_org --save failed"
 grep -q "^\[registries.first-party.organisations.$labs_org\]" "$XDG_CONFIG_HOME/bynk/credentials.toml" ||
   fail "the $labs_org token isn't in its own slot"
 (cd "$work/client/$labs_org" && "$bynk" publish) || fail "bynk publish for $labs_org with its own saved token failed"
 (cd "$pkg" && "$bynk" logout --registry first-party) || fail "bynk logout failed"
 (cd "$pkg" && "$bynk" org show "$client_org") 2>/dev/null && fail "bynk org show worked after logout"
-echo "check-accounts: the real client signed in, claimed, minted saved tokens for two organisations, published for each and signed out"
+echo "check-accounts: the real client signed in (its own claim refused), had its organisations claimed by an operator, minted saved tokens for two organisations, published for each and signed out"
 
 # The root belongs to organisations (#49): the names the service's old routes
 # used are ordinary, claimable organisations.
 for name in account api dl; do
-  expect 201 POST "/_/account/orgs/$name" "$ann" '{"block":false}' >/dev/null
+  expect 201 POST "/_/account/orgs/$name" "$operator" '{"block":false,"owner":"ann"}' >/dev/null
   [[ "$(field "$(expect 200 GET "/_/account/orgs/$name" "$ann")" name)" == "$name" ]] || fail "$name wasn't claimed"
 done
-echo "check-accounts: account, api and dl are claimable like any other name"
+echo "check-accounts: account, api and dl are claimable like any other name (by an operator)"

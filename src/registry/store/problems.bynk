@@ -106,6 +106,18 @@ fn signInFirst[T]() -> HttpResult[T] {
 	)
 }
 
+---
+The body of a refused claim: claims are the registry's operators' for now (an
+interim gate, pending the GitHub-claims design), whoever asks and whatever the
+name.
+---
+fn claimsClosed(org: String) -> Bytes {
+	problem(
+		"claims_closed",
+		"organisations are claimed by the registry's operators for now; ask them to claim `\(org)` for you"
+	)
+}
+
 fn noSuchOrg[T](org: String) -> HttpResult[T] {
 	RawError(
 		NotFound,

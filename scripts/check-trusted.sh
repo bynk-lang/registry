@@ -111,9 +111,9 @@ sign_in() {
   field "$answer" token
 }
 ann="$(sign_in)"
-expect 201 POST "/_/account/orgs/$org" "$ann" '{"block":false}' >/dev/null
-expect 201 POST /_/account/orgs/someone-else "$ann" '{"block":false}' >/dev/null
-expect 201 POST /_/account/orgs/held "$ann" '{"block":false}' >/dev/null
+expect 201 POST "/_/account/orgs/$org" "$operator" '{"block":false,"owner":"ann"}' >/dev/null
+expect 201 POST /_/account/orgs/someone-else "$operator" '{"block":false,"owner":"ann"}' >/dev/null
+expect 201 POST /_/account/orgs/held "$operator" '{"block":false,"owner":"ann"}' >/dev/null
 
 # 5. Register trusted publishers: the repository resolves to GitHub's id.
 publisher='{"repository":"conformance-fixture/widgets","workflow":".github/workflows/release.yml","environment":"release","can":["publish","yank"]}'
