@@ -176,13 +176,14 @@ echo "check-upgrade: this tree reads it all: the session, the organisation, a li
 # starts empty, the rebuild fills it, and a repeat changes nothing. A tree that
 # already keeps it (the base branch, once it has landed) wrote it as it went, so
 # the same rebuild leaves it as it was.
+rebuild_path=/_operator/memberships/rebuild
 listing() { # listing <token>: `name:role,…` of `GET /account/orgs`
   python3 -c 'import json,sys; print(",".join("%s:%s" % (o["name"], o["role"]) for o in json.loads(sys.argv[1])))' "$(expect 200 GET /account/orgs "$1")"
 }
 rebuild() { # rebuild: every batch, from the first; prints the entries written
   local offset=0 total=0 answer
   while :; do
-    answer="$(expect 200 POST /_operator/memberships/rebuild "$operator" "{\"offset\":$offset}")"
+    answer="$(expect 200 POST "$rebuild_path" "$operator" "{\"offset\":$offset}")"
     total=$((total + $(field "$answer" entries)))
     [[ "$(field "$answer" done)" == True ]] && break
     offset="$(field "$answer" next)"
@@ -190,24 +191,34 @@ rebuild() { # rebuild: every batch, from the first; prints the entries written
   echo "$total"
 }
 export CALL_IP=10.5.5.5
+# Each list is read into a variable first: `listing` failing (a non-200, an
+# unreadable answer) then stops the script, where inside `[[ … ]]` it would be
+# an empty string that an empty expectation matches.
+lists() { # lists: ann's and bob's lists, into `anns` and `bobs`
+  anns="$(listing "$ann")"
+  bobs="$(listing "$bob")"
+}
+lists
 if git -C "$work/old" grep -q 'agent Memberships' -- src; then
-  [[ "$(listing "$ann")" == "$org:owner" && "$(listing "$bob")" == "$org:member" ]] ||
-    fail "the base keeps the index, but it isn't there after the upgrade"
+  [[ "$anns" == "$org:owner" && "$bobs" == "$org:member" ]] ||
+    fail "the base keeps the index, but it isn't there after the upgrade: ann $anns, bob $bobs"
   indexed=kept
 else
-  [[ "$(listing "$ann")" == "" && "$(listing "$bob")" == "" ]] ||
-    fail "the index isn't empty after an upgrade from a tree without one: ann $(listing "$ann"), bob $(listing "$bob")"
+  [[ -z "$anns" && -z "$bobs" ]] ||
+    fail "the index isn't empty after an upgrade from a tree without one: ann $anns, bob $bobs"
   indexed=empty
 fi
-expect 401 POST /_operator/memberships/rebuild - '{"offset":0}' >/dev/null
-expect 401 POST /_operator/memberships/rebuild "$ann" '{"offset":0}' >/dev/null
-expect 400 POST /_operator/memberships/rebuild "$operator" '{"offset":-1}' >/dev/null
+expect 401 POST "$rebuild_path" - '{"offset":0}' >/dev/null
+expect 401 POST "$rebuild_path" "$ann" '{"offset":0}' >/dev/null
+expect 400 POST "$rebuild_path" "$operator" '{"offset":-1}' >/dev/null
 written="$(rebuild)"
 [[ "$written" == 2 ]] || fail "the rebuild wrote $written entries, not the organisation's two"
-[[ "$(listing "$ann")" == "$org:owner" && "$(listing "$bob")" == "$org:member" ]] ||
-  fail "after the rebuild: ann $(listing "$ann"), bob $(listing "$bob")"
+lists
+[[ "$anns" == "$org:owner" && "$bobs" == "$org:member" ]] ||
+  fail "after the rebuild: ann $anns, bob $bobs"
 [[ "$(rebuild)" == 2 ]] || fail "a repeat of the rebuild wasn't the same"
-[[ "$(listing "$ann")" == "$org:owner" && "$(listing "$bob")" == "$org:member" ]] ||
-  fail "a repeat of the rebuild changed the lists"
+lists
+[[ "$anns" == "$org:owner" && "$bobs" == "$org:member" ]] ||
+  fail "a repeat of the rebuild changed the lists: ann $anns, bob $bobs"
 unset CALL_IP
 echo "check-upgrade: the people's index was $indexed across the upgrade; the rebuild fills it, and repeating it changes nothing"

@@ -587,6 +587,12 @@ suite registry.store {
 		expect again == first
 		let bobsAgain <- Memberships(2).list()
 		expect bobsAgain == ["acme", "zed"]
+		let negative <- operator.POST(
+			"/_operator/memberships/rebuild",
+			RebuildRequest { offset: -1 },
+			headers
+		) by Visitor
+		expect negative is RawError(400, _, _)
 		// A person removed before a rebuild isn't put back.
 		let _ <- Organisation("acme").removeMember(Person(ann), 2)
 		let _ <- Memberships(2).remove("acme")
@@ -661,6 +667,41 @@ suite registry.store {
 			headers
 		) by Visitor
 		expect past == Ok(RebuildAnswer { organisations: 0, entries: 0, done: true, next: 400 })
+	}
+
+	case "a rebuild batch is cut by its writes, takes at least one organisation, and next is exact" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"operate\"]}]"))
+		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
+		let owner = GitHubUser {
+			id: 1000,
+			login: "owner",
+		}
+		let people = List.range(1, 250).map((n) => GitHubUser { id: n, login: "u\(n)" })
+		// `big` has 249 people (over the budget of 200 on its own); the next two have one each.
+		let _ <- Organisation("big").claim(owner, false)
+		let _ <- people.traverse((u) => Organisation("big").addMember(Person(owner), u))
+		let _ <- Organisation("small-a").claim(owner, false)
+		let _ <- Organisation("small-b").claim(owner, false)
+		let _ <- ["big", "small-a", "small-b"].traverse((n) => Directory(DirectoryKey).add(n))
+		let headers = RequestHeaders.of(["Authorization: Bearer op"])
+		// The first call takes the big organisation alone, though it is over budget.
+		let first <- operator.POST(
+			"/_operator/memberships/rebuild",
+			RebuildRequest { offset: 0 },
+			headers
+		) by Visitor
+		expect first == Ok(RebuildAnswer { organisations: 1, entries: 250, done: false, next: 1 })
+		// Then the two small ones fit together, and that is the end.
+		let second <- operator.POST(
+			"/_operator/memberships/rebuild",
+			RebuildRequest { offset: 1 },
+			headers
+		) by Visitor
+		expect second == Ok(RebuildAnswer { organisations: 2, entries: 2, done: true, next: 3 })
+		let ownersIndex <- Memberships(1000).list()
+		expect ownersIndex == ["big", "small-a", "small-b"]
+		let someone <- Memberships(249).list()
+		expect someone == ["big"]
 	}
 
 	case "a rebuild needs the operate capability, and an offset of 0 or more" {

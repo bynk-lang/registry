@@ -330,7 +330,10 @@ owner's request indexes a member, and a claim of a name someone else holds
 indexes nothing.
 
 An organisation that predates the index is listed once an operator rebuilds it
-from the organisations (needs `operate`), a batch of 20 organisations a call:
+from the organisations (needs `operate`). A call reads at most 20 organisations
+and writes about 200 entries (an organisation costs one read and one write per
+person), and always takes at least one, so a very large organisation is a call
+of its own and a run can't stick at it:
 
 ```bash
 # Start at offset 0, then send each answer's `next` until `done` is true.
