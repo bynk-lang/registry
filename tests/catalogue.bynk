@@ -605,4 +605,36 @@ suite registry.store {
 		let moved <- catalogueStatus.GET("/_/status/catalogue") by Visitor
 		expect moved is Ok(s) && !s.inSync
 	}
+
+	case "a row's name comes from its key, never from the row, and a key that is no package's is skipped" {
+		let body = (name: String) => renderRow(CatalogueRow {
+			row: 1,
+			name: name,
+			latest: Some("1.0.0"),
+			versions: 1,
+			yanked: 0,
+			withdrawn: 0,
+			allYanked: false,
+		})
+		// A row that claims another package's name is listed under its own key's.
+		let _ <- Store.put("_/catalogue/acme/money", Bytes.fromUtf8(body("evil/impostor")))
+		// A key that isn't an organisation and a package is no row.
+		let _ <- Store.put("_/catalogue/Acme/money", Bytes.fromUtf8(body("acme/upper")))
+		let _ <- Store.put("_/catalogue/acme", Bytes.fromUtf8(body("acme/short")))
+		let _ <- Store.put("_/catalogue/acme/money/extra", Bytes.fromUtf8(body("acme/long")))
+		let _ <- CatalogueWriter(MarkerWriter).ready()
+		let done <- Catalogue(CatalogueKey).sync()
+		expect done == Wrote(1)
+		let served <- Store.get("_/served/catalogue.json")
+		let text = served.andThen((b) => b.decodeUtf8()).getOrElse("")
+		expect text.contains("\"name\":\"acme/money\"")
+		expect !text.contains("impostor")
+		expect !text.contains("upper")
+		expect !text.contains("short")
+		expect !text.contains("long")
+		// And a blocked organisation is judged by the key's organisation, not the row's.
+		let _ <- CatalogueWriter("acme").marker(true)
+		let blocked <- Catalogue(CatalogueKey).sync()
+		expect blocked == Wrote(0)
+	}
 }

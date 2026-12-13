@@ -336,7 +336,19 @@ provides Assembler = BucketAssembler given Store, Crypto, Clock, Logger {
 										Effect.pure(absent())
 									},
 									Some(text) => match readRow(text) {
-										Usable(r) => Effect.pure(Some(r)),
+										Usable(r) => if packageRowKey(rowName(k)) == Some(k) {
+											// `name` comes from the key, never from the row (design,
+											// section 4): the key was built through isOrg and isPackage.
+											Effect.pure(Some(CatalogueRow {
+												...r,
+												name: rowName(k),
+											}))
+										} else {
+											let _ <- Logger.warn(
+												"the catalogue row \(k) isn't a package's: skipped"
+											)
+											Effect.pure(absent())
+										},
 										TooNew => {
 											let _ <- Logger.warn(
 												"the catalogue row \(k) is newer than this code reads: skipped"
