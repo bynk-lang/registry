@@ -47,6 +47,16 @@ type ClaimAnswer = {
 }
 
 ---
+Who is signed in, as `GET /account/me` answers it. `expiresAt` is epoch
+milliseconds, as in `SignedIn`.
+---
+type Me = {
+	id: Int,
+	login: String,
+	expiresAt: Int,
+}
+
+---
 The registry's web UI (#29, #36): the only origins a browser may call the
 account and trusted-publishing APIs from, with credentials (#35's cookie
 session) and the `Authorization` header. Exact origins, never `*`: the compiler
@@ -132,6 +142,23 @@ service account from http {
 			),
 			GitHubFailed(why) => RawError(BadGateway, problem("github", why), "application/json"),
 		}
+	}
+
+	---
+	Who the session is: its person and when it lapses. A person's account token
+	only: an operator token, no token, a lapsed or signed-out session are all
+	`401`, so the route never says what kind of token it was given. Never
+	echoes the token. Not cacheable, as any non-`@cache` `GET`.
+	---
+	@rateLimit(AccountLimit, key: clientIp)
+	on GET("/account/me") (headers: RequestHeaders)
+		-> Effect[HttpResult[Me]]
+		by v: Visitor
+		given Accounts
+	{
+		let seen <- Accounts.session(headers.bearer())
+		let Some(s) = seen else { signInFirst[Me]() }
+		Ok(Me { id: s.user.id, login: s.user.login, expiresAt: s.expiresAt })
 	}
 
 	@rateLimit(AccountLimit, key: clientIp)

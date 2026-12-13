@@ -285,6 +285,7 @@ curl -X POST https://<registry>/account/orgs/acme/tokens -H "authorization: Bear
 |---|---|---|
 | `POST /account/login`, `POST /account/login/poll` | anyone | sign in; the account token lasts 30 days |
 | `DELETE /account/session` | the session | sign out |
+| `GET /account/me` | the session | who is signed in: `{"id", "login", "expiresAt"}` (`expiresAt` in epoch milliseconds, as at sign-in). `401` for no token, a malformed or unknown one, a lapsed or signed-out session and an operator token: it is about people, and doesn't say what kind of token it was given. Never echoes the token; `no-store` |
 | `POST /account/orgs/<org>` `{"block", "owner"?}` | a person; an operator for someone (`owner`) | claim a free name; `block: true` holds it without publishing |
 | `GET /account/orgs/<org>` | members | the owner, members, whether it is blocked, and its tokens (never the tokens themselves) |
 | `PUT /account/orgs/<org>/blocked` `{"blocked"}` | the owner | block or unblock |

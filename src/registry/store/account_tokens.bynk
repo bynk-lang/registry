@@ -118,6 +118,36 @@ agent PublishToken {
 }
 
 ---
+A live session as `GET /account/me` shows it: the person, and when the
+session lapses (epoch milliseconds, as `SignedIn.expiresAt`).
+---
+type SessionNow = {
+	user: GitHubUser,
+	expiresAt: Int,
+}
+
+---
+The one lapse rule: a session is live while it has a person and `now` is
+before its expiry. `Session.who` and `Session.current` both use it, so
+`Accounts.principal` and `GET /account/me` can't disagree.
+---
+fn liveSession(user: Option[GitHubUser], expiresAt: Option[Instant], now: Instant)
+	-> Option[SessionNow]
+{
+	match user {
+		Some(u) => match expiresAt {
+			Some(t) => if now < t {
+				Some(SessionNow { user: u, expiresAt: t.toEpochMillis() })
+			} else {
+				None
+			},
+			None => None,
+		},
+		None => None,
+	}
+}
+
+---
 A signed-in session, keyed by the sha256 (hex) of its account token.
 ---
 agent Session {
@@ -143,9 +173,19 @@ agent Session {
 		Effect.pure(())
 	}
 
+	---
+	The person of a session still live at `now`.
+	---
 	on call who(now: Instant) -> Effect[Option[GitHubUser]] {
-		let until = expiresAt
-		if until.map((t) => now < t).getOrElse(false) { user } else { None }
+		liveSession(user, expiresAt, now).map((s) => s.user)
+	}
+
+	---
+	The person and the expiry of a session still live at `now`, else `None`
+	(never started, lapsed or signed out).
+	---
+	on call current(now: Instant) -> Effect[Option[SessionNow]] {
+		liveSession(user, expiresAt, now)
 	}
 
 	on call end() -> Effect[()] {
@@ -161,6 +201,13 @@ Who an account request comes from: the session its account token
 ---
 capability Accounts {
 	fn principal(token: Option[String]) -> Effect[Option[Principal]]
+	---
+	The live session an account token (`bynka_…`) names: the person and when
+	it lapses. `None` for no token, any other kind of token (an operator's
+	included: it is no person and has no expiry), and a session that is
+	unknown, lapsed or signed out. A web session (#35) extends this.
+	---
+	fn session(token: Option[String]) -> Effect[Option[SessionNow]]
 	---
 	Mint a session for `user`: the account token, shown once.
 	---
@@ -232,6 +279,19 @@ provides Accounts = AgentAccounts given Secrets, Random, Clock, Crypto {
 					Effect.pure(if operate { Some(Operator) } else { None })
 				}
 			},
+		}
+	}
+
+	fn session(token: Option[String]) -> Effect[Option[SessionNow]] {
+		match token {
+			Some(t) => if t.startsWith("bynka_") {
+				let digest <- Crypto.digest(Sha256, Bytes.fromUtf8(t))
+				let now <- Clock.now()
+				Session(digest.toHex()).current(now)
+			} else {
+				Effect.pure(None)
+			},
+			None => Effect.pure(None),
 		}
 	}
 
