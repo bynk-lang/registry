@@ -74,6 +74,17 @@ suite registry.store {
 		expect Fetch.send called 0 times
 	}
 
+	case "a whitespace-only secret (an unset GitHub secret deploys as empty) is unavailable" {
+		stub Secrets.get("GITHUB_CLIENT_ID") returns Some(Secret.of("cid"))
+		stub Secrets.get("GITHUB_CLIENT_SECRET") returns Some(Secret.of("  "))
+		stub Secrets.get(_) returns None
+		let begun <- GitHub.webBegin()
+		expect begun == None
+		let ended <- GitHub.webExchange("abc123", "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+		expect ended is WebUnavailable
+		expect Fetch.send called 0 times
+	}
+
 	case "an unsafe client id is never put in a URL" {
 		stub Secrets.get("GITHUB_CLIENT_ID") returns Some(Secret.of("cid&scope=repo"))
 		stub Secrets.get("GITHUB_CLIENT_SECRET") returns Some(Secret.of("sec"))

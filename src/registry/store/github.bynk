@@ -308,7 +308,7 @@ provides GitHub = DeviceFlow given Secrets, Fetch, Random, Crypto {
 		let base <- Secrets.get("GITHUB_BASE")
 		let Some(id) = clientId else { Effect.pure(None) }
 		let Some(s) = secret else { Effect.pure(None) }
-		if !isClientIdSafe(id.reveal()) || s.reveal() == "" {
+		if !isClientIdSafe(id.reveal()) || !isFormSafe(s.reveal()) {
 			Effect.pure(None)
 		} else {
 			let stateBytes <- Random.bytes(32)
