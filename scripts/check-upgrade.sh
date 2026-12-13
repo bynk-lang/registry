@@ -165,7 +165,7 @@ code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
 serve "$work/old"
 ann="$(sign_in)"
 bob="$(sign_in)"
-expect 201 POST "$route/account/orgs/$org" "$ann" '{"block":false}' >/dev/null
+expect 201 POST "$route/account/orgs/$org" "$operator" '{"block":false,"owner":"ann"}' >/dev/null
 expect 200 PUT "$route/account/orgs/$org/members/bob" "$ann" >/dev/null
 kept="$(field "$(expect 201 POST "$route/account/orgs/$org/tokens" "$bob" '{"can":["publish"],"days":7,"note":"kept"}')" token)"
 gone="$(field "$(expect 201 POST "$route/account/orgs/$org/tokens" "$ann" '{"can":["publish"],"days":7,"note":"gone"}')" token)"
