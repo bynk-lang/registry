@@ -172,8 +172,11 @@ service account from http {
 	}
 
 	---
-	Claim an organisation, first come: the claimant becomes its owner. A
-	reserved name is refused unless an operator claims it for someone.
+	Claim an organisation. For now only the registry's operators claim (an
+	interim, fail-closed gate, pending the GitHub-claims design): any other
+	principal is refused `403 claims_closed` whatever the name, before any state
+	is touched. An operator names the GitHub `owner`, who becomes its owner; a
+	reserved name is claimable by an operator only.
 	---
 	@rateLimit(AccountLimit, key: clientIp)
 	on POST("/_/account/orgs/:org") (org: String, body: ClaimRequest, headers: RequestHeaders)
@@ -184,7 +187,9 @@ service account from http {
 		let who <- Accounts.principal(headers.bearer())
 		match who {
 			None => signInFirst[ClaimAnswer](),
-			Some(p) => if !isOrg(org) {
+			Some(p) => if p != Operator {
+				RawError(Forbidden, claimsClosed(org), "application/json")
+			} else if !isOrg(org) {
 				noSuchOrg[ClaimAnswer](org)
 			} else {
 				let claimant <- Claimants.claimantOf(p, body.owner)

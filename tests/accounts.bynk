@@ -195,7 +195,7 @@ suite registry.store {
 					},
 					bearer
 				) by Visitor
-				expect claimed is Created(c) && c.owner == "ann"
+				expect claimed is RawError(403, closed, _) && closed == claimsClosed("acme")
 				let reserved <- account.POST(
 					"/_/account/orgs/:org",
 					"npm",
@@ -359,8 +359,11 @@ suite registry.store {
 	}
 
 	case "GET /_/account/orgs lists a person's organisations through claims, adds and removals" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"bf044edd3bd826f36317a968e1a05c711df05d28cd49f31bd3583068fdc0c6ea\",\"organisations\":[],\"can\":[\"operate\"]}]"))
 		stub Secrets.get(_) returns None
-		stub Fetch.send(_) returns Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":2,\"login\":\"bob\"}" })
+		// GitHub is asked for ann twice (the operator's two claims), then bob (added as a member).
+		stub Fetch.send(_) returns each [Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":1,\"login\":\"ann\"}" }), Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":1,\"login\":\"ann\"}" }), Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":2,\"login\":\"bob\"}" })]
+		let operatorHeaders = RequestHeaders.of(["Authorization: Bearer bynk_operator-test"])
 		let ann = GitHubUser {
 			id: 1,
 			login: "ann",
@@ -380,20 +383,21 @@ suite registry.store {
 			"acme",
 			ClaimRequest {
 				block: false,
-				owner: None,
+				owner: Some("ann"),
 			},
-			annHeaders
+			operatorHeaders
 		) by Visitor
 		expect claimed is Created(_)
-		let _ <- account.POST(
+		let heldClaim <- account.POST(
 			"/_/account/orgs/:org",
 			"held",
 			ClaimRequest {
 				block: true,
-				owner: None,
+				owner: Some("ann"),
 			},
-			annHeaders
+			operatorHeaders
 		) by Visitor
+		expect heldClaim is Created(_)
 		let mine <- account.GET("/_/account/orgs", annHeaders) by Visitor
 		expect mine == Ok([
 			OrgSummary {
@@ -407,7 +411,7 @@ suite registry.store {
 				blocked: true,
 			},
 		])
-		// Bob's claim of a taken name is refused and indexes nothing for him.
+		// Bob's claim of a taken name is refused (claims are closed to people) and indexes nothing for him.
 		let taken <- account.POST(
 			"/_/account/orgs/:org",
 			"acme",
@@ -417,7 +421,7 @@ suite registry.store {
 			},
 			bobHeaders
 		) by Visitor
-		expect taken is RawError(409, _, _)
+		expect taken is RawError(403, _, _)
 		let bobsIndex <- Memberships(2).list()
 		expect bobsIndex == []
 		// Bob can't add himself: the refused add plants no entry in his index.
@@ -505,6 +509,154 @@ suite registry.store {
 		expect owner is Some(_)
 		let kept <- Memberships(1).list()
 		expect kept == ["acme"]
+	}
+
+	case "a person's claim of a free name is refused, and leaves no trace" {
+		stub Secrets.get(_) returns None
+		let ann = GitHubUser {
+			id: 1,
+			login: "ann",
+		}
+		let session <- Accounts.signIn(ann)
+		let bearer = RequestHeaders.of(["Authorization: Bearer ".concat(session.token)])
+		let claimed <- account.POST(
+			"/_/account/orgs/:org",
+			"squat",
+			ClaimRequest {
+				block: false,
+				owner: None,
+			},
+			bearer
+		) by Visitor
+		expect claimed is RawError(403, body, _) && body == claimsClosed("squat")
+		// Naming an owner doesn't open it: only an operator may.
+		let named <- account.POST(
+			"/_/account/orgs/:org",
+			"squat",
+			ClaimRequest {
+				block: false,
+				owner: Some("ann"),
+			},
+			bearer
+		) by Visitor
+		expect named is RawError(403, body, _) && body == claimsClosed("squat")
+		// No owner, no membership index entry, no directory entry.
+		let view <- Organisation("squat").roleOf(1)
+		expect view is None
+		let index <- Memberships(1).list()
+		expect index == []
+		let directory <- Directory(DirectoryKey).list()
+		expect directory == []
+		// The name is still free: an operator can claim it later.
+		let again <- Organisation("squat").heldByOthers(2)
+		expect again == false
+	}
+
+	case "a person's blocking claim is refused too, and holds nothing" {
+		stub Secrets.get(_) returns None
+		let ann = GitHubUser {
+			id: 1,
+			login: "ann",
+		}
+		let session <- Accounts.signIn(ann)
+		let bearer = RequestHeaders.of(["Authorization: Bearer ".concat(session.token)])
+		let claimed <- account.POST(
+			"/_/account/orgs/:org",
+			"squat-held",
+			ClaimRequest {
+				block: true,
+				owner: None,
+			},
+			bearer
+		) by Visitor
+		expect claimed is RawError(403, body, _) && body == claimsClosed("squat-held")
+		let role <- Organisation("squat-held").roleOf(1)
+		expect role is None
+		let index <- Memberships(1).list()
+		expect index == []
+		let directory <- Directory(DirectoryKey).list()
+		expect directory == []
+	}
+
+	case "a person's claim is refused even for an invalid name or a reserved one, and an unauthenticated claim is a 401" {
+		stub Secrets.get(_) returns None
+		let session <- Accounts.signIn(GitHubUser { id: 1, login: "ann" })
+		let bearer = RequestHeaders.of(["Authorization: Bearer ".concat(session.token)])
+		let reserved <- account.POST(
+			"/_/account/orgs/:org",
+			"npm",
+			ClaimRequest {
+				block: false,
+				owner: None,
+			},
+			bearer
+		) by Visitor
+		expect reserved is RawError(403, _, _)
+		let none <- account.POST(
+			"/_/account/orgs/:org",
+			"squat",
+			ClaimRequest {
+				block: false,
+				owner: None,
+			},
+			RequestHeaders.empty()
+		) by Visitor
+		expect none is RawError(401, body, _)
+			&& body == problem("unauthorised", "sign in first: POST /_/account/login")
+		let publish <- account.POST(
+			"/_/account/orgs/:org",
+			"squat",
+			ClaimRequest {
+				block: false,
+				owner: None,
+			},
+			RequestHeaders.of(["Authorization: Bearer bynk_00ff"])
+		) by Visitor
+		expect publish is RawError(401, _, _)
+		let index <- Memberships(1).list()
+		expect index == []
+	}
+
+	case "an operator's claim for an owner succeeds, and so does its blocking claim" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"bf044edd3bd826f36317a968e1a05c711df05d28cd49f31bd3583068fdc0c6ea\",\"organisations\":[],\"can\":[\"operate\"]}]"))
+		stub Secrets.get(_) returns None
+		stub Fetch.send(_) returns Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":3,\"login\":\"cy\"}" })
+		let operatorHeaders = RequestHeaders.of(["Authorization: Bearer bynk_operator-test"])
+		let plain <- account.POST(
+			"/_/account/orgs/:org",
+			"acme",
+			ClaimRequest {
+				block: false,
+				owner: Some("cy"),
+			},
+			operatorHeaders
+		) by Visitor
+		expect plain is Created(c) && c.owner == "cy" && c.blocked == false
+		let held <- account.POST(
+			"/_/account/orgs/:org",
+			"held",
+			ClaimRequest {
+				block: true,
+				owner: Some("cy"),
+			},
+			operatorHeaders
+		) by Visitor
+		expect held is Created(c) && c.owner == "cy" && c.blocked == true
+		let cys <- Memberships(3).list()
+		expect cys == ["acme", "held"]
+		let listed <- Directory(DirectoryKey).list()
+		expect listed == ["acme", "held"]
+		// An operator still names the owner.
+		let unnamed <- account.POST(
+			"/_/account/orgs/:org",
+			"other",
+			ClaimRequest {
+				block: false,
+				owner: None,
+			},
+			operatorHeaders
+		) by Visitor
+		expect unnamed is RawError(400, _, _)
 	}
 
 	case "an operator's claim for an owner indexes the owner, not the operator" {
