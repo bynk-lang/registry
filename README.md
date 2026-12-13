@@ -314,10 +314,12 @@ refuses with credentials. A preflight is answered before the account limit, so
 it doesn't use up the 60 a minute. The publish API and the operator routes
 stay same-origin.
 
-**Names.** An organisation follows the manifest rule. A short list is reserved
-(`bynk` and `bynk-*`, `cloudflare`, `workers`, `npm`, `node`, `deno` and
-impersonations of them; `registry.paths.isReserved`); ask the operators for
-one. A **blocked** organisation refuses every publish. Block a name before
+**Names.** An organisation follows the manifest rule. A short list is reserved,
+and `registry.paths.isReserved` is the whole of it: the toolchain's own (`bynk`
+and `bynk-*`), platform names a package could be mistaken for (`cloudflare`,
+`workers`, `npm`, `node`, `deno` and obvious impersonations of them), generic
+names (`registry`, `official`, `admin`, `root`), and `account`, the path of the
+registry's own account API. Ask the operators for one. A **blocked** organisation refuses every publish. Block a name before
 anything is seeded into it: a block refuses publishes, and doesn't hide an
 index file already in the bucket.
 

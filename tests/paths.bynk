@@ -41,3 +41,31 @@ case "keys mirror the static registry layout" {
 	) == Some("dl/sha256/9f2c0a1b9f2c0a1b9f2c0a1b9f2c0a1b9f2c0a1b9f2c0a1b9f2c0a1b9f2c0a1b")
 	expect archiveKey("nothex") == None
 }
+
+case "the reserved names are refused, and near misses are not" {
+	expect isReserved("bynk")
+	expect isReserved("bynk-anything")
+	expect isReserved("bynk-")
+	expect isReserved("bynklang")
+	expect isReserved("cloudflare")
+	expect isReserved("cloud-flare")
+	expect isReserved("workers")
+	expect isReserved("cloudflare-workers")
+	expect isReserved("npm")
+	expect isReserved("npmjs")
+	expect isReserved("node")
+	expect isReserved("nodejs")
+	expect isReserved("deno")
+	expect isReserved("denoland")
+	expect isReserved("registry")
+	expect isReserved("official")
+	expect isReserved("admin")
+	expect isReserved("root")
+	expect isReserved("account")
+	expect !isReserved("accounts")
+	expect !isReserved("account-x")
+	expect !isReserved("my-account")
+	expect !isReserved("bynkx")
+	expect !isReserved("acme")
+	expect !isReserved("")
+}

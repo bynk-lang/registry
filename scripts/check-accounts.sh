@@ -141,6 +141,11 @@ expect 200 PUT "/account/orgs/$org/members/bob" "$ann" >/dev/null
 expect 403 PUT "/account/orgs/$org/members/cy" "$bob" >/dev/null
 expect 403 POST /account/orgs/npm "$ann" '{"block":false}' >/dev/null
 expect 201 POST /account/orgs/npm "$operator" '{"block":true,"owner":"cy"}' >/dev/null
+# `account` is the account API's own path (#39): a person is refused with the
+# `reserved` error, and an operator claims it for its owner.
+refusal="$(expect 403 POST /account/orgs/account "$ann" '{"block":false}')"
+[[ "$(field "$refusal" error)" == reserved ]] || fail "a person's claim of \`account\` wasn't \`reserved\`: $refusal"
+expect 201 POST /account/orgs/account "$operator" '{"block":true,"owner":"cy"}' >/dev/null
 echo "check-accounts: claims, members and reserved names behave"
 
 # GitHub failing (the fake answers 500 for `outage`) is a 502, not the 404 or
