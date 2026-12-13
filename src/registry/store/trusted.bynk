@@ -178,6 +178,7 @@ type Registered =
 	| Registered(publisher: TrustedPublisher)
 	| NotAllowed(changed: Changed)
 	| Invalid(why: String)
+	| GitHubUnavailable(why: String)
 
 type Exchanged =
 	| Issued(minted: Minted)
@@ -212,10 +213,11 @@ provides TrustedPublishing = AgentTrustedPublishing given GitHub, Accounts, Rand
 			} else {
 				let found <- GitHub.repository(request.repository)
 				match found {
-					None => Effect.pure(Invalid(
+					Err(why) => Effect.pure(GitHubUnavailable(why)),
+					Ok(None) => Effect.pure(Invalid(
 						"GitHub has no repository `\(request.repository)`"
 					)),
-					Some(repo) => {
+					Ok(Some(repo)) => {
 						let raw <- Random.bytes(12)
 						let publisher = TrustedPublisher {
 							id: raw.toHex(),
@@ -396,6 +398,7 @@ service trusted from http {
 						problem("bad_request", why),
 						"application/json"
 					),
+					GitHubUnavailable(why) => githubUnavailable[TrustedPublisher](why),
 				}
 			},
 		}
