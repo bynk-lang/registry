@@ -18,7 +18,7 @@ suite registry.store {
 			sig: "c2ln",
 		}
 		let _ <- Organisation("acme").claim(GitHubUser { id: 1, login: "ann" }, false, None)
-		let _ <- PackageIndex("acme/money").append(line("1.2.0"))
+		let _ <- PackageIndex("acme/money").append(line("1.2.0"), 1000, None)
 		let ok <- Publication.check([Requirement { package: "acme/money", range: "^1.1" }])
 		expect ok == Resolvable
 		let none <- Publication.check([])
@@ -27,18 +27,22 @@ suite registry.store {
 
 	case "a yanked version in range still resolves" {
 		let _ <- Organisation("acme").claim(GitHubUser { id: 1, login: "ann" }, false, None)
-		let _ <- PackageIndex("acme/money").append(Line {
-			name: "acme/money",
-			version: "1.0.0",
-			checksum: "sha256-AAAA",
-			deps: [],
-			npm: [],
-			toolchain: None,
-			yanked: false,
-			withdrawn: None,
-			sig: "c2ln",
-		})
-		let _ <- PackageIndex("acme/money").setYanked("1.0.0", true)
+		let _ <- PackageIndex("acme/money").append(
+			Line {
+				name: "acme/money",
+				version: "1.0.0",
+				checksum: "sha256-AAAA",
+				deps: [],
+				npm: [],
+				toolchain: None,
+				yanked: false,
+				withdrawn: None,
+				sig: "c2ln",
+			},
+			1000,
+			None
+		)
+		let _ <- PackageIndex("acme/money").setYanked("1.0.0", true, 1000)
 		let ok <- Publication.check([Requirement { package: "acme/money", range: "1" }])
 		expect ok == Resolvable
 	}
@@ -69,9 +73,9 @@ suite registry.store {
 			sig: "c2ln",
 		}
 		let _ <- Organisation("acme").claim(GitHubUser { id: 1, login: "ann" }, false, None)
-		let _ <- PackageIndex("acme/money").append(line("1.0.0"))
-		let _ <- PackageIndex("acme/money").append(line("2.0.0"))
-		let _ <- PackageIndex("acme/money").withdraw("2.0.0", "malware")
+		let _ <- PackageIndex("acme/money").append(line("1.0.0"), 1000, None)
+		let _ <- PackageIndex("acme/money").append(line("2.0.0"), 1000, None)
+		let _ <- PackageIndex("acme/money").withdraw("2.0.0", "malware", 1000)
 		let outside <- Publication.check([Requirement { package: "acme/money", range: "^3" }])
 		expect outside is Unresolvable(why) && why.contains("is in `^3`")
 		let gone <- Publication.check([Requirement { package: "acme/money", range: "^2" }])
@@ -82,17 +86,21 @@ suite registry.store {
 
 	case "the first dependency that doesn't resolve is the one named" {
 		let _ <- Organisation("acme").claim(GitHubUser { id: 1, login: "ann" }, false, None)
-		let _ <- PackageIndex("acme/money").append(Line {
-			name: "acme/money",
-			version: "1.0.0",
-			checksum: "sha256-AAAA",
-			deps: [],
-			npm: [],
-			toolchain: None,
-			yanked: false,
-			withdrawn: None,
-			sig: "c2ln",
-		})
+		let _ <- PackageIndex("acme/money").append(
+			Line {
+				name: "acme/money",
+				version: "1.0.0",
+				checksum: "sha256-AAAA",
+				deps: [],
+				npm: [],
+				toolchain: None,
+				yanked: false,
+				withdrawn: None,
+				sig: "c2ln",
+			},
+			1000,
+			None
+		)
 		let verdict <- Publication.check([
 			Requirement {
 				package: "acme/money",

@@ -229,7 +229,7 @@ capability Exporter {
 	fn tick(now: Int) -> Effect[Ticked]
 }
 
-provides Exporter = BucketExporter given Store, Backup, IndexFiles, CatalogueRows, BlockMarkers {
+provides Exporter = BucketExporter given Store, Backup, IndexFiles, CatalogueRows, PublishRecords, BlockMarkers {
 	fn tick(now: Int) -> Effect[Ticked] {
 		let at <- ExportRun(ExportRunKey).position()
 		let running <- ExportRun(ExportRunKey).pass()

@@ -106,17 +106,21 @@ suite registry.store {
 
 	case "another tree for a published version is refused before anything is stored" {
 		stub Admit.admit(_, _, _) returns Ok(Admitted { name: "acme/money", version: "1.0.0", checksum: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", deps: [], npm: [], toolchain: None, archive: Bytes.fromUtf8("tree") })
-		let _ <- PackageIndex("acme/money").append(Line {
-			name: "acme/money",
-			version: "1.0.0",
-			checksum: "sha256-BBBB",
-			deps: [],
-			npm: [],
-			toolchain: None,
-			yanked: false,
-			withdrawn: None,
-			sig: "c2ln",
-		})
+		let _ <- PackageIndex("acme/money").append(
+			Line {
+				name: "acme/money",
+				version: "1.0.0",
+				checksum: "sha256-BBBB",
+				deps: [],
+				npm: [],
+				toolchain: None,
+				yanked: false,
+				withdrawn: None,
+				sig: "c2ln",
+			},
+			1000,
+			None
+		)
 		let ann = GitHubUser {
 			id: 1,
 			login: "ann",
@@ -157,17 +161,21 @@ suite registry.store {
 		expect fits is Within
 		let other <- Quota.admits("globex", "globex/money", "1.0.0", "sha256-CCCC", 1048576)
 		expect other is Within
-		let _ <- PackageIndex("acme/money").append(Line {
-			name: "acme/money",
-			version: "1.0.0",
-			checksum: "sha256-AAAA",
-			deps: [],
-			npm: [],
-			toolchain: None,
-			yanked: false,
-			withdrawn: None,
-			sig: "c2ln",
-		})
+		let _ <- PackageIndex("acme/money").append(
+			Line {
+				name: "acme/money",
+				version: "1.0.0",
+				checksum: "sha256-AAAA",
+				deps: [],
+				npm: [],
+				toolchain: None,
+				yanked: false,
+				withdrawn: None,
+				sig: "c2ln",
+			},
+			1000,
+			None
+		)
 		let retry <- Quota.admits("acme", "acme/money", "1.0.0", "sha256-AAAA", 8)
 		expect retry is Within
 		let otherTree <- Quota.admits("acme", "acme/money", "1.0.0", "sha256-DDDD", 8)

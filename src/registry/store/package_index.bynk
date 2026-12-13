@@ -18,18 +18,27 @@ agent PackageIndex {
 
 	store lines: Cell[List[Line]] = []
 	store adopted: Cell[Bool] = false
+	// When and by whom each version was published, beside the lines and never
+	// in a `Line` (#31). A package that had none is adopted from its meta object
+	// on its first call, as its lines are from the index file.
+	store published: Cell[List[PublishRecord]] = []
 
 	---
 	Append `line`, unless its version is already here: the same tree is a
 	retry (D10) and answers the existing line; another tree is refused. The
 	index file is rewritten here, inside the call, so writes land in the order
-	the appends were decided.
+	the appends were decided. The version's publish record, `at` and `by`, is
+	kept in the same call as the line, and a retry keeps the first.
 	---
-	on call append(line: Line) -> Effect[Appended] given IndexFiles, CatalogueRows {
+	on call append(line: Line, at: Int, by: Option[Publisher])
+		-> Effect[Appended]
+		given IndexFiles, CatalogueRows, PublishRecords
+	{
 		let known <- IndexFiles.known(self.name, adopted, lines)
 		let Ok(current) = known else match {
 			Err(why) => Unreadable(why),
 		}
+		let records <- PublishRecords.known(self.name, adopted, current, published)
 		adopted := true
 		match current.filter((l) => l.version == line.version).first() {
 			Some(old) => {
@@ -41,8 +50,10 @@ agent PackageIndex {
 				} else {
 					if old.checksum == line.checksum {
 						// Rewriting repairs a projection a failed write left behind.
+						published := records
 						let _ <- IndexFiles.write(self.name, current)
-						let _ <- CatalogueRows.publish(self.name, current)
+						let _ <- PublishRecords.project(self.name, current, records)
+						let _ <- CatalogueRows.publish(self.name, current, records)
 						Retry(old)
 					} else {
 						Exists
@@ -51,9 +62,12 @@ agent PackageIndex {
 			},
 			None => {
 				let next = current.append(line)
+				let kept = withRecord(records, line.version, at, by)
 				lines := next
+				published := kept
 				let _ <- IndexFiles.write(self.name, next)
-				let _ <- CatalogueRows.publish(self.name, next)
+				let _ <- PublishRecords.project(self.name, next, kept)
+				let _ <- CatalogueRows.publish(self.name, next, kept)
 				Fresh(line)
 			},
 		}
@@ -72,14 +86,28 @@ agent PackageIndex {
 	the index file if this agent hasn't yet, and write the row. Unlike a publish
 	this lets a faulting row write fault the call, so the backfill can count it.
 	---
-	on call refresh() -> Effect[Refreshed] given IndexFiles, CatalogueRows {
+	on call refresh() -> Effect[Refreshed] given IndexFiles, CatalogueRows, PublishRecords {
 		let known <- IndexFiles.known(self.name, adopted, lines)
 		match known {
 			Err(why) => RefreshUnreadable(why),
 			Ok(current) => {
+				let records <- PublishRecords.known(self.name, adopted, current, published)
+				// The approximate backfill (design, section 8): a version with no
+				// record gets one from its archive's upload time, anonymous and
+				// marked approximate. A record that is there, precise or not, is
+				// never overwritten; a version whose archive is gone has no time.
+				let noTimes: List[VersionTime] = []
+				let times <- if needsBackfill(records, current) {
+					PublishRecords.times(current)
+				} else {
+					Effect.pure(noTimes)
+				}
+				let filled = backfilled(records, current, times)
 				adopted := true
 				lines := current
-				let _ <- CatalogueRows.write(self.name, current)
+				published := filled
+				let _ <- PublishRecords.write(self.name, current, filled)
+				let _ <- CatalogueRows.write(self.name, current, filled)
 				RowRefreshed
 			},
 		}
@@ -91,12 +119,23 @@ agent PackageIndex {
 	section 5). The agent's own state is left as it is, as `snapshot` leaves it.
 	A failed row write is a `false`, logged, never a failed call.
 	---
-	on call repair() -> Effect[Repaired] given IndexFiles, CatalogueRows {
+	on call repair() -> Effect[Repaired] given IndexFiles, CatalogueRows, PublishRecords {
 		let known <- IndexFiles.known(self.name, adopted, lines)
 		match known {
 			Err(why) => RepairUnreadable(why),
 			Ok(current) => {
-				let row <- CatalogueRows.publish(self.name, current)
+				let records <- PublishRecords.known(self.name, adopted, current, published)
+				// The meta object is projected from the agent's records, so it is
+				// rewritten only from records the agent holds: one that has not
+				// adopted yet is still the bucket's own object, which the backup
+				// already copies.
+				let wasAdopted = adopted
+				let _ <- if wasAdopted {
+					PublishRecords.project(self.name, current, records)
+				} else {
+					Effect.pure(true)
+				}
+				let row <- CatalogueRows.publish(self.name, current, records)
 				Repaired(current, row)
 			},
 		}
@@ -130,18 +169,22 @@ agent PackageIndex {
 
 	---
 	Set `version`'s `yanked` flag, and rewrite the index file. Nothing is
-	re-signed: a line's signature doesn't cover `yanked`.
+	re-signed: a line's signature doesn't cover `yanked`. The yank's time `at`
+	is kept with the version's record (the first of a repeat; an un-yank clears
+	it).
 	---
-	on call setYanked(version: String, yanked: Bool)
+	on call setYanked(version: String, yanked: Bool, at: Int)
 		-> Effect[YankResult]
-		given IndexFiles, CatalogueRows
+		given IndexFiles, CatalogueRows, PublishRecords
 	{
 		let known <- IndexFiles.known(self.name, adopted, lines)
 		match known {
 			Err(why) => IndexUnreadable(why),
 			Ok(current) => {
+				let records <- PublishRecords.known(self.name, adopted, current, published)
 				adopted := true
 				lines := current
+				published := records
 				if !yanked && current.any((l) => l.version == version && l.withdrawn.isSome()) {
 					// Un-yanking would advertise a version whose archive is gone.
 					WithdrawnFinal
@@ -152,9 +195,12 @@ agent PackageIndex {
 						} else {
 							l
 						})
+						let kept = yankedRecord(records, version, yanked, at)
 						lines := next
+						published := kept
 						let _ <- IndexFiles.write(self.name, next)
-						let row <- CatalogueRows.publish(self.name, next)
+						let _ <- PublishRecords.project(self.name, next, kept)
+						let row <- CatalogueRows.publish(self.name, next, kept)
 						Changed(row)
 					} else {
 						NoSuchVersion
@@ -169,18 +215,21 @@ agent PackageIndex {
 	`reason`, and rewrite the index file. Nothing is re-signed: a line's
 	signature covers neither. A version already withdrawn keeps its first
 	reason. `shared` says another live version here names the same tree, so its
-	archive must stay.
+	archive must stay. `at` is the withdrawal's time (and the yank's, if the
+	version wasn't yanked): the first of each is kept.
 	---
-	on call withdraw(version: String, reason: String)
+	on call withdraw(version: String, reason: String, at: Int)
 		-> Effect[Withdrawal]
-		given IndexFiles, CatalogueRows
+		given IndexFiles, CatalogueRows, PublishRecords
 	{
 		let known <- IndexFiles.known(self.name, adopted, lines)
 		let Ok(current) = known else match {
 			Err(why) => WithdrawUnreadable(why),
 		}
+		let records <- PublishRecords.known(self.name, adopted, current, published)
 		adopted := true
 		lines := current
+		published := records
 		let Some(old) = current.filter((l) => l.version == version).first() else { NotHere }
 		let shared = current.any((l) => l.version != version
 			&& l.checksum == old.checksum
@@ -188,14 +237,18 @@ agent PackageIndex {
 		if old.withdrawn.isSome() {
 			// Rewriting the row repairs one a failed write left behind, so a
 			// repeat of a takedown whose catalogue was left stale can finish it.
-			let row <- CatalogueRows.publish(self.name, current)
+			let _ <- PublishRecords.project(self.name, current, records)
+			let row <- CatalogueRows.publish(self.name, current, records)
 			AlreadyWithdrawn(old, shared, row)
 		} else {
 			let down = withdrawnLine(old, reason)
 			let next = current.map((l) => if l.version == version { down } else { l })
+			let kept = withdrawnRecord(records, version, at)
 			lines := next
+			published := kept
 			let _ <- IndexFiles.write(self.name, next)
-			let row <- CatalogueRows.publish(self.name, next)
+			let _ <- PublishRecords.project(self.name, next, kept)
+			let row <- CatalogueRows.publish(self.name, next, kept)
 			WithdrawnNow(down, shared, row)
 		}
 	}
@@ -320,8 +373,9 @@ fn withSig(l: Line, sig: String) -> Line {
 }
 
 ---
-What to purge from the edge for a package's index file after a yank or an
-un-yank (R6.1), so the change is seen at once rather than within the index
+What to purge from the edge for a package's index file, and its meta object
+(#31: it carries the yank and withdrawal times), after a yank, an un-yank or a
+takedown (R6.1), so the change is seen at once rather than within the index
 files' 60 seconds. Only these purge an index: a publish adds a line a stale
 read merely lacks, and purging on every publish would run into Cloudflare's
 purge rate limit. A refused purge changes nothing here: the yank stands, and
@@ -329,7 +383,7 @@ the 60-second bound still holds. The prefix also purges a package whose name
 extends this one (`money_x`), which costs only a cache miss.
 ---
 fn indexPurge(org: String, package: String) -> List[String] {
-	["/\(org)/\(package)"]
+	["/\(org)/\(package)", "/_/meta/\(org)/\(package)"]
 }
 
 ---
@@ -473,13 +527,16 @@ that the catalogue is stale rather than rebuilt. The index file is the authority
 the backfill repairs the row. `write` lets a failure surface, for the backfill.
 ---
 capability CatalogueRows {
-	fn publish(name: String, lines: List[Line]) -> Effect[Bool]
-	fn write(name: String, lines: List[Line]) -> Effect[()]
+	fn publish(name: String, lines: List[Line], records: List[PublishRecord]) -> Effect[Bool]
+	fn write(name: String, lines: List[Line], records: List[PublishRecord]) -> Effect[()]
 }
 
 provides CatalogueRows = WriterRows given Logger, Store {
-	fn publish(name: String, lines: List[Line]) -> Effect[Bool] {
-		let done <- CatalogueWriter(name).row.outcome(renderRow(catalogueRow(name, lines)))
+	fn publish(name: String, lines: List[Line], records: List[PublishRecord]) -> Effect[Bool] {
+		let done <- CatalogueWriter(name).row.outcome(renderRow(rowWithPublished(
+			catalogueRow(name, lines),
+			records
+		)))
 		match done {
 			Handled(_) => Effect.pure(true),
 			_ => {
@@ -489,7 +546,7 @@ provides CatalogueRows = WriterRows given Logger, Store {
 		}
 	}
 
-	fn write(name: String, lines: List[Line]) -> Effect[()] {
-		CatalogueWriter(name).row(renderRow(catalogueRow(name, lines)))
+	fn write(name: String, lines: List[Line], records: List[PublishRecord]) -> Effect[()] {
+		CatalogueWriter(name).row(renderRow(rowWithPublished(catalogueRow(name, lines), records)))
 	}
 }

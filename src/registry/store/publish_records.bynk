@@ -1,0 +1,515 @@
+// When, and by whom, a version was published (#31, design/2026-12-13-catalogue.md,
+// section 8): the records `PackageIndex` keeps beside its lines, and their
+// projection, `_/meta/<org>/<package>`, which `GET /_/meta/<org>/<package>`
+// serves. The records are data, not derived: the projection is what the export
+// copies, and a restore adopts its records back on a package's first call.
+context registry.store
+
+uses registry.paths
+consumes bynk { Logger, CallOutcome }
+consumes registry.admission { Line }
+consumes bynk.cloudflare { R2Object }
+
+---
+Who published a version, at organisation level only (design, section 8):
+a member of the organisation, a trusted publisher's repository, or an operator
+token. Never a token's digest and never a person's id or login: the export
+copies these records into a backup that is never pruned, so nothing here may be
+something that could not be erased on request.
+---
+type Publisher =
+	| Member
+	| Trusted(repository: String)
+	| OperatorToken
+
+---
+What the registry knows of one version's publication: when it was published
+(`None` when it can't be told, a backfill of a version whose archive is gone),
+whether that time is approximate (a backfill, from the archive's upload time),
+who published it, and when it was yanked and withdrawn. Kept beside the lines
+and never in a `Line`, so the signed line and the index file are untouched.
+---
+type PublishRecord = {
+	version: String,
+	at: Option[Int],
+	approximate: Bool,
+	by: Option[Publisher],
+	yankedAt: Option[Int],
+	withdrawnAt: Option[Int],
+}
+
+---
+The version of the meta object. As the catalogue's, it changes only for a
+removal or a retype of a field.
+---
+const MetaVersion: Int = 1
+
+---
+The longest repository a trusted publisher's record may name (design,
+decision 6).
+---
+const RepositoryLimit: Int = 140
+
+---
+Whether `repository` is the shape of a GitHub `owner/name`, within the limit:
+what may be recorded, and what may be served, of a trusted publisher.
+---
+fn validRepository(repository: String) -> Bool {
+	let parts = repository.split("/")
+	repository.length() <= RepositoryLimit
+		&& parts.length() == 2
+		&& parts.all((p) => p != "" && p.length() <= 100)
+		&& !repository.contains(" ")
+		&& !repository.contains("\"")
+		&& !repository.contains("\\")
+}
+
+---
+The record of `version`, if there is one.
+---
+fn recordOf(records: List[PublishRecord], version: String) -> Option[PublishRecord] {
+	records.filter((r) => r.version == version).first()
+}
+
+---
+A record with nothing known: what a version published before records were kept
+has until the backfill reads its archive's upload time.
+---
+fn unknownRecord(version: String) -> PublishRecord {
+	PublishRecord {
+		version: version,
+		at: None,
+		approximate: true,
+		by: None,
+		yankedAt: None,
+		withdrawnAt: None,
+	}
+}
+
+---
+`records` with the record of a version just published at `at` by `by`. A
+version that has a record keeps it: a retry keeps the first.
+---
+fn withRecord(records: List[PublishRecord], version: String, at: Int, by: Option[Publisher])
+	-> List[PublishRecord]
+{
+	match recordOf(records, version) {
+		Some(_) => records,
+		None => records.append(PublishRecord {
+			version: version,
+			at: Some(at),
+			approximate: false,
+			by: by,
+			yankedAt: None,
+			withdrawnAt: None,
+		}),
+	}
+}
+
+---
+The first time: `held` if there is one, else `at`.
+---
+fn firstTime(held: Option[Int], at: Int) -> Option[Int] {
+	match held {
+		Some(_) => held,
+		None => Some(at),
+	}
+}
+
+---
+`records` after `version` was yanked or un-yanked at `at`. A yank of a version
+already yanked keeps the first time, and an un-yank clears it. A version with
+no record gets one that knows only this.
+---
+fn yankedRecord(records: List[PublishRecord], version: String, yanked: Bool, at: Int)
+	-> List[PublishRecord]
+{
+	let held = records.filter((r) => r.version == version)
+	let base = recordOf(records, version).getOrElse(unknownRecord(version))
+	let next = PublishRecord {
+		...base,
+		yankedAt: if yanked { firstTime(base.yankedAt, at) } else { None },
+	}
+	if held.length() == 0 {
+		records.append(next)
+	} else {
+		records.map((r) => if r.version == version { next } else { r })
+	}
+}
+
+---
+`records` after `version` was withdrawn at `at`: yanked too, as the protocol
+requires, and withdrawn for good. The first times are kept.
+---
+fn withdrawnRecord(records: List[PublishRecord], version: String, at: Int) -> List[PublishRecord] {
+	let held = records.filter((r) => r.version == version)
+	let base = recordOf(records, version).getOrElse(unknownRecord(version))
+	let next = PublishRecord {
+		...base,
+		yankedAt: firstTime(base.yankedAt, at),
+		withdrawnAt: firstTime(base.withdrawnAt, at),
+	}
+	if held.length() == 0 {
+		records.append(next)
+	} else {
+		records.map((r) => if r.version == version { next } else { r })
+	}
+}
+
+---
+`records` with each version of `lines` that has none given an approximate record
+whose time is `times` for it (the backfill, section 8). A record that is there
+is never overwritten, except that one with no time yet (a yank of a version
+published before records) takes one if it can.
+---
+fn backfilled(records: List[PublishRecord], lines: List[Line], times: List[VersionTime])
+	-> List[PublishRecord]
+{
+	let timeOf = (v: String) => times.filter((t) => t.version == v).first().andThen((t) => t.at)
+	let filled = records.map((r) => if r.at.isNone() && r.approximate {
+		PublishRecord {
+			...r,
+			at: timeOf(r.version),
+		}
+	} else {
+		r
+	})
+	lines.fold(filled, (acc: List[PublishRecord], l: Line) => match recordOf(acc, l.version) {
+		Some(_) => acc,
+		None => acc.append(PublishRecord { ...unknownRecord(l.version), at: timeOf(l.version) }),
+	})
+}
+
+---
+The upload time a backfill found for a version's archive, if it has one.
+---
+type VersionTime = {
+	version: String,
+	at: Option[Int],
+}
+
+---
+Whether a backfill has anything to learn for `records`: some version of `lines`
+has no record, or one that has no time yet.
+---
+fn needsBackfill(records: List[PublishRecord], lines: List[Line]) -> Bool {
+	lines.any((l) => match recordOf(records, l.version) {
+		None => true,
+		Some(r) => r.at.isNone() && r.approximate,
+	})
+}
+
+---
+The organisation of a package name, as the meta object names a member's.
+---
+fn recordOrg(name: String) -> String {
+	match name.indexOf("/") {
+		Some(i) => name.slice(0, i),
+		None => "",
+	}
+}
+
+---
+A publisher as the meta object and the catalogue write it: `kind` for the UI
+to choose its words, the organisation for a member (the package's own) and the
+repository for a trusted publisher. Nothing else, ever.
+---
+fn renderBy(name: String, by: Publisher) -> String {
+	match by {
+		Member => "{\"kind\":\"member\",\"org\":".concat(Json.encode(recordOrg(name))).concat("}"),
+		Trusted(repository) => "{\"kind\":\"trusted\",\"repository\":".concat(Json.encode(
+			repository
+		)).concat("}"),
+		OperatorToken => "{\"kind\":\"operator\"}",
+	}
+}
+
+fn renderOptionalInt(v: Option[Int]) -> String {
+	match v {
+		Some(n) => "\(n)",
+		None => "null",
+	}
+}
+
+---
+One version's entry in the meta object.
+---
+fn renderEntry(name: String, r: PublishRecord) -> String {
+	let by = match r.by {
+		Some(p) => renderBy(name, p),
+		None => "null",
+	}
+	"{\"at\":"
+		.concat(renderOptionalInt(r.at))
+		.concat(",\"approximate\":")
+		.concat(if r.approximate { "true" } else { "false" })
+		.concat(",\"by\":")
+		.concat(by)
+		.concat(",\"yankedAt\":")
+		.concat(renderOptionalInt(r.yankedAt))
+		.concat(",\"withdrawnAt\":")
+		.concat(renderOptionalInt(r.withdrawnAt))
+		.concat("}")
+}
+
+---
+The meta object of package `name`: one entry for each of its versions, in
+publish order, so the same state gives the same bytes. A version with no record
+is there all the same, with no time and no publisher, and approximate. Nothing
+in it is a digest, a login or an id.
+---
+fn renderMeta(name: String, lines: List[Line], records: List[PublishRecord]) -> String {
+	let body = lines.fold("", (text: String, l: Line) => text.concat(if text == "" {
+		""
+	} else {
+		","
+	}).concat(Json.encode(l.version)).concat(":").concat(renderEntry(
+		name,
+		recordOf(records, l.version).getOrElse(unknownRecord(l.version))
+	)))
+	"{\"v\":".concat("\(MetaVersion)").concat(",\"versions\":{").concat(body).concat("}}")
+}
+
+---
+A publisher as the meta object reads it back.
+---
+type MetaBy = {
+	kind: String,
+	org: Option[String],
+	repository: Option[String],
+}
+
+type MetaEntry = {
+	at: Option[Int],
+	approximate: Bool,
+	by: Option[MetaBy],
+	yankedAt: Option[Int],
+	withdrawnAt: Option[Int],
+}
+
+type MetaDocument = {
+	v: Int,
+	versions: Map[String, MetaEntry],
+}
+
+---
+A publisher read back from the meta object. A kind this code doesn't know, or a
+repository that isn't the shape of one, is no publisher, never a guess.
+---
+fn publisherFrom(by: Option[MetaBy]) -> Option[Publisher] {
+	match by {
+		None => None,
+		Some(b) => if b.kind == "member" {
+			Some(Member)
+		} else {
+			if b.kind == "operator" {
+				Some(OperatorToken)
+			} else {
+				if b.kind == "trusted" {
+					match b.repository {
+						Some(r) => if validRepository(r) { Some(Trusted(r)) } else { None },
+						None => None,
+					}
+				} else {
+					None
+				}
+			}
+		},
+	}
+}
+
+---
+The records a meta object holds, for a restore's adoption. A document newer
+than this code reads is an error, never a guess; so is one that doesn't decode.
+Only the versions `lines` has are taken: an entry for another version is
+dropped.
+---
+fn parseMeta(text: String, lines: List[Line]) -> Result[List[PublishRecord], String] {
+	match Json.decode[MetaDocument](text) {
+		Err(_) => Err("a meta object doesn't decode"),
+		Ok(doc) => if doc.v > MetaVersion {
+			Err("a meta object is newer than this code reads")
+		} else {
+			let none: List[PublishRecord] = []
+			Ok(lines.fold(none, (acc: List[PublishRecord], l: Line) => match doc.versions.get(
+				l.version
+			) {
+				None => acc,
+				Some(e) => acc.append(PublishRecord {
+					version: l.version,
+					at: e.at,
+					approximate: e.approximate,
+					by: publisherFrom(e.by),
+					yankedAt: e.yankedAt,
+					withdrawnAt: e.withdrawnAt,
+				}),
+			}))
+		},
+	}
+}
+
+---
+The `published` of a catalogue row or entry: the latest version's time, whether
+it is approximate, and its publisher.
+---
+type PublishedOut = {
+	at: Option[Int],
+	approximate: Option[Bool],
+	by: Option[MetaBy],
+}
+
+---
+The row's `published` for the version `latest`, from `records`: `None` when
+there is no `latest` or nothing is known of it (no time and no publisher).
+---
+fn publishedOf(name: String, latest: Option[String], records: List[PublishRecord])
+	-> Option[PublishedOut]
+{
+	latest
+		.andThen((v) => recordOf(records, v))
+		.filter((r) => r.at.isSome() || r.by.isSome())
+		.map((r) => PublishedOut {
+			at: r.at,
+			approximate: if r.approximate { Some(true) } else { None },
+			by: r.by.map((p) => byOut(name, p)),
+		})
+}
+
+---
+A publisher as the row holds it.
+---
+fn byOut(name: String, p: Publisher) -> MetaBy {
+	match p {
+		Member => MetaBy {
+			kind: "member",
+			org: Some(recordOrg(name)),
+			repository: None,
+		},
+		Trusted(repository) => MetaBy {
+			kind: "trusted",
+			org: None,
+			repository: Some(repository),
+		},
+		OperatorToken => MetaBy {
+			kind: "operator",
+			org: None,
+			repository: None,
+		},
+	}
+}
+
+---
+A row's or an entry's `published` as the catalogue writes it: `at`, then
+`approximate` only when it is, then `by` only when known.
+---
+fn renderPublished(p: PublishedOut) -> String {
+	let by = match p.by {
+		None => "",
+		Some(b) => ",\"by\":".concat(match b.kind {
+			"member" => "{\"kind\":\"member\",\"org\":"
+				.concat(Json.encode(b.org.getOrElse("")))
+				.concat("}"),
+			"trusted" => "{\"kind\":\"trusted\",\"repository\":".concat(Json.encode(
+				b.repository.getOrElse("")
+			)).concat("}"),
+			_ => "{\"kind\":\"operator\"}",
+		}),
+	}
+	"{\"at\":".concat(renderOptionalInt(p.at)).concat(if p.approximate == Some(true) {
+		",\"approximate\":true"
+	} else {
+		""
+	}).concat(by).concat("}")
+}
+
+---
+The bucket key of a package's meta object, from its `org/package` name.
+---
+fn packageMetaKey(name: String) -> Option[String] {
+	match name.indexOf("/") {
+		None => None,
+		Some(i) => metaKey(recordOrg(name), name.slice(i + 1, name.length())),
+	}
+}
+
+---
+A package's publish records and their projection. `known` is the agent's own
+records once it has adopted, else what its meta object holds (a restore: the
+backup carried `_/meta/` with the packages), so precise times and publishers
+survive. A meta object that can't be read is logged and counts as none: a
+publish never fails for its records. `project` writes the meta object by the
+stateless `CatalogueWriter`, called with `.outcome` (ADR 0944), so a fault is
+a warning and a `false`, never a failed change; the next change, a retry or the
+export's repair writes it again. `uploaded` is the time an archive was stored,
+for the backfill.
+---
+capability PublishRecords {
+	fn known(
+		name: String,
+		adopted: Bool,
+		lines: List[Line],
+		held: List[PublishRecord]
+	) -> Effect[List[PublishRecord]]
+	fn project(name: String, lines: List[Line], records: List[PublishRecord]) -> Effect[Bool]
+	fn write(name: String, lines: List[Line], records: List[PublishRecord]) -> Effect[()]
+	fn times(lines: List[Line]) -> Effect[List[VersionTime]]
+}
+
+provides PublishRecords = BucketRecords given Logger, Store {
+	fn known(
+		name: String,
+		adopted: Bool,
+		lines: List[Line],
+		held: List[PublishRecord]
+	) -> Effect[List[PublishRecord]] {
+		if adopted {
+			Effect.pure(held)
+		} else {
+			let none: List[PublishRecord] = []
+			let Some(key) = packageMetaKey(name) else { Effect.pure(none) }
+			let found <- Store.get(key)
+			let Some(b) = found else { Effect.pure(none) }
+			let Some(text) = b.decodeUtf8() else {
+				let _ <- Logger.warn(
+					"the meta object of \(name) isn't UTF-8: its records are not adopted"
+				)
+				Effect.pure(none)
+			}
+			match parseMeta(text, lines) {
+				Ok(records) => Effect.pure(records),
+				Err(why) => {
+					let _ <- Logger.warn("\(why) (\(name)): its records are not adopted")
+					Effect.pure(none)
+				},
+			}
+		}
+	}
+
+	fn project(name: String, lines: List[Line], records: List[PublishRecord]) -> Effect[Bool] {
+		let done <- CatalogueWriter(name).meta.outcome(renderMeta(name, lines, records))
+		match done {
+			Handled(_) => Effect.pure(true),
+			_ => {
+				let _ <- Logger.warn("the meta object of \(name) wasn't written")
+				Effect.pure(false)
+			},
+		}
+	}
+
+	fn write(name: String, lines: List[Line], records: List[PublishRecord]) -> Effect[()] {
+		CatalogueWriter(name).meta(renderMeta(name, lines, records))
+	}
+
+	fn times(lines: List[Line]) -> Effect[List[VersionTime]] {
+		lines.traverse((l) => match archiveName(l.checksum) {
+			None => Effect.pure(VersionTime { version: l.version, at: None }),
+			Some(key) => {
+				let held <- Store.head(key)
+				Effect.pure(VersionTime {
+					version: l.version,
+					at: held.map((o) => o.uploaded.toEpochMillis()),
+				})
+			},
+		})
+	}
+}

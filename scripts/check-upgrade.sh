@@ -22,6 +22,12 @@
 # production has one if it has run). There is no migration on purpose; the
 # check keeps that honest, and fails if it ever changes silently.
 #
+# The publish records (#31) are new state: `PackageIndex` gains `published`,
+# which the schema lock classifies as additive, so nothing is migrated. The older
+# tree recorded no time and no publisher, and this tree reads its lines and serves
+# `/_/meta/` for them approximately and anonymously after the backfill (the
+# archive's upload time, no publisher, none at all for a withdrawn version).
+#
 # The package catalogue (#30) is derived, so it is not migrated either: the older
 # tree publishes two versions of a package, yanks one, and blocks a second
 # organisation that holds a package; this tree then has no catalogue (404) until
@@ -429,9 +435,33 @@ p = d["packages"][0]
 # 0.1.0 yanked, 0.1.5 withdrawn (which is yanked too), 0.2.0 live.
 assert (p["versions"], p["yanked"], p["withdrawn"], p["latest"], p["allYanked"]) == (3, 2, 1, "0.2.0", False), p
 assert d["version"] == 1 and d["count"] == 1 and d["next"] is None, d
+# The entry's publish time is the approximate one the backfill read from the
+# archive (#31): the older tree recorded none, and a backfill invents no publisher.
+pub = p["published"]
+assert isinstance(pub["at"], int) and pub["approximate"] is True and "by" not in pub, pub
+PY
+# The older tree published with no record of when or by whom. Its lines read
+# here, and the backfill gave each version an approximate, anonymous record: the
+# time its archive was stored, no publisher, no yank time it can't know, and no
+# time at all for the withdrawn version, whose archive is gone (#31).
+meta="$url/_/meta/$org/probe"
+[[ "$(code "$meta")" == 200 ]] || fail "this tree doesn't serve the older tree's package's publish records after the backfill"
+meta_doc="$(curl -s "$meta")"
+python3 - "$meta_doc" <<'PY' || fail "the approximate publish records are wrong: $meta_doc"
+import json, sys
+m = json.loads(sys.argv[1])
+assert m["v"] == 1 and sorted(m["versions"]) == ["0.1.0", "0.1.5", "0.2.0"], m
+for version in ("0.1.0", "0.2.0"):
+    v = m["versions"][version]
+    assert isinstance(v["at"], int) and v["at"] > 0 and v["approximate"] is True and v["by"] is None, (version, v)
+gone = m["versions"]["0.1.5"]
+assert gone["at"] is None and gone["approximate"] is True and gone["by"] is None, gone
+for v in m["versions"].values():
+    assert v["yankedAt"] is None and v["withdrawnAt"] is None, v  # the older tree kept no times
 PY
 backfill >/dev/null
 [[ "$(curl -s "$url/_/catalogue.json")" == "$doc" ]] || fail "a second backfill changed the catalogue"
+[[ "$(curl -s "$meta")" == "$meta_doc" ]] || fail "a second backfill changed the approximate publish records"
 # A publish after the upgrade: the row is written at once and the next tick assembles it.
 put_version "$kept" "$org" 0.3.0
 curl -s -o /dev/null "$url/__scheduled?cron=*+*+*+*+*"
@@ -439,6 +469,15 @@ python3 - "$(curl -s "$url/_/catalogue.json")" <<'PY' || fail "a publish after t
 import json, sys
 p = json.loads(sys.argv[1])["packages"][0]
 assert (p["versions"], p["latest"], p["yanked"]) == (4, "0.3.0", 2), p
+# The version published after the upgrade has a precise time, and the older ones keep their approximate ones.
+assert isinstance(p["published"]["at"], int) and "approximate" not in p["published"], p
+PY
+python3 - "$(curl -s "$meta")" "$meta_doc" <<'PY' || fail "a publish after the upgrade isn't recorded precisely beside the approximate ones"
+import json, sys
+now, before = json.loads(sys.argv[1])["versions"], json.loads(sys.argv[2])["versions"]
+assert now["0.3.0"]["approximate"] is False and isinstance(now["0.3.0"]["at"], int), now
+for version, v in before.items():
+    assert now[version] == v, (version, now[version], v)
 PY
 # A repeat of the takedown the older tree logged is still 409 with the catalogue
 # served: its record says `none`, which is done.

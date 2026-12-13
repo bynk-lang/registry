@@ -122,6 +122,7 @@ suite registry.store {
 			yanked: 2,
 			withdrawn: 1,
 			allYanked: false,
+			published: None,
 		}
 		expect renderRow(
 			row
@@ -134,6 +135,7 @@ suite registry.store {
 			yanked: 1,
 			withdrawn: 0,
 			allYanked: true,
+			published: None,
 		}
 		expect renderRow(none).contains("\"latest\":null")
 		expect renderDocument(
@@ -155,6 +157,7 @@ suite registry.store {
 			yanked: 2,
 			withdrawn: 1,
 			allYanked: false,
+			published: None,
 		}
 		expect readRow(renderRow(row)) == Usable(row)
 		// A field this code doesn't know is dropped, not refused (design, section 4).
@@ -178,6 +181,7 @@ suite registry.store {
 			yanked: yanked,
 			withdrawn: withdrawn,
 			allYanked: yanked == versions,
+			published: None,
 		}
 		let rows = [
 			row("zed/last", 1, 0, 0),
@@ -226,22 +230,22 @@ suite registry.store {
 		let row = () => Store.get("_/catalogue/acme/money").map((o) => o
 			.andThen((b) => b.decodeUtf8())
 			.andThen((t) => rowFrom(t)))
-		let _ <- PackageIndex("acme/money").append(sample("1.0.0"))
-		let _ <- PackageIndex("acme/money").append(sample("1.1.0"))
+		let _ <- PackageIndex("acme/money").append(sample("1.0.0"), 1000, None)
+		let _ <- PackageIndex("acme/money").append(sample("1.1.0"), 1000, None)
 		let a <- row()
 		expect a is Some(r) && r.latest == Some("1.1.0") && r.versions == 2 && r.yanked == 0
-		let _ <- PackageIndex("acme/money").setYanked("1.1.0", true)
+		let _ <- PackageIndex("acme/money").setYanked("1.1.0", true, 1000)
 		let b <- row()
 		expect b is Some(r) && r.latest == Some("1.0.0") && r.yanked == 1 && !r.allYanked
-		let _ <- PackageIndex("acme/money").setYanked("1.1.0", false)
+		let _ <- PackageIndex("acme/money").setYanked("1.1.0", false, 1000)
 		let c <- row()
 		expect c is Some(r) && r.latest == Some("1.1.0") && r.yanked == 0
-		let _ <- PackageIndex("acme/money").withdraw("1.1.0", "malware")
+		let _ <- PackageIndex("acme/money").withdraw("1.1.0", "malware", 1000)
 		let d <- row()
 		expect d is Some(r) && r.latest == Some("1.0.0") && r.yanked == 1 && r.withdrawn == 1
 		// A retry of a published tree rewrites the row too: it repairs a lost one.
 		let _ <- Store.delete("_/catalogue/acme/money")
-		let retried <- PackageIndex("acme/money").append(sample("1.0.0"))
+		let retried <- PackageIndex("acme/money").append(sample("1.0.0"), 1000, None)
 		expect retried is Retry(_)
 		let e <- row()
 		expect e is Some(r) && r.versions == 2 && r.withdrawn == 1
@@ -259,19 +263,19 @@ suite registry.store {
 			withdrawn: None,
 			sig: "c2ln",
 		}
-		let _ <- PackageIndex("acme/money").append(sample("1.0.0", "sha256-AAAA"))
-		let _ <- PackageIndex("acme/money").withdraw("1.0.0", "malware")
+		let _ <- PackageIndex("acme/money").append(sample("1.0.0", "sha256-AAAA"), 1000, None)
+		let _ <- PackageIndex("acme/money").withdraw("1.0.0", "malware", 1000)
 		let before <- Store.get("_/catalogue/acme/money")
-		let other <- PackageIndex("acme/money").append(sample("1.0.0", "sha256-BBBB"))
+		let other <- PackageIndex("acme/money").append(sample("1.0.0", "sha256-BBBB"), 1000, None)
 		expect other is Withdrawn
-		let unyank <- PackageIndex("acme/money").setYanked("1.0.0", false)
+		let unyank <- PackageIndex("acme/money").setYanked("1.0.0", false, 1000)
 		expect unyank is WithdrawnFinal
-		let missing <- PackageIndex("acme/money").setYanked("9.9.9", true)
+		let missing <- PackageIndex("acme/money").setYanked("9.9.9", true, 1000)
 		expect missing is NoSuchVersion
 		let same <- Store.get("_/catalogue/acme/money")
 		expect same == before
-		let _ <- PackageIndex("acme/other").append(sample("1.0.0", "sha256-AAAA"))
-		let clash <- PackageIndex("acme/other").append(sample("1.0.0", "sha256-CCCC"))
+		let _ <- PackageIndex("acme/other").append(sample("1.0.0", "sha256-AAAA"), 1000, None)
+		let clash <- PackageIndex("acme/other").append(sample("1.0.0", "sha256-CCCC"), 1000, None)
 		expect clash is Exists
 		let held <- Store.get("_/catalogue/acme/other")
 		expect held
@@ -293,14 +297,14 @@ suite registry.store {
 			withdrawn: None,
 			sig: "c2ln",
 		}
-		let first <- PackageIndex("acme/money").append(sample("1.0.0"))
+		let first <- PackageIndex("acme/money").append(sample("1.0.0"), 1000, None)
 		expect first is Fresh(_)
-		let _ <- PackageIndex("acme/money").append(sample("1.1.0"))
-		let yank <- PackageIndex("acme/money").setYanked("1.0.0", true)
+		let _ <- PackageIndex("acme/money").append(sample("1.1.0"), 1000, None)
+		let yank <- PackageIndex("acme/money").setYanked("1.0.0", true, 1000)
 		expect yank is Changed(_)
-		let unyank <- PackageIndex("acme/money").setYanked("1.0.0", false)
+		let unyank <- PackageIndex("acme/money").setYanked("1.0.0", false, 1000)
 		expect unyank is Changed(_)
-		let down <- PackageIndex("acme/money").withdraw("1.1.0", "malware")
+		let down <- PackageIndex("acme/money").withdraw("1.1.0", "malware", 1000)
 		expect down is WithdrawnNow(_, _, _)
 		let lines <- PackageIndex("acme/money").snapshot()
 		expect lines is Ok(ls) && ls.map((l) => l.withdrawn.isSome()) == [false, true]
@@ -322,7 +326,7 @@ suite registry.store {
 			withdrawn: None,
 			sig: "c2ln",
 		}
-		let _ <- PackageIndex("acme/money").append(sample)
+		let _ <- PackageIndex("acme/money").append(sample, 1000, None)
 		let synced <- Catalogue(CatalogueKey).sync()
 		expect synced == NotReady
 		expect Store.putWith called 0 times
@@ -342,9 +346,9 @@ suite registry.store {
 			withdrawn: None,
 			sig: "c2ln",
 		}
-		let _ <- PackageIndex("zed/last").append(sample("zed/last", "0.1.0"))
-		let _ <- PackageIndex("acme/money").append(sample("acme/money", "1.0.0"))
-		let _ <- PackageIndex("acme/money").append(sample("acme/money", "2.0.0-beta.1"))
+		let _ <- PackageIndex("zed/last").append(sample("zed/last", "0.1.0"), 1000, None)
+		let _ <- PackageIndex("acme/money").append(sample("acme/money", "1.0.0"), 1000, None)
+		let _ <- PackageIndex("acme/money").append(sample("acme/money", "2.0.0-beta.1"), 1000, None)
 		let _ <- CatalogueWriter(MarkerWriter).ready()
 		let first <- Catalogue(CatalogueKey).sync()
 		expect first == Wrote(2)
@@ -373,10 +377,10 @@ suite registry.store {
 			withdrawn: None,
 			sig: "c2ln",
 		}
-		let _ <- PackageIndex("acme/money").append(sample("1.0.0"))
+		let _ <- PackageIndex("acme/money").append(sample("1.0.0"), 1000, None)
 		let _ <- CatalogueWriter(MarkerWriter).ready()
 		let _ <- Catalogue(CatalogueKey).sync()
-		let _ <- PackageIndex("acme/money").setYanked("1.0.0", true)
+		let _ <- PackageIndex("acme/money").setYanked("1.0.0", true, 1000)
 		let after <- Catalogue(CatalogueKey).sync()
 		expect after == Wrote(1)
 		let served <- Store.get("_/served/catalogue.json")
@@ -390,6 +394,7 @@ suite registry.store {
 			yanked: 0,
 			withdrawn: 0,
 			allYanked: false,
+			published: None,
 		}
 		let forwards = renderDocument(7, listedRows([rowOf("a/y"), rowOf("b/x"), rowOf("c/z")], []))
 		let backwards = renderDocument(
@@ -411,12 +416,12 @@ suite registry.store {
 			withdrawn: None,
 			sig: "c2ln",
 		}
-		let _ <- PackageIndex("acme/money").append(sample("acme/money", "1.0.0"))
-		let _ <- PackageIndex("acme/gone").append(sample("acme/gone", "1.0.0"))
-		let _ <- PackageIndex("acme/gone").withdraw("1.0.0", "malware")
-		let _ <- PackageIndex("acme/yanked").append(sample("acme/yanked", "1.0.0"))
-		let _ <- PackageIndex("acme/yanked").setYanked("1.0.0", true)
-		let _ <- PackageIndex("evil/pkg").append(sample("evil/pkg", "1.0.0"))
+		let _ <- PackageIndex("acme/money").append(sample("acme/money", "1.0.0"), 1000, None)
+		let _ <- PackageIndex("acme/gone").append(sample("acme/gone", "1.0.0"), 1000, None)
+		let _ <- PackageIndex("acme/gone").withdraw("1.0.0", "malware", 1000)
+		let _ <- PackageIndex("acme/yanked").append(sample("acme/yanked", "1.0.0"), 1000, None)
+		let _ <- PackageIndex("acme/yanked").setYanked("1.0.0", true, 1000)
+		let _ <- PackageIndex("evil/pkg").append(sample("evil/pkg", "1.0.0"), 1000, None)
 		let _ <- CatalogueWriter("evil").marker(true)
 		let _ <- CatalogueWriter(MarkerWriter).ready()
 		let done <- Catalogue(CatalogueKey).sync()
@@ -446,6 +451,7 @@ suite registry.store {
 				yanked: 0,
 				withdrawn: 0,
 				allYanked: false,
+				published: None,
 			}))
 		)
 		let _ <- Store.put(
@@ -504,6 +510,7 @@ suite registry.store {
 				yanked: 0,
 				withdrawn: 0,
 				allYanked: false,
+				published: None,
 			}))
 		)
 		let ticked <- catalogueTick.schedule("* * * * *", Instant.fromEpochMillis(0))
@@ -536,16 +543,20 @@ suite registry.store {
 		let _ <- Store.put("_/catalogue/_ready", Bytes.fromUtf8("1"))
 		let _ <- Store.put("_/catalogue/_blocked/evil", Bytes.fromUtf8("1"))
 		let _ <- Store.put("_/served/catalogue.json", Bytes.fromUtf8("doc"))
-		let _ <- PackageIndex("acme/money").append(line)
+		let _ <- PackageIndex("acme/money").append(line, 1000, None)
 		let _ <- Exporter.tick(0)
 		let copied <- Exporter.tick(1)
-		expect copied is Copied(3)
+		// config.json, the archive, the index file and the meta object (#31: not
+		// derived, so it is backed up).
+		expect copied is Copied(4)
 		let done <- Exporter.tick(2)
 		expect done is Finished(p)
-			&& p.objects == 3
-			&& p.copied == 3
+			&& p.objects == 4
+			&& p.copied == 4
 			&& p.packages == 1
 			&& p.failures == 0
+		let meta <- Backup.head("_/meta/acme/money")
+		expect meta.isSome()
 		let row <- Backup.head("_/catalogue/acme/money")
 		expect row == None
 		let ready <- Backup.head("_/catalogue/_ready")
@@ -588,7 +599,7 @@ suite registry.store {
 			withdrawn: None,
 			sig: "c2ln",
 		}
-		let _ <- PackageIndex("acme/money").append(sample)
+		let _ <- PackageIndex("acme/money").append(sample, 1000, None)
 		let before <- catalogueStatus.GET("/_/status/catalogue") by Visitor
 		expect before is Ok(s)
 			&& s.rows == 1
@@ -601,7 +612,7 @@ suite registry.store {
 		let _ <- Catalogue(CatalogueKey).sync()
 		let current <- catalogueStatus.GET("/_/status/catalogue") by Visitor
 		expect current is Ok(s) && s.rows == 1 && s.inSync && s.generated.isSome()
-		let _ <- PackageIndex("acme/money").setYanked("1.0.0", true)
+		let _ <- PackageIndex("acme/money").setYanked("1.0.0", true, 1000)
 		let moved <- catalogueStatus.GET("/_/status/catalogue") by Visitor
 		expect moved is Ok(s) && !s.inSync
 	}
@@ -615,6 +626,7 @@ suite registry.store {
 			yanked: 0,
 			withdrawn: 0,
 			allYanked: false,
+			published: None,
 		})
 		// A row that claims another package's name is listed under its own key's.
 		let _ <- Store.put("_/catalogue/acme/money", Bytes.fromUtf8(body("evil/impostor")))

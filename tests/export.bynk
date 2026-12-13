@@ -67,7 +67,7 @@ suite registry.store {
 		}
 		let _ <- Store.put("config.json", Bytes.fromUtf8("{}"))
 		let _ <- Store.put("_/dl/sha256/00", Bytes.fromUtf8("tree"))
-		let _ <- PackageIndex("acme/money").append(line)
+		let _ <- PackageIndex("acme/money").append(line, 1000, None)
 		let ann = GitHubUser {
 			id: 1,
 			login: "ann",
@@ -77,17 +77,20 @@ suite registry.store {
 		let started <- Exporter.tick(0)
 		expect started is Started
 		let copied <- Exporter.tick(1)
-		expect copied is Copied(3)
+		expect copied is Copied(4)
 		let finished <- Exporter.tick(2)
 		expect finished is Finished(p)
-			&& p.objects == 3
-			&& p.copied == 3
+			&& p.objects == 4
+			&& p.copied == 4
 			&& p.packages == 1
 			&& p.organisations == 1
 			&& p.failures == 0
 			&& p.finishedAt == Some(2)
 		let archive <- Backup.get("_/dl/sha256/00")
 		expect archive == Some(Bytes.fromUtf8("tree"))
+		let meta <- Backup.get("_/meta/acme/money")
+		let original <- Store.get("_/meta/acme/money")
+		expect meta.isSome() && meta == original
 		let lines <- Backup.get("agents/packages/acme/money.json")
 		expect lines == Some(Bytes.fromUtf8(Json.encode([line])))
 		let org <- Backup.get("agents/orgs/acme.json")
@@ -95,7 +98,7 @@ suite registry.store {
 		let early <- Exporter.tick(3)
 		expect early is Waiting
 		let progress <- status.GET("/_/status/export") by Visitor
-		expect progress is Ok(s) && s.phase == "idle" && s.last.map((l) => l.copied) == Some(3)
+		expect progress is Ok(s) && s.phase == "idle" && s.last.map((l) => l.copied) == Some(4)
 	}
 
 	case "the next pass copies only what changed" {
@@ -111,16 +114,16 @@ suite registry.store {
 			sig: "c2ln",
 		}
 		let _ <- Store.put("_/dl/sha256/00", Bytes.fromUtf8("tree"))
-		let _ <- PackageIndex("acme/money").append(sample("1.0.0"))
+		let _ <- PackageIndex("acme/money").append(sample("1.0.0"), 1000, None)
 		let _ <- Exporter.tick(0)
 		let _ <- Exporter.tick(1)
 		let _ <- Exporter.tick(2)
-		let _ <- PackageIndex("acme/money").append(sample("1.1.0"))
+		let _ <- PackageIndex("acme/money").append(sample("1.1.0"), 1000, None)
 		let day = 24 * 60 * 60 * 1000
 		let again <- Exporter.tick(day)
 		expect again is Started
 		let _ <- Exporter.tick(day + 1)
 		let finished <- Exporter.tick(day + 2)
-		expect finished is Finished(p) && p.objects == 2 && p.copied == 1 && p.packages == 1
+		expect finished is Finished(p) && p.objects == 3 && p.copied == 2 && p.packages == 1
 	}
 }

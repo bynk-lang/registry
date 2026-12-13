@@ -99,6 +99,14 @@ field_of() { python3 -c 'import json,sys; print(json.loads(sys.argv[1])[sys.argv
 packages_of() { python3 -c 'import json,sys; print(json.dumps(json.loads(sys.argv[1])["packages"]))' "$1"; }
 backfill
 catalogue_before="$(packages_of "$(curl -s "$url/_/catalogue.json")")"
+# The publish record (#31): the publish time was recorded with the version, and
+# the export must carry it, since it can't be derived.
+meta_before="$(curl -s "$url/_/meta/$org/greeting")"
+python3 - "$meta_before" <<'PY' || fail "the publish record isn't precise: $meta_before"
+import json, sys
+v = json.loads(sys.argv[1])["versions"]["0.1.0"]
+assert isinstance(v["at"], int) and v["at"] > 0 and v["approximate"] is False, v
+PY
 [[ "$catalogue_before" == *"$org/greeting"* ]] || fail "the catalogue doesn't list what was published: $catalogue_before"
 
 # The pass is also the catalogue's repair (#30, design section 5): it writes each
@@ -179,6 +187,9 @@ for derived in "_/catalogue/$org/greeting" _/catalogue/_ready _/served/catalogue
 done
 get config.json
 get "$org/greeting"
+get "_/meta/$org/greeting"
+[[ "$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])), sort_keys=True))' "$work/restored/_/meta/$org/greeting")" == "$(python3 -c 'import json,sys; print(json.dumps(json.loads(sys.argv[1]), sort_keys=True))' "$meta_before")" ]] ||
+  fail "the backup's publish record isn't the one served"
 get "agents/packages/$org/greeting.json"
 for key in $(python3 - "$work/restored/$org/greeting" <<'PY'
 import base64, json, sys
@@ -195,7 +206,8 @@ indexed = [json.loads(l) for l in open(f"{root}/{name}") if l.strip()]
 assert [l["checksum"] for l in exported] == [l["checksum"] for l in indexed], (exported, indexed)
 PY
 rm -rf "$work/restored/agents"
-(cd "$work" && "$here/seed/seed.sh" "$work/restored" --bucket registry-store-store --local --persist-to "$work/fresh") >/dev/null
+# `--restore` carries `_/meta/` (the publish records) back with the packages.
+(cd "$work" && "$here/seed/seed.sh" "$work/restored" --bucket registry-store-store --restore --local --persist-to "$work/fresh") >/dev/null
 start_dev "$work/fresh"
 
 # The restored registry has no catalogue until the backfill, and the backfill
@@ -204,6 +216,11 @@ start_dev "$work/fresh"
 backfill
 [[ "$(packages_of "$(curl -s "$url/_/catalogue.json")")" == "$catalogue_before" ]] || fail "a restore and a backfill gave a different catalogue"
 echo "check-export: the backup holds no catalogue object, and a restore plus a backfill gives the same catalogue"
+# The restored publish record is the precise one: the restored agent adopted it on
+# its first call (the backfill's), and the backfill learned nothing approximate.
+[[ "$(python3 -c 'import json,sys; print(json.dumps(json.loads(sys.argv[1]), sort_keys=True))' "$(curl -s "$url/_/meta/$org/greeting")")" == "$(python3 -c 'import json,sys; print(json.dumps(json.loads(sys.argv[1]), sort_keys=True))' "$meta_before")" ]] ||
+  fail "a restore changed the publish record: $(curl -s "$url/_/meta/$org/greeting")"
+echo "check-export: a restore keeps the precise publish time"
 
 # 5. The restored registry serves what was published, verified as any client
 # would, and a consumer resolves and locks it.

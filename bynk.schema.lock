@@ -793,7 +793,7 @@ path = "trusted#1.workflow"
 type = "String"
 
 [agents."registry.store.PackageIndex"]
-version = 1
+version = 2
 floor = 1
 
 [[agents."registry.store.PackageIndex".shapes]]
@@ -823,6 +823,104 @@ type = "List"
 [[agents."registry.store.PackageIndex".shapes.fields.paths]]
 path = "lines[]"
 type = "Line"
+
+[[agents."registry.store.PackageIndex".shapes]]
+version = 2
+additive = true
+
+[[agents."registry.store.PackageIndex".shapes.fields]]
+name = "adopted"
+kind = "Cell"
+type = "Bool"
+refinement = "Bool"
+
+[[agents."registry.store.PackageIndex".shapes.fields.paths]]
+path = "adopted"
+type = "Bool"
+
+[[agents."registry.store.PackageIndex".shapes.fields]]
+name = "lines"
+kind = "Cell"
+type = "List[Line]"
+refinement = "List[Line]"
+
+[[agents."registry.store.PackageIndex".shapes.fields.paths]]
+path = "lines"
+type = "List"
+
+[[agents."registry.store.PackageIndex".shapes.fields.paths]]
+path = "lines[]"
+type = "Line"
+
+[[agents."registry.store.PackageIndex".shapes.fields]]
+name = "published"
+kind = "Cell"
+type = "List[{approximate: Bool, at: Option[Int], by: Option[|Member|OperatorToken|Trusted(repository: String)], version: String, withdrawnAt: Option[Int], yankedAt: Option[Int]}]"
+refinement = "List[{approximate: Bool, at: Option[Int], by: Option[|Member|OperatorToken|Trusted(repository: String)], version: String, withdrawnAt: Option[Int], yankedAt: Option[Int]}]"
+
+[[agents."registry.store.PackageIndex".shapes.fields.paths]]
+path = "published"
+type = "List"
+
+[[agents."registry.store.PackageIndex".shapes.fields.paths]]
+path = "published[]"
+type = "{}"
+
+[[agents."registry.store.PackageIndex".shapes.fields.paths]]
+path = "published[].approximate"
+type = "Bool"
+
+[[agents."registry.store.PackageIndex".shapes.fields.paths]]
+path = "published[].at"
+type = "Option"
+
+[[agents."registry.store.PackageIndex".shapes.fields.paths]]
+path = "published[].at?"
+type = "Int"
+
+[[agents."registry.store.PackageIndex".shapes.fields.paths]]
+path = "published[].by"
+type = "Option"
+
+[[agents."registry.store.PackageIndex".shapes.fields.paths]]
+path = "published[].by?"
+type = "|"
+
+[[agents."registry.store.PackageIndex".shapes.fields.paths]]
+path = "published[].by?|Member"
+type = "variant"
+
+[[agents."registry.store.PackageIndex".shapes.fields.paths]]
+path = "published[].by?|OperatorToken"
+type = "variant"
+
+[[agents."registry.store.PackageIndex".shapes.fields.paths]]
+path = "published[].by?|Trusted"
+type = "variant"
+
+[[agents."registry.store.PackageIndex".shapes.fields.paths]]
+path = "published[].by?|Trusted.repository"
+type = "String"
+
+[[agents."registry.store.PackageIndex".shapes.fields.paths]]
+path = "published[].version"
+type = "String"
+
+[[agents."registry.store.PackageIndex".shapes.fields.paths]]
+path = "published[].withdrawnAt"
+type = "Option"
+
+[[agents."registry.store.PackageIndex".shapes.fields.paths]]
+path = "published[].withdrawnAt?"
+type = "Int"
+
+[[agents."registry.store.PackageIndex".shapes.fields.paths]]
+path = "published[].yankedAt"
+type = "Option"
+
+[[agents."registry.store.PackageIndex".shapes.fields.paths]]
+path = "published[].yankedAt?"
+type = "Int"
 
 [agents."registry.store.PublishToken"]
 version = 2
