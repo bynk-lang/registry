@@ -321,6 +321,13 @@ service account from http {
 					Effect.pure(())
 				}
 				let changed <- Organisation(org).addMember(p, member)
+				// Again once added: a removal that ran between the two, unlisting
+				// them, would otherwise leave a member with no entry. Idempotent.
+				let _ <- if changed == Done {
+					Memberships(member.id).add(org)
+				} else {
+					Effect.pure(())
+				}
 				changedAnswer(changed, org)
 			},
 		}

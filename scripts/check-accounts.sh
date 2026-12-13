@@ -85,8 +85,8 @@ url="$(grep -o 'http://[^"]*' "$work/ready.json" | head -1)"
 # 9, uses the real one).
 call() {
   local auth=()
-  [[ -n "${CALL_IP:-}" ]] && auth+=(-H "cf-connecting-ip: $CALL_IP")
   [[ "$3" != "-" ]] && auth=(-H "authorization: Bearer $3")
+  [[ -n "${CALL_IP:-}" ]] && auth+=(-H "cf-connecting-ip: $CALL_IP")
   if [[ $# -ge 4 ]]; then
     curl -s -o "$work/body" -w '%{http_code}' -X "$1" "${auth[@]}" -H 'content-type: application/json' --data "$4" "$url$2"
   else

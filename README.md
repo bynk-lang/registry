@@ -320,7 +320,8 @@ stay same-origin.
 derived from the organisations, so it isn't exported; a restore rebuilds the
 restored organisation's entries. Each entry is written *before* the membership
 it announces (a claim, an added member) and removed *after* the membership it
-retracts (a removed member), so a failure part-way leaves an extra entry, never
+retracts (a removed member), and an added member is indexed again once added,
+so a failure part-way, or a removal racing the add, leaves an extra entry, never
 a missing one. The list asks each organisation for the person's role, so an
 extra entry shows nothing: a removed member, or a name the person never held,
 isn't listed. A **blocked** organisation is listed, flagged `"blocked": true`,

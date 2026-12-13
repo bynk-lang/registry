@@ -465,7 +465,7 @@ suite registry.store {
 		expect notMine is RawError(404, _, _)
 	}
 
-	case "a failed removal leaves the entry, and a refused one leaves membership and entry alone" {
+	case "a refused removal leaves the membership and its entry alone" {
 		stub Secrets.get(_) returns None
 		let ann = GitHubUser {
 			id: 1,
