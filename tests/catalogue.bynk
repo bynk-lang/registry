@@ -297,11 +297,11 @@ suite registry.store {
 		expect first is Fresh(_)
 		let _ <- PackageIndex("acme/money").append(sample("1.1.0"))
 		let yank <- PackageIndex("acme/money").setYanked("1.0.0", true)
-		expect yank is Changed
+		expect yank is Changed(_)
 		let unyank <- PackageIndex("acme/money").setYanked("1.0.0", false)
-		expect unyank is Changed
+		expect unyank is Changed(_)
 		let down <- PackageIndex("acme/money").withdraw("1.1.0", "malware")
-		expect down is WithdrawnNow(_, _)
+		expect down is WithdrawnNow(_, _, _)
 		let lines <- PackageIndex("acme/money").snapshot()
 		expect lines is Ok(ls) && ls.map((l) => l.withdrawn.isSome()) == [false, true]
 		let index <- Store.get("acme/money")

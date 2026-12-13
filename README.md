@@ -81,10 +81,10 @@ service is seen there before it is released.
 | `scripts/check-accounts.sh` | Accounts end to end, against `scripts/fake-github.py`, as CI runs it |
 | `scripts/check-trusted.sh` | Trusted publishing end to end, against `scripts/fake-oidc.mjs`, as CI runs it |
 | `scripts/check-limits.sh` | The rate limits and the quota end to end, as CI runs it |
-| `scripts/check-export.sh` | The export and a restore drill end to end, as CI runs it. It also checks that the backup holds no catalogue object, and that a restore plus a backfill gives the same catalogue |
-| `scripts/check-catalogue.sh` | The catalogue end to end: `404` before the backfill, the backfill, the document and its headers, the minute tick, and a seed refused for holding the service's own objects, as CI runs it |
+| `scripts/check-export.sh` | The export and a restore drill end to end, as CI runs it. It also checks that a pass repairs a lost catalogue row, a lost blocked marker and a stale one, that the backup holds no catalogue object, and that a restore plus a backfill gives the same catalogue |
+| `scripts/check-catalogue.sh` | The catalogue end to end: `404` before the backfill, the backfill, the document and its headers, the minute tick, a seed refused for holding the service's own objects, and a yank, an un-yank, a block, an unblock and a takedown each in the document on the next read, as CI runs it |
 | `scripts/check-withdraw.sh` | A takedown and an organisation restore end to end, as CI runs it |
-| `scripts/check-upgrade.sh` | Stored state across an upgrade: the base branch's tree writes accounts, tokens and a trusted publisher, and this tree reads them through its `migrate from` steps, as CI runs it. It also checks the people's index and its rebuild, the catalogue (`404` after the upgrade until the backfill, which lists the package with the right counts and leaves a blocked organisation's out), and states what an upgrade does to archives the older tree stored under `dl/`: nothing, they are left unserved (#49) |
+| `scripts/check-upgrade.sh` | Stored state across an upgrade: the base branch's tree writes accounts, tokens and a trusted publisher, and this tree reads them through its `migrate from` steps, as CI runs it. It also checks a takedown log the base tree wrote (read here with `catalogue: none`, and a repeat still `409`), the people's index and its rebuild, the catalogue (`404` after the upgrade until the backfill, which lists the package with the right counts and leaves a blocked organisation's out), and states what an upgrade does to archives the older tree stored under `dl/`: nothing, they are left unserved (#49) |
 | `scripts/check-deploy-lock.sh`, `scripts/test-check-deploy-lock.sh` | The deploy workflow's first check, and its tests: `bynk.deploy.lock` records the environment's rate limiters, which CI can't allocate |
 | `scripts/deploy-guard.sh`, `scripts/test-deploy-guard.sh` | The deploy workflow's ref guard, and its tests |
 | `scripts/install-release.sh` | Installs a release's `bynk` and admission module for a deploy, checked against its `SHA256SUMS` |
@@ -163,7 +163,8 @@ only one the edge cache, which keys by URL alone, can't serve to the wrong site.
   purge: a stale read only lacks the new line for up to a minute, and purging
   on every publish would run into the purge rate limit. If Cloudflare refuses
   a yank's purge, the yank still stands and the 60-second bound still holds.
-  Staging conformance relies on it too: it reads an index, yanks, and reads it
+  The same one purge also names the catalogue's document when it was rebuilt
+  (see "Catalogue"). Staging conformance relies on it too: it reads an index, yanks, and reads it
   again within seconds, with its token, which doesn't bypass a `public` copy
   (below).
 - **`config.json` is never purged.** Nothing in the service writes it: a
@@ -228,15 +229,34 @@ catalogue is never served as complete, and nothing from a listing cut off at a
 page. A row it can't decode, or one newer than it reads, is skipped with a
 warning, never fatal. An unreadable listing leaves the last good document.
 
-**When a change shows.** A cron every minute (`* * * * *`) assembles the
-document: one list call when nothing changed. So a publish, a yank, an
-un-yank or a takedown reaches the catalogue within about two minutes (the
-minute tick, then the 60 seconds the edge may hold it). This is the bound
-today; the catalogue's yank, takedown and block purge, and the 60-second bound
-that goes with it, are a later slice of the design. **A block or an unblock
-reaches the catalogue only when the backfill next reconciles the markers**: until
-the later slice writes a marker as the organisation changes, a name blocked
-after the last backfill is still listed.
+**When a change shows.**
+
+| Change | The catalogue shows it |
+|---|---|
+| a yank, an un-yank | on the next read: the handler assembles the document, then makes its one purge, which names `/_/catalogue.` as well as the index file |
+| a takedown | on the next read: the same, after the archive is deleted and the quota refunded (below) |
+| a block, an unblock, a claim that blocks, a restore of a blocked organisation | on the next read: the `Organisation` agent writes or removes the blocked marker (`_/catalogue/_blocked/<org>`) inside the call that changes the block, the handler assembles the document and purges `/_/catalogue.`, **only if the block changed**: a repeat of a block purges nothing, so an owner can't run down the edge's purge budget |
+| a publish | within about two minutes: a cron every minute (`* * * * *`) assembles the document (one list call when nothing changed), then the 60 seconds the edge may hold it |
+
+`/_/catalogue.` is a prefix purge: it matches `/_/catalogue.json` and
+`/_/catalogue.<n>.json`, and, as an organisation name has no `.`, no index
+file. It is part of the one purge a yank or a takedown already made, so those
+cost no purge more than before; a block, an unblock, a claim that blocks and a
+restore make one where they made none (only when the block changed, and only
+once the document was rebuilt: a purge before it would refill the edge with the
+old one). A purge Cloudflare refuses changes nothing: the document the origin
+serves is already right, and the edge's copy ages out within 60 seconds.
+
+**When it can't be rebuilt, the change stands.** The sync is called with
+`.outcome`, so a fault, a busy agent, a lost race or a package row that couldn't
+be written is a warning in the log, never a failed yank, block or takedown. The
+purge then leaves the document's prefix out. The minute tick repairs the
+document within about two minutes; a repeat of a takedown finishes it sooner
+(below); and the export's hourly pass writes every package's row and every
+blocked marker again from their authorities (the index files and the
+organisations), so a row or a marker lost to a failed write is put right within
+a day's pass, as the backfill would. A pass can't purge: the repair reaches the
+edge as the 60-second bound allows.
 
 **Backfilling.** A registry whose packages never passed through a
 `PackageIndex` (a seeded one, a restored one, one deployed before the
@@ -422,7 +442,7 @@ curl -X POST https://<registry>/_/account/orgs/acme/tokens -H "authorization: Be
 | `POST /_/account/orgs/<org>` `{"block", "owner"?}` | an operator only, for someone (`owner`); anyone else is `403 claims_closed` (interim, pending the GitHub-claims design) | claim a free name for `owner`; `block: true` holds it without publishing |
 | `GET /_/account/orgs` | the session | the organisations the person owns or belongs to: `[{"name", "role": "owner" \| "member", "blocked"}]`, by name. An operator token, as no token, is `401` |
 | `GET /_/account/orgs/<org>` | members | the owner, members, whether it is blocked, and its tokens (never the tokens themselves) |
-| `PUT /_/account/orgs/<org>/blocked` `{"blocked"}` | the owner | block or unblock |
+| `PUT /_/account/orgs/<org>/blocked` `{"blocked"}` | the owner | block or unblock; the catalogue's document follows on the next read (see "Catalogue") |
 | `PUT /_/account/orgs/<org>/members/<login>` | the owner | add a member (stored by GitHub's numeric id) |
 | `DELETE /_/account/orgs/<org>/members/<id>` | the owner | remove a member (the owner stays) |
 | `POST /_/account/orgs/<org>/tokens` `{"can", "days", "note"}` | members | mint a publish token for 1 to 365 days |
@@ -599,7 +619,7 @@ final. An operator token that can `withdraw` does it:
 ```bash
 curl -X POST https://<registry>/_/operator/withdraw/acme/money/1.4.2 -H "authorization: Bearer $WITHDRAW" \
   -H 'content-type: application/json' -d '{"reason":"Removed after a confirmed malware report"}'
-#   200 — {"package", "version", "reason", "archive": "deleted", "edge": "purged"}
+#   200 — {"package", "version", "reason", "archive": "deleted", "edge": "purged", "catalogue": "rebuilt"}
 ```
 
 It:
@@ -611,8 +631,13 @@ It:
   one purge. A content address has a fixed length, so the purge names no other
   archive. A shared archive stays, so then only the index file is purged;
 - gives the organisation its bytes back on the quota;
+- rebuilds the catalogue's document (see "Catalogue"), so the package is no
+  longer offered as live, and adds its prefix to the purge above. This comes
+  last and alone: the archive is already gone from the origin when the sync
+  begins, and a sync that fails is `"catalogue": "stale"`, never a refused
+  takedown;
 - logs who (the token's sha256), when, what, why, and what became of the
-  archive and of the edge's copy.
+  archive, of the edge's copy and of the catalogue.
 
 Every client then fails on the version as `bynk.registry.withdrawn`, quoting
 the reason and pointing at `bynk update`. The version can't come back: a `PUT`
@@ -635,17 +660,37 @@ limit (about 25 in a burst, recovered within a minute). A `purge_failed`
 takedown has done everything else, but the edge may serve the archive until it
 is purged, so it counts as interrupted.
 
+**The catalogue's step comes after the archive is deleted from the store and
+the backup, and before the purge.** The purge is one call that names the
+archive, the index file and the catalogue's prefix, so it can only be made once
+the document is rebuilt. The edge may therefore keep serving the archive for as
+long as the sync takes: one list call when nothing changed, and when something
+did, a read of each row and a write (milliseconds at today's size, seconds
+as the catalogue nears its 1,000-row ceiling). A sync that faults,
+is busy or loses its races returns at once as `stale`, and the purge runs
+whatever the sync returned; it is only a sync that is merely slow that delays
+it.
+
+**`"catalogue"`** is `rebuilt` (the document was built from rows that include
+the takedown), `stale` (it wasn't: the sync faulted, was busy or lost its
+races, or the package's row couldn't be written; the minute tick repairs the
+document, and a repeat of the takedown runs the sync and the purge again, as it
+does for `purge_failed`), or `none` (the catalogue hasn't been backfilled, so no
+document is served and there is nothing to rebuild; also what a takedown logged
+before the catalogue existed says, which a repeat counts as done).
+
 A repeat is `409 withdrawn`, unless it finishes an interrupted takedown, which
 answers `200` with `"archive": "finished"`. Finishing deletes what's left,
 refunds the quota if the first attempt didn't, logs the takedown if it wasn't
-logged, and purges the edge unless a takedown is logged as having purged that
-archive. **Run it again whenever a takedown didn't answer `200`, or
-answered `"edge": "purge_failed"`,** until it answers `409` or
-`"edge": "purged"`.
+logged, purges the edge unless a takedown is logged as having purged that
+archive, and runs the catalogue's sync again if the newest record of the
+takedown says `stale`. **Run it again whenever a takedown didn't answer `200`, or
+answered `"edge": "purge_failed"` or `"catalogue": "stale"`,** until it answers
+`409`, or `"edge": "purged"` and `"catalogue"` isn't `stale`.
 
 ```bash
 curl https://<registry>/_/operator/takedowns -H "authorization: Bearer $WITHDRAW"
-#   {"takedowns": [{"at", "tokenId", "package", "version", "checksum", "reason", "archive", "edge"}, …]}, newest first
+#   {"takedowns": [{"at", "tokenId", "package", "version", "checksum", "reason", "archive", "edge", "catalogue"}, …]}, newest first
 ```
 
 The log is for operators only; the public sees the reason on the index line.
@@ -667,7 +712,11 @@ bucket (up to 1000 objects), or a batch of 200 organisations. A pass copies:
 - every object in the store bucket: `config.json`, the index files and the
   archives, **except the catalogue's derived objects** (under `_/catalogue/`
   and `_/served/`), which a restore rebuilds. A copy records its source's etag
-  in its metadata, so an unchanged object isn't copied again;
+  in its metadata, so an unchanged object isn't copied again. The pass writes
+  those derived objects too, but from their authorities rather than into the
+  backup: each package's catalogue row again from its lines, and each
+  organisation's blocked marker again from its state, so a missing or stale
+  row or marker is repaired within a day (see "Catalogue");
 - `agents/packages/<org>/<package>.json`: each package's lines as its
   `PackageIndex` holds them (the authority the index file projects);
 - `agents/orgs/<org>.json`: each organisation's owner, members, block and
@@ -743,9 +792,16 @@ gh release create v0.1.0 --target main --title v0.1.0 --notes "…"
    - a full `bynk registry conformance` run;
    - **the edge cache, with anonymous reads:** a repeated fetch of the archive
      conformance just published must be `cf-cache-status: HIT`. Then a takedown
-     of that version must answer `"edge": "purged"`, and the next fetch must be
-     the origin's `404`. Conformance can't show this: it checks what is served,
-     never whether the edge served it, and `bynk dev` has no cache;
+     of that version must answer `"edge": "purged"` and `"catalogue":
+     "rebuilt"`, and the next fetch must be the origin's `404`. The same for
+     `/_/catalogue.json`: a repeated anonymous read is a `HIT`, and the first
+     read after the takedown is not, and no longer lists the package as live.
+     A catalogue that was never backfilled (`GET /_/status/catalogue` has no
+     `generated` time) is **skipped, with a warning naming the backfill**: the
+     first deploy of the catalogue can't have been backfilled before this step
+     runs. Once it has been, the document must be served and pass, and a `404`
+     or a stale one fails the step. Conformance can't show this: it checks what is served, never whether the
+     edge served it, and `bynk dev` has no cache;
    - a trusted-publishing exchange with the workflow's own OIDC token.
 3. **Production** (environment `registry-production`, with required reviewers:
    the approval) does the same with `--env production`, then runs the
@@ -802,6 +858,13 @@ recreated; at worst a limiter's counters start again.
 scripts/go-live.sh staging --plan   # up to the deploy plan; changes nothing remote
 scripts/go-live.sh staging          # then: scripts/go-live.sh production
 ```
+
+**After the first deploy of the catalogue (#30), backfill it** on each
+environment, with an `operate` token (see "Catalogue", "Backfilling"): until
+then `GET /_/catalogue.json` is `404`, the staging deploy's catalogue check is
+skipped with a warning, and a takedown answers `"catalogue": "none"`. Backfill
+staging, deploy again (or run the check's reads by hand), then backfill
+production before its approval.
 
 It asks for a few settings once (the Cloudflare account, the hostname, the
 OAuth app's client id), then generates the keys, the registry directory and

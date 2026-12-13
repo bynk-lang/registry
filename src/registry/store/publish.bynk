@@ -126,7 +126,7 @@ service api from http {
 		package: String,
 		version: String,
 		headers: RequestHeaders
-	) -> Effect[HttpResult[Yanked]] by v: Visitor given Limits, Tokens, Edge {
+	) -> Effect[HttpResult[Yanked]] by v: Visitor given Limits, Tokens, CatalogueSync, Edge {
 		let allowed <- Limits.write(headers.clientIp(), headers.bearer())
 		if !allowed {
 			rateLimited[Yanked]()
@@ -147,8 +147,15 @@ service api from http {
 							"application/json"
 						),
 						IndexUnreadable(why) => problemAt500[Yanked](why),
-						Changed => {
-							let _ <- Edge.purge(indexPurge(org, package))
+						Changed(row) => {
+							// The document first, then the one purge: the package's index
+							// file and, when it was rebuilt, the document's prefix. A sync
+							// that failed costs the catalogue only; the minute tick repairs
+							// it.
+							let catalogue <- CatalogueSync.rebuilt(row)
+							let _ <- Edge.purge(indexPurge(org, package).concat(cataloguePurge(
+								catalogue
+							)))
 							Ok(Yanked { ok: true })
 						},
 					}
@@ -162,7 +169,7 @@ service api from http {
 		package: String,
 		version: String,
 		headers: RequestHeaders
-	) -> Effect[HttpResult[Yanked]] by v: Visitor given Limits, Tokens, Edge {
+	) -> Effect[HttpResult[Yanked]] by v: Visitor given Limits, Tokens, CatalogueSync, Edge {
 		let allowed <- Limits.write(headers.clientIp(), headers.bearer())
 		if !allowed {
 			rateLimited[Yanked]()
@@ -183,8 +190,15 @@ service api from http {
 							"application/json"
 						),
 						IndexUnreadable(why) => problemAt500[Yanked](why),
-						Changed => {
-							let _ <- Edge.purge(indexPurge(org, package))
+						Changed(row) => {
+							// The document first, then the one purge: the package's index
+							// file and, when it was rebuilt, the document's prefix. A sync
+							// that failed costs the catalogue only; the minute tick repairs
+							// it.
+							let catalogue <- CatalogueSync.rebuilt(row)
+							let _ <- Edge.purge(indexPurge(org, package).concat(cataloguePurge(
+								catalogue
+							)))
 							Ok(Yanked { ok: true })
 						},
 					}

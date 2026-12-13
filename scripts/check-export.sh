@@ -95,10 +95,33 @@ backfill() { # backfill: run the whole backfill, to its end
   done
   [[ "$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["ready"])' "$answer")" == True ]] || fail "the backfill didn't finish ready: $answer"
 }
+field_of() { python3 -c 'import json,sys; print(json.loads(sys.argv[1])[sys.argv[2]])' "$1" "$2"; }
 packages_of() { python3 -c 'import json,sys; print(json.dumps(json.loads(sys.argv[1])["packages"]))' "$1"; }
 backfill
 catalogue_before="$(packages_of "$(curl -s "$url/_/catalogue.json")")"
 [[ "$catalogue_before" == *"$org/greeting"* ]] || fail "the catalogue doesn't list what was published: $catalogue_before"
+
+# The pass is also the catalogue's repair (#30, design section 5): it writes each
+# package's row again from its index and each organisation's blocked marker
+# again from its state. Make three things need it: the package's row is lost, a
+# blocked organisation's marker is lost, and an organisation that is not blocked
+# has a marker it should not. (The registry is stopped while its local bucket is
+# edited by hand.)
+restore_org() { # restore_org <name> <blocked>: an operator restores an organisation
+  [[ "$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "authorization: Bearer $operator" -H 'content-type: application/json' \
+    --data "{\"name\":\"$1\",\"owner\":{\"id\":1,\"login\":\"ann\"},\"members\":[{\"id\":1,\"login\":\"ann\"}],\"blocked\":$2,\"trusted\":[]}" \
+    "$url/_/operator/orgs/$1")" == 201 ]] || fail "the restore of $1 failed"
+}
+restore_org held-org true
+restore_org open-org false
+stop_dev
+r2() { "${wrangler[@]}" r2 object "$@" --local --persist-to "$work/persist" >/dev/null 2>&1; }
+r2 delete "registry-store-store/_/catalogue/$org/greeting" || fail "couldn't delete the row"
+r2 delete "registry-store-store/_/catalogue/_blocked/held-org" || fail "couldn't delete the marker"
+printf 1 >"$work/marker"
+r2 put "registry-store-store/_/catalogue/_blocked/open-org" --file "$work/marker" || fail "couldn't plant the stale marker"
+start_dev "$work/persist"
+[[ "$(field_of "$(curl -s "$url/_/status/catalogue")" rows)" == 0 ]] || fail "the row wasn't lost"
 
 # `last <json status>`: the last finished pass, `{}` when none (an `Option`
 # is `{"kind", "value"}` in the service's JSON).
@@ -123,6 +146,15 @@ import json, sys
 last = json.loads(sys.argv[1])
 assert last["failures"] == 0 and last["packages"] == 1 and last["copied"] >= 3, last
 PY
+# The repair: the row is back, the lost marker is written and the stale one gone.
+[[ "$(field_of "$(curl -s "$url/_/status/catalogue")" rows)" == 1 ]] || fail "the pass didn't write the lost row again"
+stop_dev
+r2 get "registry-store-store/_/catalogue/_blocked/held-org" --file "$work/probe" || fail "the pass didn't write the lost marker again"
+if r2 get "registry-store-store/_/catalogue/_blocked/open-org" --file "$work/probe"; then fail "the pass left a marker for an organisation that isn't blocked"; fi
+start_dev "$work/persist"
+curl -s -o /dev/null "$url/__scheduled?cron=*+*+*+*+*"
+[[ "$(packages_of "$(curl -s "$url/_/catalogue.json")")" == "$catalogue_before" ]] || fail "the repaired catalogue differs"
+echo "check-export: the pass repaired a lost row, a lost marker and a stale one"
 echo "check-export: a pass copied the bucket and the package's lines: $(python3 -c 'import json,sys; l=json.loads(sys.argv[1]); print(l["objects"], "objects,", l["copied"], "copied")' "$(last "$status")")"
 
 # A second tick within the day starts nothing.

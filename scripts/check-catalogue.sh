@@ -3,8 +3,12 @@
 # registry seeded without any catalogue answers `404` for it; a publish writes
 # a row but the catalogue stays `404` until an operator backfills; after the
 # backfill the document lists the package, with the edge's headers and the
-# same bytes for everyone; and a later publish, yank and un-yank reach the
-# document on the next minute tick, which `bynk dev` runs on request.
+# same bytes for everyone; a later publish reaches the document on the next
+# minute tick, which `bynk dev` runs on request; and a yank, an un-yank, a block,
+# an unblock and a takedown are each in the document on the very next read, with
+# no tick (the 60-second bound, S2). `bynk dev` has no edge cache, so the purge
+# that follows each is a logged no-op here and checked on staging (the deploy
+# workflow's edge step).
 #
 #   BYNK=<path to bynk> WRANGLER="npx -y wrangler@4" scripts/check-catalogue.sh
 #
@@ -52,7 +56,7 @@ operator="bynk_$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
 tokens="$(python3 - "$work/tokens.toml" "$operator" <<'PY'
 import hashlib, json, sys, tomllib
 table = tomllib.load(open(sys.argv[1], "rb"))["token"]
-table.append({"sha256": hashlib.sha256(sys.argv[2].encode()).hexdigest(), "organisations": [], "can": ["operate"]})
+table.append({"sha256": hashlib.sha256(sys.argv[2].encode()).hexdigest(), "organisations": [], "can": ["operate", "withdraw"]})
 print(json.dumps(table, separators=(",", ":")))
 PY
 )"
@@ -170,8 +174,8 @@ for path in _/catalogue/conformance-fixture/greeting _/catalogue/_ready _/catalo
 done
 echo "check-catalogue: no row, marker or served object is reachable by its key"
 
-# 7. Later changes reach the document on the next tick: a publish, a yank, an
-# un-yank. (The purge on a yank is the next slice's.)
+# 7. A later publish reaches the document on the next tick; a yank and an
+# un-yank reach it at once, with no tick in between.
 publish 0.2.0
 tick
 doc="$(document)"
@@ -182,15 +186,13 @@ assert p["versions"] == 2 and p["latest"] == "0.2.0", p
 PY
 yank() { curl -s -o /dev/null -w '%{http_code}' -X POST -H "authorization: Bearer $full" "$url/_/api/$org/greeting/$1/$2"; }
 [[ "$(yank 0.2.0 yank)" == 200 ]] || fail "yank failed"
-tick
-python3 - "$(document)" <<'PY' || fail "a yank isn't in the document"
+python3 - "$(document)" <<'PY' || fail "a yank isn't in the document on the next read"
 import json, sys
 p = json.loads(sys.argv[1])["packages"][0]
 assert p["yanked"] == 1 and p["latest"] == "0.1.0" and not p["allYanked"], p
 PY
 [[ "$(yank 0.2.0 unyank)" == 200 ]] || fail "unyank failed"
-tick
-python3 - "$(document)" <<'PY' || fail "an un-yank isn't in the document"
+python3 - "$(document)" <<'PY' || fail "an un-yank isn't in the document on the next read"
 import json, sys
 p = json.loads(sys.argv[1])["packages"][0]
 assert p["yanked"] == 0 and p["latest"] == "0.2.0", p
@@ -199,4 +201,44 @@ st="$(curl -s "$url/_/status/catalogue")"
 [[ "$(field "$st" inSync)" == True && "$(field "$st" rows)" == 1 ]] || fail "the status says the document is stale: $st"
 # A second tick with nothing changed leaves the same document.
 before="$(document)"; tick; [[ "$(document)" == "$before" ]] || fail "a tick with nothing new rewrote the document"
-echo "check-catalogue: a publish, a yank and an un-yank each reach the document on the next tick"
+echo "check-catalogue: a publish reaches the document on the next tick, a yank and an un-yank on the next read"
+
+# 8. A block and an unblock: the organisation is restored (claims are the
+# operator's for now), then an operator blocks it, which takes its package out
+# of the document at once, and unblocks it, which puts it back. A refused block
+# (no token, or a publish token) changes nothing.
+count() { python3 -c 'import json,sys; print(json.loads(sys.argv[1])["count"])' "$(document)"; }
+state="{\"name\":\"$org\",\"owner\":{\"id\":1,\"login\":\"ann\"},\"members\":[{\"id\":1,\"login\":\"ann\"}],\"blocked\":false,\"trusted\":[]}"
+[[ "$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "authorization: Bearer $operator" -H 'content-type: application/json' --data "$state" "$url/_/operator/orgs/$org")" == 201 ]] || fail "the restore of $org failed"
+block() { curl -s -o /dev/null -w '%{http_code}' -X PUT -H "authorization: Bearer ${2:-$operator}" -H 'content-type: application/json' --data "{\"blocked\":$1}" "$url/_/account/orgs/$org/blocked"; }
+[[ "$(block true "$full")" == 401 ]] || fail "a publish token blocked the organisation"
+[[ "$(status -X PUT -H 'content-type: application/json' --data '{"blocked":true}' "$url/_/account/orgs/$org/blocked")" == 401 ]] || fail "a block with no token wasn't refused"
+[[ "$(count)" == 1 ]] || fail "a refused block changed the document"
+[[ "$(block true)" == 200 ]] || fail "the block failed"
+[[ "$(count)" == 0 ]] || fail "a block isn't in the document on the next read: $(document)"
+[[ "$(block true)" == 200 && "$(count)" == 0 ]] || fail "a repeat of the block failed"
+[[ "$(block false)" == 200 ]] || fail "the unblock failed"
+[[ "$(count)" == 1 ]] || fail "an unblock isn't in the document on the next read: $(document)"
+echo "check-catalogue: a block and an unblock are each in the document on the next read, and a refused block changes nothing"
+
+# 9. A takedown: a version withdrawn is counted at once, and the answer says the
+# catalogue was rebuilt; the last version withdrawn takes the package out of the
+# document; and a repeat is still 409.
+withdraw() { curl -s -o "$work/withdrawn" -w '%{http_code}' -X POST -H "authorization: Bearer $operator" -H 'content-type: application/json' --data '{"reason":"check-catalogue takedown"}' "$url/_/operator/withdraw/$org/greeting/$1"; }
+[[ "$(withdraw 0.1.0)" == 200 ]] || fail "the takedown of 0.1.0 failed: $(cat "$work/withdrawn")"
+[[ "$(field "$(cat "$work/withdrawn")" catalogue)" == rebuilt ]] || fail "the takedown didn't say rebuilt: $(cat "$work/withdrawn")"
+python3 - "$(document)" <<'PY' || fail "a takedown isn't in the document on the next read"
+import json, sys
+p = json.loads(sys.argv[1])["packages"][0]
+assert p["withdrawn"] == 1 and p["yanked"] == 1 and p["latest"] == "0.2.0", p
+PY
+[[ "$(withdraw 0.2.0)" == 200 ]] || fail "the takedown of 0.2.0 failed"
+[[ "$(count)" == 0 ]] || fail "a package with every version withdrawn is still listed: $(document)"
+[[ "$(withdraw 0.2.0)" == 409 ]] || fail "a repeat of a takedown isn't 409"
+log="$(curl -s -H "authorization: Bearer $operator" "$url/_/operator/takedowns")"
+python3 - "$log" <<'PY' || fail "the takedown log doesn't carry the catalogue: $log"
+import json, sys
+t = json.loads(sys.argv[1])["takedowns"]
+assert [r["catalogue"] for r in t] == ["rebuilt", "rebuilt"], t
+PY
+echo "check-catalogue: a takedown is in the document on the next read, the answer and the log say rebuilt, and a repeat is 409"

@@ -260,6 +260,7 @@ suite registry.store {
 			reason: "a takedown",
 			archive: "deleted",
 			edge: "purge_failed",
+			catalogue: "none",
 		})
 		let retried <- operator.POST(
 			"/_/operator/withdraw/:org/:package/:version",
@@ -494,6 +495,7 @@ suite registry.store {
 			reason: "a takedown",
 			archive: "deleted",
 			edge: "purged",
+			catalogue: "none",
 		})
 		let _ <- Exporter.tick(0)
 		let _ <- Exporter.tick(1)

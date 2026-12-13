@@ -83,9 +83,10 @@ c["dl"] = "_/dl"
 c["api"] = "_/api"
 open(p, "w").write(json.dumps(c, indent=2) + "\n")
 PY
-# An operator token that can `operate`, for the people's index rebuild.
+# An operator token that can `operate` (the people's index rebuild, the catalogue's
+# backfill) and `withdraw` (the takedown, whose log this tree must read).
 operator="bynk_$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
-operator_table="$(python3 -c 'import hashlib,json,sys; print(json.dumps([{"sha256": hashlib.sha256(sys.argv[1].encode()).hexdigest(), "organisations": [], "can": ["operate"]}]))' "$operator")"
+operator_table="$(python3 -c 'import hashlib,json,sys; print(json.dumps([{"sha256": hashlib.sha256(sys.argv[1].encode()).hexdigest(), "organisations": [], "can": ["operate", "withdraw"]}]))' "$operator")"
 persist="$work/persist"
 (cd "$work" && "$here/seed/seed.sh" "$work/reg" --bucket registry-store-store --local --persist-to "$persist")
 
@@ -214,6 +215,12 @@ expect 201 POST "$route/account/orgs/$borg" "$operator" '{"block":false,"owner":
 bkept="$(field "$(expect 201 POST "$route/account/orgs/$borg/tokens" "$ann" '{"can":["publish"],"days":7,"note":"b"}')" token)"
 put_version "$bkept" "$borg" 0.1.0
 expect 200 PUT "$route/account/orgs/$borg/blocked" "$ann" '{"blocked":true}' >/dev/null
+# ... and a takedown: a third version of the probe, withdrawn by the older tree,
+# which logs it (the log's records have no `catalogue` there). The log is
+# stored state like the rest, and this tree must read it (#30, S2).
+put_version "$kept" "$org" 0.1.5
+expect 200 POST "$route/operator/withdraw/$org/probe/0.1.5" "$operator" '{"reason":"upgrade check takedown"}' >/dev/null
+expect 409 POST "$route/operator/withdraw/$org/probe/0.1.5" "$operator" '{"reason":"upgrade check takedown"}' >/dev/null
 # The organisation, as the older tree now holds it (the tokens above are part of it).
 before="$(expect 200 GET "$route/account/orgs/$org" "$ann")"
 stop
@@ -237,6 +244,21 @@ expect 200 DELETE "$route/account/orgs/$org/tokens/$gone_id" "$ann" >/dev/null
 expect 403 POST $route/account/trusted/exchange "$(oidc upgrade-j1)" "{\"org\":\"$org\"}" >/dev/null
 expect 201 POST $route/account/trusted/exchange "$(oidc upgrade-j2)" "{\"org\":\"$org\"}" >/dev/null
 echo "check-upgrade: this tree reads it all: the session, the organisation, a live token, a revoke, the publisher, a spent token"
+
+# The takedown log the older tree wrote reads here, with `catalogue: none` for a
+# record that predates it (the migration, `Takedowns` 1 to 2), and a repeat of
+# that takedown is still 409: `none` is done, not stale, so nothing is run again.
+log="$(expect 200 GET $route/operator/takedowns "$operator")"
+python3 - "$log" "$org" <<'PY' || fail "the takedown log across the upgrade is wrong: $log"
+import json, sys
+t = json.loads(sys.argv[1])["takedowns"]
+assert len(t) == 1, t
+r = t[0]
+assert r["package"] == f"{sys.argv[2]}/probe" and r["version"] == "0.1.5" and r["archive"] == "deleted", r
+assert r["catalogue"] == "none", r
+PY
+expect 409 POST "$route/operator/withdraw/$org/probe/0.1.5" "$operator" '{"reason":"upgrade check takedown"}' >/dev/null
+echo "check-upgrade: the older tree's takedown log reads here (catalogue: none), and a repeat of that takedown is still 409"
 
 # 5. The people's index (#34). A tree from before it has no index: this one
 # starts empty, the rebuild fills it, and a repeat changes nothing. A tree that
@@ -331,7 +353,8 @@ org, borg = sys.argv[2:4]
 names = [p["name"] for p in d["packages"]]
 assert names == [f"{org}/probe"], names  # the blocked organisation's package is left out
 p = d["packages"][0]
-assert (p["versions"], p["yanked"], p["withdrawn"], p["latest"], p["allYanked"]) == (2, 1, 0, "0.2.0", False), p
+# 0.1.0 yanked, 0.1.5 withdrawn (which is yanked too), 0.2.0 live.
+assert (p["versions"], p["yanked"], p["withdrawn"], p["latest"], p["allYanked"]) == (3, 2, 1, "0.2.0", False), p
 assert d["version"] == 1 and d["count"] == 1 and d["next"] is None, d
 PY
 backfill >/dev/null
@@ -342,7 +365,10 @@ curl -s -o /dev/null "$url/__scheduled?cron=*+*+*+*+*"
 python3 - "$(curl -s "$url/_/catalogue.json")" <<'PY' || fail "a publish after the upgrade isn't in the catalogue after the tick"
 import json, sys
 p = json.loads(sys.argv[1])["packages"][0]
-assert (p["versions"], p["latest"], p["yanked"]) == (3, "0.3.0", 1), p
+assert (p["versions"], p["latest"], p["yanked"]) == (4, "0.3.0", 2), p
 PY
+# A repeat of the takedown the older tree logged is still 409 with the catalogue
+# served: its record says `none`, which is done.
+expect 409 POST "$route/operator/withdraw/$org/probe/0.1.5" "$operator" '{"reason":"upgrade check takedown"}' >/dev/null
 unset CALL_IP
 echo "check-upgrade: the catalogue is 404 after the upgrade, the backfill lists the package with the right counts and omits the blocked organisation's, a repeat changes nothing, and a later publish reaches it on the tick"
