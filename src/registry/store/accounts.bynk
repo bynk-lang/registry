@@ -743,12 +743,18 @@ capability GitHub {
 	used once, to ask who it belongs to, and never kept.
 	---
 	fn poll(deviceCode: String) -> Effect[PollOutcome]
-	fn lookup(login: String) -> Effect[Option[GitHubUser]]
+	---
+	A user by login. `Ok(None)` when GitHub has no such user (a `404`, or a
+	login that isn't one); `Err` when GitHub couldn't be asked or wouldn't
+	answer, so an outage isn't reported as a mistake in the request.
+	---
+	fn lookup(login: String) -> Effect[Result[Option[GitHubUser], String]]
 	---
 	A repository by `owner/name`: GitHub's numeric id (as a string, as Actions
-	tokens carry it) and its canonical name. `None` when there's none.
+	tokens carry it) and its canonical name. `Ok(None)` when there's none;
+	`Err` when GitHub couldn't be asked or wouldn't answer, as for `lookup`.
 	---
-	fn repository(fullName: String) -> Effect[Option[RepositoryInfo]]
+	fn repository(fullName: String) -> Effect[Result[Option[RepositoryInfo], String]]
 }
 
 ---
@@ -859,11 +865,11 @@ provides GitHub = DeviceFlow given Secrets, Fetch {
 		}
 	}
 
-	fn lookup(login: String) -> Effect[Option[GitHubUser]] {
+	fn lookup(login: String) -> Effect[Result[Option[GitHubUser], String]] {
 		let api <- Secrets.get("GITHUB_API_BASE")
 		let token <- Secrets.get("GITHUB_API_TOKEN")
 		if !isGitHubLogin(login) {
-			Effect.pure(None)
+			Effect.pure(Ok(None))
 		} else {
 			let sent <- Fetch.send(Request {
 				method: Get,
@@ -877,27 +883,29 @@ provides GitHub = DeviceFlow given Secrets, Fetch {
 				headers: githubHeaders("application/vnd.github+json"),
 				body: None,
 			})
-			// A failed or refused lookup is "no such user" (`.ok()`): the caller says so.
-			Effect.pure(match sent.ok() {
-				Some(r) => if r.status != 200 {
-					None
+			// Only a `404` is "no such user"; any other failure is GitHub's.
+			let Ok(r) = sent else { Effect.pure(Err("GitHub couldn't be reached")) }
+			if r.status == 404 {
+				Effect.pure(Ok(None))
+			} else {
+				if r.status != 200 {
+					Effect.pure(Err("GitHub couldn't look up `\(login)` (\(r.status))"))
 				} else {
-					Json.decode[UserAnswer](r.body).ok().map((user) => GitHubUser {
-						id: user.id,
-						login: user.login,
-					})
-				},
-				None => None,
-			})
+					let Ok(user) = Json.decode[UserAnswer](r.body) else {
+						Effect.pure(Err("GitHub's answer couldn't be read"))
+					}
+					Effect.pure(Ok(Some(GitHubUser { id: user.id, login: user.login })))
+				}
+			}
 		}
 	}
 
-	fn repository(fullName: String) -> Effect[Option[RepositoryInfo]] {
+	fn repository(fullName: String) -> Effect[Result[Option[RepositoryInfo], String]] {
 		let api <- Secrets.get("GITHUB_API_BASE")
 		let token <- Secrets.get("GITHUB_API_TOKEN")
 		let parts = fullName.split("/")
 		if parts.length() != 2 || !parts.all((p) => isGitHubName(p)) {
-			Effect.pure(None)
+			Effect.pure(Ok(None))
 		} else {
 			let sent <- Fetch.send(Request {
 				method: Get,
@@ -911,18 +919,23 @@ provides GitHub = DeviceFlow given Secrets, Fetch {
 				headers: githubHeaders("application/vnd.github+json"),
 				body: None,
 			})
-			// A failed or refused lookup is "no such repository" (`.ok()`): the caller says so.
-			Effect.pure(match sent.ok() {
-				Some(r) => if r.status != 200 {
-					None
+			// Only a `404` is "no such repository"; any other failure is GitHub's.
+			let Ok(r) = sent else { Effect.pure(Err("GitHub couldn't be reached")) }
+			if r.status == 404 {
+				Effect.pure(Ok(None))
+			} else {
+				if r.status != 200 {
+					Effect.pure(Err("GitHub couldn't look up `\(fullName)` (\(r.status))"))
 				} else {
-					Json.decode[RepositoryAnswer](r.body).ok().map((repo) => RepositoryInfo {
+					let Ok(repo) = Json.decode[RepositoryAnswer](r.body) else {
+						Effect.pure(Err("GitHub's answer couldn't be read"))
+					}
+					Effect.pure(Ok(Some(RepositoryInfo {
 						id: repo.id.toString(),
 						fullName: repo.full_name,
-					})
-				},
-				None => None,
-			})
+					})))
+				}
+			}
 		}
 	}
 }
@@ -1125,7 +1138,8 @@ service account from http {
 			} else {
 				let claimant <- Claimants.claimantOf(p, body.owner)
 				match claimant {
-					None => RawError(
+					Err(why) => githubUnavailable[ClaimAnswer](why),
+					Ok(None) => RawError(
 						BadRequest,
 						problem(
 							"bad_request",
@@ -1133,7 +1147,7 @@ service account from http {
 						),
 						"application/json"
 					),
-					Some(user) => if isReserved(org) && p != Operator {
+					Ok(Some(user)) => if isReserved(org) && p != Operator {
 						RawError(
 							Forbidden,
 							problem(
@@ -1212,15 +1226,18 @@ service account from http {
 		let who <- Accounts.principal(headers.bearer())
 		let Some(p) = who else { signInFirst[Acknowledged]() }
 		let found <- GitHub.lookup(login)
-		let Some(member) = found else {
-			RawError(
+		match found {
+			Err(why) => githubUnavailable[Acknowledged](why),
+			Ok(None) => RawError(
 				NotFound,
 				problem("not_found", "GitHub has no user `\(login)`"),
 				"application/json"
-			)
+			),
+			Ok(Some(member)) => {
+				let changed <- Organisation(org).addMember(p, member)
+				changedAnswer(changed, org)
+			},
 		}
-		let changed <- Organisation(org).addMember(p, member)
-		changedAnswer(changed, org)
 	}
 
 	@rateLimit(AccountLimit, key: clientIp)
@@ -1333,19 +1350,37 @@ Who an organisation is claimed for: the signed-in person, or, for an
 operator, the GitHub user it names.
 ---
 capability Claimants {
-	fn claimantOf(who: Principal, owner: Option[String]) -> Effect[Option[GitHubUser]]
+	---
+	`Ok(None)` when an operator names no one GitHub knows; `Err` when GitHub
+	couldn't be asked.
+	---
+	fn claimantOf(
+		who: Principal,
+		owner: Option[String]
+	) -> Effect[Result[Option[GitHubUser], String]]
 }
 
 provides Claimants = GitHubClaimants given GitHub {
-	fn claimantOf(who: Principal, owner: Option[String]) -> Effect[Option[GitHubUser]] {
+	fn claimantOf(
+		who: Principal,
+		owner: Option[String]
+	) -> Effect[Result[Option[GitHubUser], String]] {
 		match who {
-			Person(u) => Effect.pure(Some(u)),
+			Person(u) => Effect.pure(Ok(Some(u))),
 			Operator => match owner {
-				None => Effect.pure(None),
+				None => Effect.pure(Ok(None)),
 				Some(login) => GitHub.lookup(login),
 			},
 		}
 	}
+}
+
+---
+A `502` for a lookup GitHub couldn't answer: GitHub's fault, not the
+request's, so a client may try again.
+---
+fn githubUnavailable[T](why: String) -> HttpResult[T] {
+	RawError(BadGateway, problem("github_unavailable", why), "application/json")
 }
 
 fn signInFirst[T]() -> HttpResult[T] {

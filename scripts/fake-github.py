@@ -2,7 +2,9 @@
 """A stand-in for GitHub's OAuth device flow and user API (R3, #2363), for
 scripts/check-accounts.sh. Each device authorisation signs in the next user of
 a fixed list: the first poll of a code is `authorization_pending`, the next
-answers an access token for that user.
+answers an access token for that user. Looking up the user `outage` or the
+repository `conformance-fixture/outage` answers 500, as GitHub does when it is
+down, so the checks can tell an outage from a name GitHub doesn't have.
 
     fake-github.py <port-file>
 
@@ -23,6 +25,8 @@ REPOSITORIES = {
     "conformance-fixture/widgets": 777,
     "conformance-fixture/gadgets": 888,
 }
+OUTAGE_USER = "outage"
+OUTAGE_REPOSITORY = "conformance-fixture/outage"
 
 
 class Fake(BaseHTTPRequestHandler):
@@ -75,11 +79,15 @@ class Fake(BaseHTTPRequestHandler):
             return self.answer(200, entry["user"])
         if self.path.startswith("/repos/"):
             name = self.path.removeprefix("/repos/")
+            if name == OUTAGE_REPOSITORY:
+                return self.answer(500, {"message": "Server Error"})
             if name in REPOSITORIES:
                 return self.answer(200, {"id": REPOSITORIES[name], "full_name": name})
             return self.answer(404, {"message": "Not Found"})
         if self.path.startswith("/users/"):
             login = self.path.removeprefix("/users/")
+            if login == OUTAGE_USER:
+                return self.answer(500, {"message": "Server Error"})
             for user in USERS:
                 if user["login"] == login:
                     return self.answer(200, user)

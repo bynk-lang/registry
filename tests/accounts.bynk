@@ -381,4 +381,56 @@ suite registry.store {
 		let again <- Organisation("acme").claim(ann, true)
 		expect again is AlreadyYours(false)
 	}
+
+	case "a member GitHub can't look up is 502, and only GitHub's 404 is no such user" {
+		stub Secrets.get(_) returns None
+		stub Fetch.send(_) returns each [Ok(Response { status: 500, headers: Map.empty(), body: "" }), Ok(Response { status: 403, headers: Map.empty(), body: "{\"message\":\"API rate limit exceeded\"}" }), Ok(Response { status: 404, headers: Map.empty(), body: "{\"message\":\"Not Found\"}" })]
+		let ann = GitHubUser {
+			id: 1,
+			login: "ann",
+		}
+		let _ <- Organisation("acme").claim(ann, false)
+		let session <- Accounts.signIn(ann)
+		let bearer = RequestHeaders.of(["Authorization: Bearer ".concat(session.token)])
+		let failed <- account.PUT(
+			"/account/orgs/:org/members/:login",
+			"acme",
+			"bob",
+			bearer
+		) by Visitor
+		expect failed is RawError(502, body, _)
+			&& body == problem("github_unavailable", "GitHub couldn't look up `bob` (500)")
+		let limited <- account.PUT(
+			"/account/orgs/:org/members/:login",
+			"acme",
+			"bob",
+			bearer
+		) by Visitor
+		expect limited is RawError(502, _, _)
+		let missing <- account.PUT(
+			"/account/orgs/:org/members/:login",
+			"acme",
+			"bob",
+			bearer
+		) by Visitor
+		expect missing is RawError(404, body, _)
+			&& body == problem("not_found", "GitHub has no user `bob`")
+	}
+
+	case "an operator's claimant is GitHub's failure, not no one, when GitHub fails" {
+		stub Secrets.get(_) returns None
+		stub Fetch.send(_) returns each [Ok(Response { status: 502, headers: Map.empty(), body: "" }), Ok(Response { status: 200, headers: Map.empty(), body: "not json" }), Ok(Response { status: 404, headers: Map.empty(), body: "{\"message\":\"Not Found\"}" }), Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":3,\"login\":\"cy\"}" })]
+		let down <- Claimants.claimantOf(Operator, Some("cy"))
+		expect down == Err("GitHub couldn't look up `cy` (502)")
+		let garbled <- Claimants.claimantOf(Operator, Some("cy"))
+		expect garbled == Err("GitHub's answer couldn't be read")
+		let nobody <- Claimants.claimantOf(Operator, Some("cy"))
+		expect nobody == Ok(None)
+		let found <- Claimants.claimantOf(Operator, Some("cy"))
+		expect found == Ok(Some(GitHubUser { id: 3, login: "cy" }))
+		let unnamed <- Claimants.claimantOf(Operator, None)
+		expect unnamed == Ok(None)
+		let notALogin <- Claimants.claimantOf(Operator, Some("not/a login"))
+		expect notALogin == Ok(None)
+	}
 }

@@ -1,6 +1,6 @@
 suite registry.store {
 	consumes registry.admission { Admitted, Line, Requirement, Admit }
-	consumes bynk { Secret, Secrets }
+	consumes bynk { Response, Secret, Secrets, Fetch }
 	consumes bynk.crypto { Crypto }
 
 	// The operator routes (R5a.2): the takedown, its log, and restoring an
@@ -685,5 +685,24 @@ suite registry.store {
 			live
 		) == "{\"name\":\"acme/money\",\"version\":\"1.1.0\",\"checksum\":\"sha256-BBBB\",\"deps\":[],\"npm\":[],\"toolchain\":\"0.400.0\",\"yanked\":false,\"sig\":\"c2ln\"}"
 		expect parseIndex("acme/money", renderIndex([line, live])) == Ok([line, live])
+	}
+
+	case "an operator's claim for someone is 502 while GitHub can't say who they are" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"operate\"]}]"))
+		stub Secrets.get(_) returns None
+		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
+		stub Fetch.send(_) returns each [Ok(Response { status: 500, headers: Map.empty(), body: "" }), Ok(Response { status: 404, headers: Map.empty(), body: "{\"message\":\"Not Found\"}" })]
+		let claim = ClaimRequest {
+			block: true,
+			owner: Some("cy"),
+		}
+		let operatorToken = RequestHeaders.of(["Authorization: Bearer op"])
+		let down <- account.POST("/account/orgs/:org", "npm", claim, operatorToken) by Visitor
+		expect down is RawError(502, body, _)
+			&& body == problem("github_unavailable", "GitHub couldn't look up `cy` (500)")
+		let nobody <- account.POST("/account/orgs/:org", "npm", claim, operatorToken) by Visitor
+		expect nobody is RawError(400, _, _)
+		let held <- Organisation("npm").view(Operator)
+		expect held == None
 	}
 }

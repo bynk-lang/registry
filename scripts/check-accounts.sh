@@ -121,6 +121,14 @@ expect 403 POST /account/orgs/npm "$ann" '{"block":false}' >/dev/null
 expect 201 POST /account/orgs/npm "$operator" '{"block":true,"owner":"cy"}' >/dev/null
 echo "check-accounts: claims, members and reserved names behave"
 
+# GitHub failing (the fake answers 500 for `outage`) is a 502, not the 404 or
+# 400 of a name GitHub doesn't have, and nothing is granted.
+expect 502 PUT "/account/orgs/$org/members/outage" "$ann" >/dev/null
+expect 404 PUT "/account/orgs/$org/members/nobody-here" "$ann" >/dev/null
+expect 502 POST /account/orgs/outage-claim "$operator" '{"block":true,"owner":"outage"}' >/dev/null
+expect 400 POST /account/orgs/outage-claim "$operator" '{"block":true,"owner":"nobody-here"}' >/dev/null
+echo "check-accounts: GitHub failing is a 502, not a missing name"
+
 # 6. Tokens: bob, a member, mints the run's token; ann mints a narrow one for
 # another organisation (auth.scope).
 full="$(field "$(expect 201 POST "/account/orgs/$org/tokens" "$bob" '{"can":["publish","yank"],"days":7,"note":"conformance"}')" token)"

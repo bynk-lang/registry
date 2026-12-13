@@ -258,4 +258,34 @@ suite registry.store {
 		let seen <- Organisation("acme").view(Person(ann))
 		expect seen is Some(v) && v.tokens.map((t) => t.id) == ["new"]
 	}
+
+	case "a repository GitHub can't look up is 502; one GitHub doesn't have is 400" {
+		stub Fetch.send(_) returns each [Ok(Response { status: 503, headers: Map.empty(), body: "" }), Ok(Response { status: 404, headers: Map.empty(), body: "{\"message\":\"Not Found\"}" })]
+		let ann = GitHubUser {
+			id: 1,
+			login: "ann",
+		}
+		let _ <- Organisation("acme").claim(ann, false)
+		let session <- Accounts.signIn(ann)
+		let bearer = RequestHeaders.of(["Authorization: Bearer ".concat(session.token)])
+		let request = TrustedRequest {
+			repository: "acme/money",
+			workflow: ".github/workflows/release.yml",
+			environment: None,
+			can: ["publish"],
+		}
+		let down <- trusted.POST("/account/orgs/:org/trusted", "acme", request, bearer) by Visitor
+		expect down is RawError(502, body, _)
+			&& body == problem("github_unavailable", "GitHub couldn't look up `acme/money` (503)")
+		let missing <- trusted.POST(
+			"/account/orgs/:org/trusted",
+			"acme",
+			request,
+			bearer
+		) by Visitor
+		expect missing is RawError(400, body, _)
+			&& body == problem("bad_request", "GitHub has no repository `acme/money`")
+		let indexed <- TrustedRepository("4242").list()
+		expect indexed == []
+	}
 }

@@ -121,6 +121,8 @@ registered="$(expect 201 POST "/account/orgs/$org/trusted" "$ann" "$publisher")"
 held_publisher="$(expect 201 POST /account/orgs/held/trusted "$ann" "$publisher")"
 expect 400 POST "/account/orgs/$org/trusted" "$ann" '{"repository":"conformance-fixture/widgets","workflow":"release.yml","environment":null,"can":["publish"]}' >/dev/null
 expect 400 POST "/account/orgs/$org/trusted" "$ann" '{"repository":"conformance-fixture/missing","workflow":".github/workflows/release.yml","environment":null,"can":["publish"]}' >/dev/null
+# GitHub failing (the fake answers 500 for this repository) is a 502, not a 400.
+expect 502 POST "/account/orgs/$org/trusted" "$ann" '{"repository":"conformance-fixture/outage","workflow":".github/workflows/release.yml","environment":null,"can":["publish"]}' >/dev/null
 echo "check-trusted: trusted publishers registered by repository id"
 
 # `oidc_token <json claims>`: a token from the fake issuer.
