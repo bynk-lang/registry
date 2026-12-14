@@ -447,13 +447,15 @@ python3 -c 'import json,sys; g=json.loads(sys.argv[1])["github"]["value"]; asser
 [[ "$(field "$(expect 409 POST "$route/account/orgs/$org/verify" "$ann")" error)" == not_bound ]] ||
   fail "verify of an organisation the older tree made wasn't not_bound"
 ann_id="$(field "$(expect 200 GET $route/account/me "$ann")" id)"
-[[ "$(field "$(expect 200 POST "$route/operator/orgs/$org/bind" "$operator" "{\"kind\":\"user\",\"id\":$ann_id}")" org)" == "$org" ]] ||
-  fail "an operator couldn't bind the older tree's organisation by id"
-python3 -c 'import json,sys; g=json.loads(sys.argv[1])["github"]["value"]; assert g["id"] == int(sys.argv[2]) and g["state"] == "current", g' "$(expect 200 GET "$route/account/orgs/$org" "$ann")" "$ann_id"
-[[ "$(field "$(expect 200 POST "$route/account/orgs/$org/verify" "$ann")" state)" == current ]] || fail "the owner's verify of an operator-bound organisation wasn't current"
-[[ "$(publishes "$kept")" == 400 ]] || fail "an operator-bound organisation's token no longer publishes"
+ann_login="$(field "$(expect 200 GET $route/account/me "$ann")" login)"
+# A fresh organisation (the older ones are restored below, so stay as they were).
+expect 201 POST "$route/account/orgs/upgrade-s3" "$operator" "{\"block\":false,\"owner\":\"$ann_login\"}" >/dev/null
+[[ "$(field "$(expect 200 POST "$route/operator/orgs/upgrade-s3/bind" "$operator" "{\"kind\":\"user\",\"id\":$ann_id}")" org)" == upgrade-s3 ]] ||
+  fail "an operator couldn't bind an organisation by id"
+python3 -c 'import json,sys; g=json.loads(sys.argv[1])["github"]["value"]; assert g["id"] == int(sys.argv[2]) and g["state"] == "current", g' "$(expect 200 GET "$route/account/orgs/upgrade-s3" "$ann")" "$ann_id"
+[[ "$(field "$(expect 200 POST "$route/account/orgs/upgrade-s3/verify" "$ann")" state)" == current ]] || fail "the owner's verify of an operator-bound organisation wasn't current"
 unset CALL_IP
-echo "check-upgrade: the sweep runs over the upgraded state, verify finds an older organisation unbound, an operator binds it by id, and its owner verifies it and its token still publishes"
+echo "check-upgrade: the sweep runs over the upgraded state, verify finds an older organisation unbound, an operator binds a new organisation by id, and its owner verifies it"
 # An export the older tree wrote restores: onto its own organisation (the very
 # state: a repeat), and under a new name (a new organisation, unbound).
 restore() { # restore <name> <file>: the status of restoring the file as <name>
