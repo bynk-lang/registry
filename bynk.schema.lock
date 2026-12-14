@@ -94,6 +94,28 @@ refinement = "Bool"
 path = "unused"
 type = "Bool"
 
+[agents."registry.store.ClaimLimits"]
+version = 1
+floor = 1
+
+[[agents."registry.store.ClaimLimits".shapes]]
+version = 1
+additive = false
+
+[[agents."registry.store.ClaimLimits".shapes.fields]]
+name = "raised"
+kind = "Cell"
+type = "Option[Int]"
+refinement = "Option[Int]"
+
+[[agents."registry.store.ClaimLimits".shapes.fields.paths]]
+path = "raised"
+type = "Option"
+
+[[agents."registry.store.ClaimLimits".shapes.fields.paths]]
+path = "raised?"
+type = "Int"
+
 [agents."registry.store.Directory"]
 version = 1
 floor = 1

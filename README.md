@@ -635,6 +635,31 @@ app_not_installed`, `409 github_changed`, `502 github`, `503
 github_app_unavailable`. **Every refusal changes nothing**: only the registry's
 owner's `verify`, or a current owner's, records what GitHub said.
 
+**The claim limit.** A person owns at most **20 names** (`ClaimLimit`). A claim
+that would be the 21st is `429 claim_limit`, refused before GitHub is asked, so it
+costs no GitHub check, and nothing changes (no name, no reservation, no index
+entry). The same limit holds where a name comes to someone another way:
+**adoption** through `verify` (`429 claim_limit`, after the check that found the
+owner had lapsed, and before anything changes), an operator's **`owner` transfer**
+to someone at their limit, and an operator's **claim for an owner**. An operator
+raises the person's limit first (below). Which names count: those the person is
+the registry owner of (a lapsed owner still is, and a blocked name counts); being a
+member of someone else's name doesn't. The count is made when asked, from the
+person's index (`Memberships`) and each organisation's own owner, and is never
+stored, so it can't drift from the names. Repeating a claim of a name one already
+owns is never refused for the limit: it isn't a further name. The only state is a
+limit an operator has set (`ClaimLimits`, keyed by GitHub id); none is the 20.
+
+```bash
+# Set a person's limit (1 to 1000; the default is 20). Lowering it takes no name away: it only
+# refuses further ones. Bearer only: a person can't raise their own, and a cookie, a person's
+# token or no credential is 401. The person is named by GitHub login and looked up once.
+curl -X PUT https://<registry>/_/operator/accounts/<github-login>/claim-limit -H "authorization: Bearer $OPERATOR" \
+  -H 'content-type: application/json' -d '{"limit":50}'
+#   200 — {"login", "id", "limit", "owned"}; 400 for a limit outside 1 to 1000 or a login GitHub doesn't have;
+#   429 busy; 502 github
+```
+
 **The operator's routes** (`operate`, bearer only: a cookie, a person's token or
 no credential is `401`, and the cookie guard keeps them off its list):
 
@@ -690,11 +715,12 @@ curl -X POST https://<registry>/_/account/orgs/acme/tokens -H "authorization: Be
 | `DELETE /_/account/session` | the session | sign out: an account token's session, or this browser's current web session and its cookie. `401` with neither |
 | `DELETE /_/account/sessions` | the web session | **sign out everywhere**: ends every web session of the person (this browser's included) and deletes its cookie, `204`. Cookie only: a bearer is `401`. It ends **web sessions only**: a device-flow account token (`bynka_…`, what `bynk login` holds) is keyed by its digest and can't be listed per person, so it stays until it lapses or `DELETE /_/account/session` with it ends it |
 | `GET /_/account/me` | the session | who is signed in: `{"id", "login", "expiresAt"}` (`expiresAt` in epoch milliseconds, as at sign-in; for a web session it is the end of the 30-day cap, the latest it can last). `401` for no credential, a malformed or unknown token, a lapsed or signed-out session and an operator token: it is about people, and doesn't say what kind of credential it was given. Never echoes either; `no-store` |
-| `POST /_/account/orgs/<org>` `{"block", "owner"?}` | a person (an account token or a web session), for their own GitHub login's name or an organisation they own; an operator, for someone (`owner`) | claim a free name; `block: true` holds it without publishing. A person's claim is bound to their GitHub account (see above): `201` with `github`, or `400 unmappable`, `403 reserved`, `403 forbidden` (naming an owner), `403 not_owner`, `409 taken`, `409 already_bound`, `409 app_not_installed`, `409 github_changed`, `429 rate_limited`, `429 busy`, `502 github`, `503 github_app_unavailable`. An operator's is unbound |
+| `POST /_/account/orgs/<org>` `{"block", "owner"?}` | a person (an account token or a web session), for their own GitHub login's name or an organisation they own; an operator, for someone (`owner`) | claim a free name; `block: true` holds it without publishing. A person's claim is bound to their GitHub account (see above): `201` with `github`, or `400 unmappable`, `403 reserved`, `403 forbidden` (naming an owner), `403 not_owner`, `409 taken`, `409 already_bound`, `409 app_not_installed`, `409 github_changed`, `429 claim_limit`, `429 rate_limited`, `429 busy`, `502 github`, `503 github_app_unavailable`. An operator's is unbound, and held to the same limit |
 | `POST /_/account/orgs/<org>/bind` | the registry owner of an unbound organisation, signed in as themselves (account token or web session) | bind it to its GitHub account by the same proof as a claim: `200` with `github`; the refusals of a claim, `409 already_bound` once bound, `403 forbidden` for anyone else (an operator token too), `404` for a name they can't see |
-| `POST /_/account/orgs/<org>/verify` | the registry owner, or a current owner of the bound GitHub account (account token or web session) | re-run the check of a bound organisation, and adopt the name if its owner has lapsed: `200 {"state", "adopted", "review"}` (see "The life of a binding") |
+| `POST /_/account/orgs/<org>/verify` | the registry owner, or a current owner of the bound GitHub account (account token or web session) | re-run the check of a bound organisation, and adopt the name if its owner has lapsed: `200 {"state", "adopted", "review"}` (see "The life of a binding"); an adoption is held to the claim limit: `429 claim_limit`, nothing changed |
 | `POST /_/operator/orgs/<org>/bind`, `POST /_/operator/orgs/<org>/owner` | an operator (`operate`); bearer only | bind an unbound name to a GitHub account by id, and transfer a name (see "The life of a binding") |
-| `GET /_/account/orgs` | the session | the organisations the person owns or belongs to: `[{"name", "role": "owner" \| "member", "blocked"}]`, by name. An operator token, as no credential, is `401`; `no-store` |
+| `PUT /_/operator/accounts/<login>/claim-limit` `{"limit"}` | an operator (`operate`); bearer only | set how many names that person may own (see "The claim limit"): `200 {"login", "id", "limit", "owned"}`; `400` for a limit outside 1 to 1000 or a login GitHub doesn't have, `429 busy`, `502 github` |
+| `GET /_/account/orgs` | the session | the organisations the person owns or belongs to: `{"orgs": [{"name", "role": "owner" \| "member", "blocked"}], "truncated"}`, by name, **at most 100**: `truncated` is `true` when there were more (the first 100 by name are given, the same ones every time) and `false` otherwise. An operator token, as no credential, is `401`; `no-store` |
 | `GET /_/account/orgs/<org>` | members (token or web session) | the owner, members, whether it is blocked, its tokens (never the tokens themselves), its trusted publishers, and `github`: what the name is bound to, if anything; `no-store` |
 | `PUT /_/account/orgs/<org>/blocked` `{"blocked"}` | the owner (token or web session) | block or unblock; the catalogue's document follows on the next read (see "Catalogue"). This and the members, tokens and trusted-publisher routes below re-check a stale binding first and are refused when the owner has lapsed or the App is missing (see "The life of a binding") |
 | `PUT /_/account/orgs/<org>/members/<login>` | the owner (token or web session) | add a member (stored by GitHub's numeric id) |
@@ -837,7 +863,7 @@ retracts (a removed member), and an added member is indexed again once added,
 so a failure part-way, or a removal racing the add, leaves an extra entry, never
 a missing one. The list asks each organisation for the person's role, so an
 extra entry shows nothing: a removed member, or a name the person never held,
-isn't listed. A **blocked** organisation is listed, flagged `"blocked": true`,
+isn't listed. The list is **cut at 100** (`OrgListCap`), by name, so the same request always gives the same list, and `truncated` is `true` when there were more. A **blocked** organisation is listed, flagged `"blocked": true`,
 to its members only, the rule `GET /_/account/orgs/<org>` follows. Only the
 owner's request indexes a member, and a claim of a name someone else holds
 indexes nothing.
@@ -1000,6 +1026,8 @@ Cloudflare location and approximately:
 | 10 a minute | repository (the token's `repository_id`) | the trusted-publishing exchange |
 | 10 an hour | signed-in person (their GitHub id) | **GitHub checks**: a claim or a bind that reaches GitHub (`GitHubCheckLimit`): `429 rate_limited` |
 | 600 an hour | the whole registry | the same, shared (`GitHubBudget`): `429 busy`, before GitHub's own limit would turn every claim into a `502` |
+| 20 names | person (their GitHub id), raised by an operator | **owned names** (`ClaimLimit`): a claim, an adoption, a transfer or an operator's claim past it is `429 claim_limit`, refused before GitHub is asked (see "The claim limit") |
+| 100 organisations | a call | `GET /_/account/orgs` lists at most 100, by name, and says `truncated` |
 | 10 organisations a tick | the daily sweep | a bounded batch (`SweepBatch`), one tick an hour; each check spends the shared budget, and a tick that finds it spent defers the rest |
 
 The two GitHub-check limits are **exact counters in an agent** (`GitHubChecks`:

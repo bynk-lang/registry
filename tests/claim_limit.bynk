@@ -1,0 +1,358 @@
+suite registry.store {
+	consumes bynk { Response, Secret, Secrets, Fetch, FetchError, Clock }
+
+	// The bounds, slice S4 (design 2026-12-13-github-claims.md, decision 9): a
+	// person owns at most 20 names unless an operator raises it, adoption and an
+	// operator's transfer and claim are held to the same limit, and
+	// `GET /_/account/orgs` lists at most 100 and says when it cut. GitHub is
+	// stubbed; scripts/check-claims.sh runs the same against a fake one. Every
+	// refusal asserts that nothing changed.
+
+	fn errorOf(body: Bytes) -> String {
+		match body.decodeUtf8() {
+			Some(text) => match Json.decode[Problem](text) {
+				Ok(p) => p.error,
+				Err(_) => "",
+			},
+			None => "",
+		}
+	}
+
+	fn answer(status: Int, body: String) -> Result[Response, FetchError] {
+		Ok(Response { status: status, headers: Map.empty(), body: body })
+	}
+
+	fn who(id: Int, login: String) -> Result[Response, FetchError] {
+		answer(
+			200,
+			"{\"id\":".concat(id.toString()).concat(",\"login\":\"").concat(login).concat("\"}")
+		)
+	}
+
+	fn gone() -> Result[Response, FetchError] {
+		answer(404, "{\"message\":\"Not Found\"}")
+	}
+
+	fn bearerOf(token: String) -> RequestHeaders {
+		RequestHeaders.of(["Authorization: Bearer ".concat(token)])
+	}
+
+	fn ann() -> GitHubUser {
+		GitHubUser {
+			id: 7,
+			login: "ann",
+		}
+	}
+
+	fn zed() -> GitHubUser {
+		GitHubUser {
+			id: 9,
+			login: "zed",
+		}
+	}
+
+	fn claimOf(block: Bool) -> ClaimRequest {
+		ClaimRequest {
+			block: block,
+			owner: None,
+		}
+	}
+
+	case "the 20th claim succeeds and the 21st is refused before GitHub is asked, changing nothing" {
+		stub Secrets.get(_) returns None
+		stub Fetch.send(_) returns each [who(7, "ann")]
+		let held = List.range(1, 20).map((n) => "n\(n)")
+		expect held.length() == 19
+		let _ <- held.traverse((n) => Organisation(n).claim(ann(), false, None))
+		let _ <- held.traverse((n) => Memberships(7).add(n))
+		let session <- Accounts.signIn(ann())
+		let bearer = bearerOf(session.token)
+		let twentieth <- account.POST(
+			"/_/account/orgs/:org",
+			"ann",
+			claimOf(false),
+			bearer
+		) by Visitor
+		expect twentieth is Created(c) && c.org == "ann"
+		let owned <- ClaimBudget.owned(7)
+		expect owned == 20
+		let before <- Memberships(7).list()
+		expect Fetch.send called once
+		// The 21st: the stub has no answer left, so a GitHub request would fail the case.
+		let refused <- account.POST(
+			"/_/account/orgs/:org",
+			"zed",
+			claimOf(false),
+			bearer
+		) by Visitor
+		expect refused is RawError(429, body, _) && errorOf(body) == "claim_limit"
+		let blocking <- account.POST(
+			"/_/account/orgs/:org",
+			"zed",
+			claimOf(true),
+			bearer
+		) by Visitor
+		expect blocking is RawError(429, body, _) && errorOf(body) == "claim_limit"
+		expect Fetch.send called once
+		let after <- Memberships(7).list()
+		expect after == before
+		let standing <- Organisation("zed").standing()
+		expect standing == StandingNoOrg
+		let directory <- Directory(DirectoryKey).list()
+		expect directory == ["ann"]
+		let reserved <- GitHubBindings(7).held()
+		expect reserved == Some("ann")
+	}
+
+	case "only the names a person owns count: membership of others' names does not, and repeating a claim of one's own is not a further name" {
+		stub Secrets.get(_) returns None
+		stub Fetch.send(_) returns each [who(7, "ann"), who(7, "ann")]
+		let others = List.range(100, 140).map((n) => "m\(n)")
+		let _ <- others.traverse((n) => Organisation(n).claim(zed(), false, None))
+		let _ <- others.traverse((n) => Organisation(n).addMember(Person(zed()), ann()))
+		let _ <- others.traverse((n) => Memberships(7).add(n))
+		let held = List.range(1, 20).map((n) => "n\(n)")
+		let _ <- held.traverse((n) => Organisation(n).claim(ann(), false, None))
+		let _ <- held.traverse((n) => Memberships(7).add(n))
+		let owned <- ClaimBudget.owned(7)
+		expect owned == 19
+		let session <- Accounts.signIn(ann())
+		let bearer = bearerOf(session.token)
+		let twentieth <- account.POST(
+			"/_/account/orgs/:org",
+			"ann",
+			claimOf(false),
+			bearer
+		) by Visitor
+		expect twentieth is Created(_)
+		// At 20 owned, repeating that claim is the same answer, not a refusal.
+		let again <- account.POST("/_/account/orgs/:org", "ann", claimOf(false), bearer) by Visitor
+		expect again is Ok(c) && c.org == "ann"
+		let still <- ClaimBudget.owned(7)
+		expect still == 20
+	}
+
+	case "an operator raises a person's limit, and no one else can: a person, a cookie and no credential are refused, and nothing changes" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"037aeaeaf4bbf26ddabe7256a8294dc52da48d575a1247b5c2598c47de7aebab\",\"organisations\":[],\"can\":[\"operate\"]},{\"sha256\":\"aeefbb670b0875997e7748e0f26be80a7d859410202123635792e413f8d0dfbe\",\"organisations\":[],\"can\":[\"withdraw\"]}]"))
+		stub Secrets.get(_) returns None
+		let held = List.range(1, 21).map((n) => "n\(n)")
+		let _ <- held.traverse((n) => Organisation(n).claim(ann(), false, None))
+		let _ <- held.traverse((n) => Memberships(7).add(n))
+		let session <- Accounts.signIn(ann())
+		let bearer = bearerOf(session.token)
+		let op = RequestHeaders.of(["Authorization: Bearer op"])
+		let atLimit <- account.POST(
+			"/_/account/orgs/:org",
+			"ann",
+			claimOf(false),
+			bearer
+		) by Visitor
+		expect atLimit is RawError(429, body, _) && errorOf(body) == "claim_limit"
+		// Not a person, with her own token or a cookie, nor with no credential, nor an operator without `operate`.
+		let own <- operator.PUT(
+			"/_/operator/accounts/:login/claim-limit",
+			"ann",
+			ClaimLimitRequest { limit: 500 },
+			bearer
+		) by Visitor
+		expect own is RawError(401, _, _)
+		let cookie <- operator.PUT(
+			"/_/operator/accounts/:login/claim-limit",
+			"ann",
+			ClaimLimitRequest { limit: 500 },
+			RequestHeaders.of(["Cookie: __Host-session=abc"])
+		) by Visitor
+		expect cookie is RawError(401, _, _)
+		let none <- operator.PUT(
+			"/_/operator/accounts/:login/claim-limit",
+			"ann",
+			ClaimLimitRequest { limit: 500 },
+			RequestHeaders.empty()
+		) by Visitor
+		expect none is RawError(401, _, _)
+		let withdrawOnly <- operator.PUT(
+			"/_/operator/accounts/:login/claim-limit",
+			"ann",
+			ClaimLimitRequest { limit: 500 },
+			RequestHeaders.of(["Authorization: Bearer wd"])
+		) by Visitor
+		expect withdrawOnly is RawError(403, _, _)
+		let limit <- ClaimLimits(7).limit()
+		expect limit == 20
+		expect Fetch.send called 0 times
+	}
+
+	case "an operator's limit is a whole number from 1 to 1000 for a GitHub user, and a refusal changes nothing" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"037aeaeaf4bbf26ddabe7256a8294dc52da48d575a1247b5c2598c47de7aebab\",\"organisations\":[],\"can\":[\"operate\"]}]"))
+		stub Secrets.get(_) returns None
+		stub Fetch.send(_) returns each [gone(), answer(500, "{}"), who(7, "ann"), who(7, "ann"), who(7, "ann")]
+		let op = RequestHeaders.of(["Authorization: Bearer op"])
+		let zero <- operator.PUT(
+			"/_/operator/accounts/:login/claim-limit",
+			"ann",
+			ClaimLimitRequest { limit: 0 },
+			op
+		) by Visitor
+		expect zero is RawError(400, body, _) && errorOf(body) == "bad_request"
+		let huge <- operator.PUT(
+			"/_/operator/accounts/:login/claim-limit",
+			"ann",
+			ClaimLimitRequest { limit: 1001 },
+			op
+		) by Visitor
+		expect huge is RawError(400, body, _) && errorOf(body) == "bad_request"
+		expect Fetch.send called 0 times
+		let unknown <- operator.PUT(
+			"/_/operator/accounts/:login/claim-limit",
+			"nobody",
+			ClaimLimitRequest { limit: 30 },
+			op
+		) by Visitor
+		expect unknown is RawError(400, body, _) && errorOf(body) == "bad_request"
+		let down <- operator.PUT(
+			"/_/operator/accounts/:login/claim-limit",
+			"ann",
+			ClaimLimitRequest { limit: 30 },
+			op
+		) by Visitor
+		expect down is RawError(502, body, _) && errorOf(body) == "github"
+		let unchanged <- ClaimLimits(7).limit()
+		expect unchanged == 20
+		let set <- operator.PUT(
+			"/_/operator/accounts/:login/claim-limit",
+			"ann",
+			ClaimLimitRequest { limit: 30 },
+			op
+		) by Visitor
+		expect set is Ok(r) && r.login == "ann" && r.id == 7 && r.limit == 30 && r.owned == 0
+		let raised <- ClaimLimits(7).limit()
+		expect raised == 30
+		let lowered <- operator.PUT(
+			"/_/operator/accounts/:login/claim-limit",
+			"ann",
+			ClaimLimitRequest { limit: 1 },
+			op
+		) by Visitor
+		expect lowered is Ok(r) && r.limit == 1
+		let top <- operator.PUT(
+			"/_/operator/accounts/:login/claim-limit",
+			"ann",
+			ClaimLimitRequest { limit: 1000 },
+			op
+		) by Visitor
+		expect top is Ok(r) && r.limit == 1000
+	}
+
+	case "a person whose limit an operator raised claims more, and the 21st name under 21 is the last" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"037aeaeaf4bbf26ddabe7256a8294dc52da48d575a1247b5c2598c47de7aebab\",\"organisations\":[],\"can\":[\"operate\"]}]"))
+		stub Secrets.get(_) returns None
+		stub Fetch.send(_) returns each [who(7, "ann"), who(7, "ann")]
+		let held = List.range(1, 21).map((n) => "n\(n)")
+		let _ <- held.traverse((n) => Organisation(n).claim(ann(), false, None))
+		let _ <- held.traverse((n) => Memberships(7).add(n))
+		let session <- Accounts.signIn(ann())
+		let bearer = bearerOf(session.token)
+		let op = RequestHeaders.of(["Authorization: Bearer op"])
+		let refused <- account.POST(
+			"/_/account/orgs/:org",
+			"ann",
+			claimOf(false),
+			bearer
+		) by Visitor
+		expect refused is RawError(429, body, _) && errorOf(body) == "claim_limit"
+		let raised <- operator.PUT(
+			"/_/operator/accounts/:login/claim-limit",
+			"ann",
+			ClaimLimitRequest { limit: 21 },
+			op
+		) by Visitor
+		expect raised is Ok(r) && r.limit == 21 && r.owned == 20
+		let allowed <- account.POST(
+			"/_/account/orgs/:org",
+			"ann",
+			claimOf(false),
+			bearer
+		) by Visitor
+		expect allowed is Created(_)
+		let beyond <- account.POST("/_/account/orgs/:org", "zed", claimOf(false), bearer) by Visitor
+		expect beyond is RawError(429, body, _) && errorOf(body) == "claim_limit"
+	}
+
+	case "an operator's claim for an owner and transfer to one are held to the limit, and refuse before changing anything" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"037aeaeaf4bbf26ddabe7256a8294dc52da48d575a1247b5c2598c47de7aebab\",\"organisations\":[],\"can\":[\"operate\"]}]"))
+		stub Secrets.get(_) returns None
+		stub Fetch.send(_) returns each [who(7, "ann"), who(7, "ann"), who(7, "ann"), who(7, "ann"), who(7, "ann")]
+		let held = List.range(1, 21).map((n) => "n\(n)")
+		let _ <- held.traverse((n) => Organisation(n).claim(ann(), false, None))
+		let _ <- held.traverse((n) => Memberships(7).add(n))
+		let _ <- Organisation("acme").claim(zed(), false, None)
+		let _ <- Memberships(9).add("acme")
+		let _ <- Directory(DirectoryKey).add("acme")
+		let op = RequestHeaders.of(["Authorization: Bearer op"])
+		let claim <- account.POST(
+			"/_/account/orgs/:org",
+			"fresh",
+			ClaimRequest {
+				block: false,
+				owner: Some("ann"),
+			},
+			op
+		) by Visitor
+		expect claim is RawError(429, body, _) && errorOf(body) == "claim_limit"
+		let standing <- Organisation("fresh").standing()
+		expect standing == StandingNoOrg
+		let transfer <- operator.POST(
+			"/_/operator/orgs/:org/owner",
+			"acme",
+			OperatorOwnerRequest { owner: "ann" },
+			op
+		) by Visitor
+		expect transfer is RawError(429, body, _) && errorOf(body) == "claim_limit"
+		let still <- Organisation("acme").view(Person(zed()))
+		expect still is Some(v) && v.owner == zed()
+		let annIndex <- Memberships(7).list()
+		expect annIndex.length() == 20
+		// An operator raises the limit first, and then the same transfer goes through.
+		let raised <- operator.PUT(
+			"/_/operator/accounts/:login/claim-limit",
+			"ann",
+			ClaimLimitRequest { limit: 21 },
+			op
+		) by Visitor
+		expect raised is Ok(_)
+		let moved <- operator.POST(
+			"/_/operator/orgs/:org/owner",
+			"acme",
+			OperatorOwnerRequest { owner: "ann" },
+			op
+		) by Visitor
+		expect moved is Ok(t) && t.owner == "ann"
+		let owned <- ClaimBudget.owned(7)
+		expect owned == 21
+	}
+
+	case "the list is capped at 100 by name and flagged only when there were more" {
+		stub Secrets.get(_) returns None
+		let session <- Accounts.signIn(ann())
+		let bearer = bearerOf(session.token)
+		let exactly = List.range(100, 200).map((n) => "n\(n)")
+		expect exactly.length() == 100
+		let _ <- exactly.traverse((n) => Organisation(n).claim(ann(), false, None))
+		let _ <- exactly.traverse((n) => Memberships(7).add(n))
+		let full <- account.GET("/_/account/orgs", bearer) by Visitor
+		expect full is Ok(l)
+			&& l.orgs.length() == 100
+			&& l.truncated == false
+			&& l.orgs.first().map((o) => o.name) == Some("n100")
+		// One more name: the first 100 by name, flagged, and the same again on a repeat.
+		let _ <- Organisation("n200").claim(ann(), false, None)
+		let _ <- Memberships(7).add("n200")
+		let cut <- account.GET("/_/account/orgs", bearer) by Visitor
+		expect cut is Ok(l)
+			&& l.orgs.length() == 100
+			&& l.truncated
+			&& l.orgs.map((o) => o.name) == exactly
+		let again <- account.GET("/_/account/orgs", bearer) by Visitor
+		expect again == cut
+	}
+}

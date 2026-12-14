@@ -184,6 +184,23 @@ type OperatorOwnerRequest = {
 }
 
 ---
+`PUT /_/operator/accounts/<login>/claim-limit`: how many names the person may own.
+---
+type ClaimLimitRequest = {
+	limit: Int,
+}
+
+---
+A person's claim limit as it now stands, and how many names they own.
+---
+type ClaimLimitSet = {
+	login: String,
+	id: Int,
+	limit: Int,
+	owned: Int,
+}
+
+---
 What an operator's transfer did: the new owner and the members that stay, for
 them to review.
 ---
@@ -964,7 +981,7 @@ service operator from http {
 	)
 		-> Effect[HttpResult[OperatorTransferred]]
 		by v: Visitor
-		given Operators, GitHub, Settling, CheckLimit, Clock
+		given Operators, GitHub, Settling, ClaimBudget, CheckLimit, Clock
 	{
 		let who <- Operators.check(headers.bearer(), "operate")
 		match who {
@@ -993,19 +1010,90 @@ service operator from http {
 							"application/json"
 						),
 						Ok(Some(user)) => {
-							let moved <- Settling.transfer(org, user, now.toEpochMillis())
-							match moved {
-								Err(why) => githubUnavailable[OperatorTransferred](why),
-								Ok(TransferredNow(_, members)) => Ok(OperatorTransferred {
-									org: org,
-									owner: user.login,
-									review: Review { members: members },
-								}),
-								Ok(TransferNoOrg) => noSuchOrg[OperatorTransferred](org),
-								Ok(TransferPersonal) => personalNameElsewhere[OperatorTransferred](
-									org
-								),
+							// The new owner is held to the per-person limit; the name's own
+							// place in their count is left out, so handing a name to its
+							// owner again isn't refused. Raise their limit first.
+							let capped <- ClaimBudget.reached(user.id, org)
+							if capped != None {
+								claimLimitReached[OperatorTransferred](capped.getOrElse(0))
+							} else {
+								let moved <- Settling.transfer(org, user, now.toEpochMillis())
+								match moved {
+									Err(why) => githubUnavailable[OperatorTransferred](why),
+									Ok(TransferredNow(_, members)) => Ok(OperatorTransferred {
+										org: org,
+										owner: user.login,
+										review: Review { members: members },
+									}),
+									Ok(TransferNoOrg) => noSuchOrg[OperatorTransferred](org),
+									Ok(TransferPersonal) => personalNameElsewhere[OperatorTransferred](
+										org
+									),
+								}
 							}
+						},
+					}
+				}
+			},
+		}
+	}
+
+	---
+	Set how many names a person may own (design 2026-12-13, S4, decision 9): the
+	default is 20 (`ClaimLimit`), and this is how an operator raises it for someone
+	with good reason (or lowers it; lowering never takes a name away). Needs
+	`operate`, bearer only: a cookie, a person's token or no credential never gets
+	here, so no one raises their own. The person is named by GitHub login and asked
+	of GitHub once (the registry's shared hour of checks). The limit is a whole number
+	from 1 to 1000. Answers the limit as it now stands and how many names they own.
+	`400` for a limit outside that or a login GitHub doesn't have, `429 busy`,
+	`502`. Every refusal changes nothing.
+	---
+	@rateLimit(AccountLimit, key: clientIp)
+	on PUT("/_/operator/accounts/:login/claim-limit") (
+		login: String,
+		body: ClaimLimitRequest,
+		headers: RequestHeaders
+	)
+		-> Effect[HttpResult[ClaimLimitSet]]
+		by v: Visitor
+		given Operators, GitHub, ClaimBudget, CheckLimit, Clock
+	{
+		let who <- Operators.check(headers.bearer(), "operate")
+		match who {
+			Err(d) => operatorDenial[ClaimLimitSet](d),
+			Ok(_) => if body.limit < 1 || body.limit > ClaimLimitCeiling {
+				RawError(
+					BadRequest,
+					problem(
+						"bad_request",
+						"`limit` is a whole number from 1 to \(ClaimLimitCeiling)"
+					),
+					"application/json"
+				)
+			} else {
+				let now <- Clock.now()
+				let allowed <- CheckLimit.allowShared(now.toEpochMillis())
+				if !allowed {
+					githubBusy[ClaimLimitSet]()
+				} else {
+					let found <- GitHub.lookup(login)
+					match found {
+						Err(why) => githubUnavailable[ClaimLimitSet](why),
+						Ok(None) => RawError(
+							BadRequest,
+							problem("bad_request", "GitHub has no user `\(login)`"),
+							"application/json"
+						),
+						Ok(Some(user)) => {
+							let _ <- ClaimLimits(user.id).set(body.limit)
+							let owned <- ClaimBudget.owned(user.id)
+							Ok(ClaimLimitSet {
+								login: user.login,
+								id: user.id,
+								limit: body.limit,
+								owned: owned,
+							})
 						},
 					}
 				}

@@ -742,6 +742,50 @@ suite registry.store {
 		expect annBlocks is RawError(403, body, _) && errorOf(body) == "forbidden"
 	}
 
+	case "an adoption is held to the claim limit: refused as claim_limit with nothing changed, then it goes through once an operator raises the limit" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [who(5001, "acme"), who(7, "ann"), who(9, "zed"), installed(9001, 5001, "acme", false), minted(), gone(), member("admin", "active", 5001, 9), who(5001, "acme"), who(7, "ann"), who(9, "zed"), installed(9001, 5001, "acme", false), minted(), gone(), member("admin", "active", 5001, 9)]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let held = List.range(1, 21).map((n) => "z\(n)")
+		let _ <- held.traverse((n) => Organisation(n).claim(zed(), false, None))
+		let _ <- held.traverse((n) => Memberships(9).add(n))
+		let zedIn <- Accounts.signIn(zed())
+		let zedH = bearerOf(zedIn.token)
+		advance Clock by 25.hours
+		let refused <- account.POST("/_/account/orgs/:org/verify", "acme", zedH) by Visitor
+		expect refused is RawError(429, body, _) && errorOf(body) == "claim_limit"
+		// Nothing changed: Ann is still the registry's owner (no lapse recorded), Zed isn't one, and Zed's index is as it was.
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.owner == ann()
+		let lapsed <- Organisation("acme").lapsed()
+		expect lapsed == false
+		let index <- Memberships(9).list()
+		expect index.length() == 20
+		expect index.any((n) => n == "acme") == false
+		let reservation <- GitHubBindings(9).held()
+		expect reservation == None
+		let reserved <- GitHubBindings(5001).held()
+		expect reserved == Some("acme")
+		let owned <- ClaimBudget.owned(9)
+		expect owned == 20
+		let _ <- ClaimLimits(9).set(21)
+		let adopted <- account.POST("/_/account/orgs/:org/verify", "acme", zedH) by Visitor
+		expect adopted is Ok(r) && r.adopted
+		let now <- ClaimBudget.owned(9)
+		expect now == 21
+		let ownerNow <- Organisation("acme").view(Person(zed()))
+		expect ownerNow is Some(v) && v.owner == zed()
+	}
+
 	case "an adoption by someone who isn't a current owner, or when GitHub can't say, is refused and changes nothing" {
 		stub Secrets.get(_) returns None
 		stub AppJwt.token() returns Ok("jwt")

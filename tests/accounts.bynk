@@ -388,7 +388,7 @@ suite registry.store {
 		let annHeaders = RequestHeaders.of(["Authorization: Bearer ".concat(annIn.token)])
 		let bobHeaders = RequestHeaders.of(["Authorization: Bearer ".concat(bobIn.token)])
 		let nothing <- account.GET("/_/account/orgs", annHeaders) by Visitor
-		expect nothing == Ok([])
+		expect nothing == Ok(OrgList { orgs: [], truncated: false })
 		let claimed <- account.POST(
 			"/_/account/orgs/:org",
 			"acme",
@@ -410,18 +410,21 @@ suite registry.store {
 		) by Visitor
 		expect heldClaim is Created(_)
 		let mine <- account.GET("/_/account/orgs", annHeaders) by Visitor
-		expect mine == Ok([
-			OrgSummary {
-				name: "acme",
-				role: "owner",
-				blocked: false,
-			},
-			OrgSummary {
-				name: "held",
-				role: "owner",
-				blocked: true,
-			},
-		])
+		expect mine == Ok(OrgList {
+			orgs: [
+				OrgSummary {
+					name: "acme",
+					role: "owner",
+					blocked: false,
+				},
+				OrgSummary {
+					name: "held",
+					role: "owner",
+					blocked: true,
+				},
+			],
+			truncated: false,
+		})
 		// Bob's claim of a taken name is refused as taken, before GitHub is asked, and indexes nothing for him.
 		let taken <- account.POST(
 			"/_/account/orgs/:org",
@@ -453,11 +456,17 @@ suite registry.store {
 		) by Visitor
 		expect added is Ok(_)
 		let bobs <- account.GET("/_/account/orgs", bobHeaders) by Visitor
-		expect bobs == Ok([OrgSummary { name: "acme", role: "member", blocked: false }])
+		expect bobs == Ok(OrgList {
+			orgs: [OrgSummary { name: "acme", role: "member", blocked: false }],
+			truncated: false,
+		})
 		// A blocked organisation is flagged to its members.
 		let _ <- Organisation("acme").setBlocked(Person(ann), true)
 		let flagged <- account.GET("/_/account/orgs", bobHeaders) by Visitor
-		expect flagged == Ok([OrgSummary { name: "acme", role: "member", blocked: true }])
+		expect flagged == Ok(OrgList {
+			orgs: [OrgSummary { name: "acme", role: "member", blocked: true }],
+			truncated: false,
+		})
 		// Removing bob unlists it, and a stale entry left behind shows nothing.
 		let removed <- account.DELETE(
 			"/_/account/orgs/:org/members/:id",
@@ -467,12 +476,12 @@ suite registry.store {
 		) by Visitor
 		expect removed is Ok(_)
 		let gone <- account.GET("/_/account/orgs", bobHeaders) by Visitor
-		expect gone == Ok([])
+		expect gone == Ok(OrgList { orgs: [], truncated: false })
 		let _ <- Memberships(2).add("acme")
 		let _ <- Memberships(2).add("held")
 		let _ <- Memberships(2).add("no-such-org")
 		let stale <- account.GET("/_/account/orgs", bobHeaders) by Visitor
-		expect stale == Ok([])
+		expect stale == Ok(OrgList { orgs: [], truncated: false })
 		// `/_/account/orgs/<org>` keeps its meaning beside `/_/account/orgs`.
 		let one <- account.GET("/_/account/orgs/:org", "acme", annHeaders) by Visitor
 		expect one is Ok(v) && v.name == "acme"
@@ -695,7 +704,10 @@ suite registry.store {
 			"/_/account/orgs",
 			RequestHeaders.of(["Authorization: Bearer ".concat(cy.token)])
 		) by Visitor
-		expect listed == Ok([OrgSummary { name: "npm", role: "owner", blocked: true }])
+		expect listed == Ok(OrgList {
+			orgs: [OrgSummary { name: "npm", role: "owner", blocked: true }],
+			truncated: false,
+		})
 		// The operator isn't a person: no list, as no token.
 		let refused <- account.GET("/_/account/orgs", operatorHeaders) by Visitor
 		let nobody <- account.GET("/_/account/orgs", RequestHeaders.empty()) by Visitor

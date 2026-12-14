@@ -205,6 +205,21 @@ type OrgSummary = {
 }
 
 ---
+The most organisations `GET /_/account/orgs` lists (design 2026-12-13, S4).
+---
+const OrgListCap: Int = 100
+
+---
+A person's organisations, by name: at most `OrgListCap` of them (the first ones
+by name, so the same request always gives the same list), and whether there were
+more.
+---
+type OrgList = {
+	orgs: List[OrgSummary],
+	truncated: Bool,
+}
+
+---
 An organisation, as the export (R5.2) keeps it.
 ---
 type OrgExport = {
@@ -1194,5 +1209,75 @@ agent Memberships {
 
 	on call list() -> Effect[List[String]] {
 		orgs
+	}
+}
+
+---
+How many names one person may own before an operator raises it for them
+(design 2026-12-13, Q9 and decision 9).
+---
+const ClaimLimit: Int = 20
+
+---
+The most an operator may set a person's limit to, so a typing mistake can't
+lift it out of reach.
+---
+const ClaimLimitCeiling: Int = 1000
+
+---
+A person's claim limit when an operator has set one (design 2026-12-13, S4):
+none stored means `ClaimLimit`. Only an operator's route writes it, so a person
+can't raise their own. Nothing else about the person is kept here, and the
+number of names they own is never stored: it is counted from their index and the
+organisations themselves (`ClaimBudget`), so it can't drift.
+---
+agent ClaimLimits {
+	key person: Int
+
+	store raised: Cell[Option[Int]] = None
+
+	on call limit() -> Effect[Int] {
+		let set = raised
+		set.getOrElse(ClaimLimit)
+	}
+
+	on call set(n: Int) -> Effect[()] {
+		raised := Some(n)
+		Effect.pure(())
+	}
+}
+
+---
+The per-person claim limit (design 2026-12-13, S4). A name counts as owned when
+the person is its registry owner (a lapsed owner still is), whoever added them
+as a member of others or whether it is blocked.
+---
+capability ClaimBudget {
+	---
+	`Some(limit)` when `person` already owns `limit` or more names other than
+	`org`, so one more would pass it; `None` when they have room. `org` is left out
+	of the count so repeating a claim of a name they already own is never refused:
+	it isn't a further name. Asks GitHub nothing.
+	---
+	fn reached(person: Int, org: String) -> Effect[Option[Int]]
+	---
+	How many names `person` owns.
+	---
+	fn owned(person: Int) -> Effect[Int]
+}
+
+provides ClaimBudget = OwnedNames {
+	fn reached(person: Int, org: String) -> Effect[Option[Int]] {
+		let names <- Memberships(person).list()
+		let roles <- names.filter((n) => n != org).traverse((n) => Organisation(n).roleOf(person))
+		let count = roles.filterMap((r) => r).filter((r) => r.role == "owner").length()
+		let limit <- ClaimLimits(person).limit()
+		if count >= limit { Effect.pure(Some(limit)) } else { Effect.pure(None) }
+	}
+
+	fn owned(person: Int) -> Effect[Int] {
+		let names <- Memberships(person).list()
+		let roles <- names.traverse((n) => Organisation(n).roleOf(person))
+		Effect.pure(roles.filterMap((r) => r).filter((r) => r.role == "owner").length())
 	}
 }

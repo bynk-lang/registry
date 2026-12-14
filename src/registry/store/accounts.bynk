@@ -506,7 +506,7 @@ service account from http {
 	on POST("/_/account/orgs/:org") (org: String, body: ClaimRequest, headers: RequestHeaders)
 		-> Effect[HttpResult[ClaimAnswer]]
 		by who: Web | Visitor
-		given Accounts, Claimants, Proofs, CheckLimit, NameBindings, Clock, CatalogueSync
+		given Accounts, Claimants, Proofs, CheckLimit, NameBindings, ClaimBudget, Clock, CatalogueSync
 	{
 		let web: Option[Int] = match who {
 			Web(w) => Int.parse(w),
@@ -541,88 +541,93 @@ service account from http {
 				if held {
 					takenRefusal[ClaimAnswer](org)
 				} else {
-					let at <- Clock.now()
-					let allowed <- CheckLimit.allow(u.id, at.toEpochMillis())
-					match allowed {
-						PersonLimited => checkLimited[ClaimAnswer](),
-						BudgetSpent => githubBusy[ClaimAnswer](),
-						CheckAllowed => {
-							let proved <- Proofs.prove(org, u)
-							match proved {
-								ProofRefused(why) => proofRefusal[ClaimAnswer](org, why),
-								Proved(me, bound) => {
-									let reserved <- NameBindings.reserve(bound.id, org)
-									match reserved {
-										HeldFor(other) => alreadyBound[ClaimAnswer](other),
-										Reserved => {
-											// Indexed before the claim, so a failure between the two
-											// leaves an extra entry (filtered at read), never a
-											// missing one.
-											let _ <- Memberships(me.id).add(org)
-											let claimed <- Organisation(org).claim(
-												me,
-												body.block,
-												Some(bound)
-											)
-											match claimed {
-												ClaimedNow => {
-													let _ <- Directory(DirectoryKey).add(org)
-													// A claim that blocks hides any packages already under the
-													// name from the catalogue's document.
-													let _ <- if body.block {
-														CatalogueSync.organisationChanged(
-															org,
-															true,
-															true
-														)
-													} else {
-														Effect.pure(())
-													}
-													Created(ClaimAnswer {
-														org: org,
-														owner: me.login,
-														blocked: body.block,
-														github: Some(githubRef(bound)),
-													})
-												},
-												AlreadyYours(heldBlock) => {
-													// Repeating an interrupted claim finishes it; an
-													// operator's unbound claim for the same person
-													// isn't bound by this, and gives the reservation back.
-													let _ <- NameBindings.releaseUnlessBound(
-														bound.id,
-														org
-													)
-													let stillBound <- Organisation(org).boundTo(
-														bound.id
-													)
-													let _ <- Directory(DirectoryKey).add(org)
-													Ok(ClaimAnswer {
-														org: org,
-														owner: me.login,
-														blocked: heldBlock,
-														github: if stillBound {
-															Some(githubRef(bound))
+					let capped <- ClaimBudget.reached(u.id, org)
+					if capped != None {
+						claimLimitReached[ClaimAnswer](capped.getOrElse(0))
+					} else {
+						let at <- Clock.now()
+						let allowed <- CheckLimit.allow(u.id, at.toEpochMillis())
+						match allowed {
+							PersonLimited => checkLimited[ClaimAnswer](),
+							BudgetSpent => githubBusy[ClaimAnswer](),
+							CheckAllowed => {
+								let proved <- Proofs.prove(org, u)
+								match proved {
+									ProofRefused(why) => proofRefusal[ClaimAnswer](org, why),
+									Proved(me, bound) => {
+										let reserved <- NameBindings.reserve(bound.id, org)
+										match reserved {
+											HeldFor(other) => alreadyBound[ClaimAnswer](other),
+											Reserved => {
+												// Indexed before the claim, so a failure between the two
+												// leaves an extra entry (filtered at read), never a
+												// missing one.
+												let _ <- Memberships(me.id).add(org)
+												let claimed <- Organisation(org).claim(
+													me,
+													body.block,
+													Some(bound)
+												)
+												match claimed {
+													ClaimedNow => {
+														let _ <- Directory(DirectoryKey).add(org)
+														// A claim that blocks hides any packages already under the
+														// name from the catalogue's document.
+														let _ <- if body.block {
+															CatalogueSync.organisationChanged(
+																org,
+																true,
+																true
+															)
 														} else {
-															None
-														},
-													})
-												},
-												Taken => {
-													// Two owners of one organisation claiming at once: the
-													// loser must not delete the winner's reservation.
-													let _ <- NameBindings.releaseUnlessBound(
-														bound.id,
-														org
-													)
-													takenRefusal[ClaimAnswer](org)
-												},
-											}
-										},
-									}
-								},
-							}
-						},
+															Effect.pure(())
+														}
+														Created(ClaimAnswer {
+															org: org,
+															owner: me.login,
+															blocked: body.block,
+															github: Some(githubRef(bound)),
+														})
+													},
+													AlreadyYours(heldBlock) => {
+														// Repeating an interrupted claim finishes it; an
+														// operator's unbound claim for the same person
+														// isn't bound by this, and gives the reservation back.
+														let _ <- NameBindings.releaseUnlessBound(
+															bound.id,
+															org
+														)
+														let stillBound <- Organisation(org).boundTo(
+															bound.id
+														)
+														let _ <- Directory(DirectoryKey).add(org)
+														Ok(ClaimAnswer {
+															org: org,
+															owner: me.login,
+															blocked: heldBlock,
+															github: if stillBound {
+																Some(githubRef(bound))
+															} else {
+																None
+															},
+														})
+													},
+													Taken => {
+														// Two owners of one organisation claiming at once: the
+														// loser must not delete the winner's reservation.
+														let _ <- NameBindings.releaseUnlessBound(
+															bound.id,
+															org
+														)
+														takenRefusal[ClaimAnswer](org)
+													},
+												}
+											},
+										}
+									},
+								}
+							},
+						}
 					}
 				}
 			},
@@ -641,41 +646,50 @@ service account from http {
 						"application/json"
 					),
 					Ok(Some(user)) => {
-						// Indexed before the claim, so a failure between the two leaves
-						// an extra entry (filtered at read), never a missing one. A name
-						// someone else holds is certain to be refused: no entry for it.
-						let held <- Organisation(org).heldByOthers(user.id)
-						let _ <- if held { Effect.pure(()) } else { Memberships(user.id).add(org) }
-						let claimed <- Organisation(org).claim(user, body.block, None)
-						// The export finds organisations through the directory (R5.2);
-						// a refused claim adds nothing.
-						match claimed {
-							ClaimedNow => {
-								let _ <- Directory(DirectoryKey).add(org)
-								// A claim that blocks hides any packages already under the name
-								// from the catalogue's document.
-								let _ <- if body.block {
-									CatalogueSync.organisationChanged(org, true, true)
-								} else {
-									Effect.pure(())
-								}
-								Created(ClaimAnswer {
-									org: org,
-									owner: user.login,
-									blocked: body.block,
-									github: None,
-								})
-							},
-							AlreadyYours(held) => {
-								let _ <- Directory(DirectoryKey).add(org)
-								Ok(ClaimAnswer {
-									org: org,
-									owner: user.login,
-									blocked: held,
-									github: None,
-								})
-							},
-							Taken => takenRefusal[ClaimAnswer](org),
+						let capped <- ClaimBudget.reached(user.id, org)
+						if capped != None {
+							claimLimitReached[ClaimAnswer](capped.getOrElse(0))
+						} else {
+							// Indexed before the claim, so a failure between the two leaves
+							// an extra entry (filtered at read), never a missing one. A name
+							// someone else holds is certain to be refused: no entry for it.
+							let held <- Organisation(org).heldByOthers(user.id)
+							let _ <- if held {
+								Effect.pure(())
+							} else {
+								Memberships(user.id).add(org)
+							}
+							let claimed <- Organisation(org).claim(user, body.block, None)
+							// The export finds organisations through the directory (R5.2);
+							// a refused claim adds nothing.
+							match claimed {
+								ClaimedNow => {
+									let _ <- Directory(DirectoryKey).add(org)
+									// A claim that blocks hides any packages already under the name
+									// from the catalogue's document.
+									let _ <- if body.block {
+										CatalogueSync.organisationChanged(org, true, true)
+									} else {
+										Effect.pure(())
+									}
+									Created(ClaimAnswer {
+										org: org,
+										owner: user.login,
+										blocked: body.block,
+										github: None,
+									})
+								},
+								AlreadyYours(held) => {
+									let _ <- Directory(DirectoryKey).add(org)
+									Ok(ClaimAnswer {
+										org: org,
+										owner: user.login,
+										blocked: held,
+										github: None,
+									})
+								},
+								Taken => takenRefusal[ClaimAnswer](org),
+							}
 						}
 					},
 				}
@@ -845,6 +859,7 @@ service account from http {
 					VerifyOff => proofRefusal[VerifyAnswer](org, RefusedOff),
 					VerifyLimited => checkLimited[VerifyAnswer](),
 					VerifyBusy => githubBusy[VerifyAnswer](),
+					VerifyAtLimit(limit) => claimLimitReached[VerifyAnswer](limit),
 				}
 			},
 		}
@@ -862,7 +877,7 @@ service account from http {
 	@rateLimit(AccountLimit, key: clientIp)
 	@cache(noStore: true)
 	on GET("/_/account/orgs") (headers: RequestHeaders)
-		-> Effect[HttpResult[List[OrgSummary]]]
+		-> Effect[HttpResult[OrgList]]
 		by who: Web | Visitor
 		given Accounts
 	{
@@ -871,11 +886,11 @@ service account from http {
 			Visitor => None,
 		}
 		let seen <- Accounts.sessionOrWeb(headers.bearer(), web)
-		let Some(s) = seen else { signInFirst[List[OrgSummary]]() }
+		let Some(s) = seen else { signInFirst[OrgList]() }
 		let names <- Memberships(s.user.id).list()
 		let roles <- names.traverse((n) => Organisation(n).roleOf(s.user.id))
-		let listed = roles.filterMap((r) => r)
-		Ok(listed.sortBy((o) => o.name))
+		let listed = roles.filterMap((r) => r).sortBy((o) => o.name)
+		Ok(OrgList { orgs: listed.take(OrgListCap), truncated: listed.length() > OrgListCap })
 	}
 
 	@rateLimit(AccountLimit, key: clientIp)

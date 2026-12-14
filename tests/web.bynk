@@ -701,7 +701,7 @@ suite registry.store {
 		let _ <- Organisation("ann").claim(GitHubUser { id: 7, login: "ann" }, false, None)
 		let _ <- Memberships(7).add("ann")
 		let orgs <- account.GET("/_/account/orgs", RequestHeaders.empty()) by Web("7")
-		expect orgs is Ok(list) && list.map((o) => o.name) == ["ann"]
+		expect orgs is Ok(list) && list.orgs.map((o) => o.name) == ["ann"]
 	}
 
 	case "a person with no web sign-in on record is 401, whatever cookie the seam admitted" {

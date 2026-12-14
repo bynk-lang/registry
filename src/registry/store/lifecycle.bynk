@@ -138,6 +138,7 @@ type Verified =
 	| VerifyOff
 	| VerifyLimited
 	| VerifyBusy
+	| VerifyAtLimit(limit: Int)
 
 ---
 `verify`'s answer: the binding's state, whether the caller adopted the name,
@@ -429,7 +430,7 @@ capability Lifecycle {
 	fn sweep(now: Int) -> Effect[Swept]
 }
 
-provides Lifecycle = BindingLifecycle given Settling, BindingChecks, CheckLimit {
+provides Lifecycle = BindingLifecycle given Settling, BindingChecks, CheckLimit, ClaimBudget {
 	fn fresh(org: String, who: Principal, now: Int) -> Effect[Freshness] {
 		let due <- Organisation(org).checkDue(now, who)
 		match due {
@@ -510,7 +511,22 @@ provides Lifecycle = BindingLifecycle given Settling, BindingChecks, CheckLimit 
 										let _ <- Settling.settle(org, owner.id, found, now)
 										Settling.state(org, false, [])
 									} else {
-										Settling.adopt(org, b, owner.id, who, found, now)
+										// Adopting makes the caller an owner of one more name: held
+										// to the same per-person limit as a claim, before anything
+										// changes (the check has been spent, as for any refusal
+										// after it).
+										let capped <- ClaimBudget.reached(who.id, org)
+										match capped {
+											Some(limit) => Effect.pure(VerifyAtLimit(limit)),
+											None => Settling.adopt(
+												org,
+												b,
+												owner.id,
+												who,
+												found,
+												now
+											),
+										}
 									}
 								}
 							},
