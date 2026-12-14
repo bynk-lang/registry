@@ -3280,4 +3280,189 @@ suite registry.store {
 		let decoded = Json.decode[TokenInfo](old)
 		expect decoded is Ok(t) && t.team == None && t.mintedBy == 3
 	}
+
+	case "the sweep moves the team cursor when the GitHub App isn't set up, so a failure holds no one: only a spent budget does" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Err("the GitHub App isn't set up")
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let _ <- Accounts.mintViaTeam(
+			GitHubUser {
+				id: 11,
+				login: "u11",
+			},
+			"acme",
+			["publish"],
+			30.days,
+			"n",
+			77
+		)
+		let _ <- Accounts.mintViaTeam(
+			GitHubUser {
+				id: 12,
+				login: "u12",
+			},
+			"acme",
+			["publish"],
+			30.days,
+			"n",
+			77
+		)
+		let _ <- Accounts.mintViaTeam(
+			GitHubUser {
+				id: 13,
+				login: "u13",
+			},
+			"acme",
+			["publish"],
+			30.days,
+			"n",
+			77
+		)
+		let _ <- Accounts.mintViaTeam(
+			GitHubUser {
+				id: 14,
+				login: "u14",
+			},
+			"acme",
+			["publish"],
+			30.days,
+			"n",
+			77
+		)
+		let _ <- Accounts.mintViaTeam(
+			GitHubUser {
+				id: 15,
+				login: "u15",
+			},
+			"acme",
+			["publish"],
+			30.days,
+			"n",
+			77
+		)
+		let _ <- Accounts.mintViaTeam(
+			GitHubUser {
+				id: 16,
+				login: "u16",
+			},
+			"acme",
+			["publish"],
+			30.days,
+			"n",
+			77
+		)
+		let at <- Clock.now()
+		// Six people minted through the team; a tick asks about five of them.
+		let step <- Teams.sweep("acme", at.toEpochMillis())
+		expect step == TeamStepFailed
+		// The cursor moved past the five, so the next tick is for the sixth alone.
+		let next <- Organisation("acme").teamWork(at.toEpochMillis(), 5)
+		expect next is WorkFor(_, _, pairs, _, _) && pairs.map((p) => p.person) == [16]
+		let again <- Teams.sweep("acme", at.toEpochMillis())
+		expect again == TeamStepFailed
+		// And the pass over this organisation ended: the cursor is back at the start.
+		let restart <- Organisation("acme").teamWork(at.toEpochMillis(), 5)
+		expect restart is WorkFor(_, _, pairs, _, _)
+			&& pairs.map((p) => p.person) == [11, 12, 13, 14, 15]
+	}
+
+	case "the sweep moves the team cursor when the App is no longer installed (the installation token is 404), so a failure holds no one" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [notFound(), notFound()]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let _ <- Accounts.mintViaTeam(
+			GitHubUser {
+				id: 11,
+				login: "u11",
+			},
+			"acme",
+			["publish"],
+			30.days,
+			"n",
+			77
+		)
+		let _ <- Accounts.mintViaTeam(
+			GitHubUser {
+				id: 12,
+				login: "u12",
+			},
+			"acme",
+			["publish"],
+			30.days,
+			"n",
+			77
+		)
+		let _ <- Accounts.mintViaTeam(
+			GitHubUser {
+				id: 13,
+				login: "u13",
+			},
+			"acme",
+			["publish"],
+			30.days,
+			"n",
+			77
+		)
+		let _ <- Accounts.mintViaTeam(
+			GitHubUser {
+				id: 14,
+				login: "u14",
+			},
+			"acme",
+			["publish"],
+			30.days,
+			"n",
+			77
+		)
+		let _ <- Accounts.mintViaTeam(
+			GitHubUser {
+				id: 15,
+				login: "u15",
+			},
+			"acme",
+			["publish"],
+			30.days,
+			"n",
+			77
+		)
+		let _ <- Accounts.mintViaTeam(
+			GitHubUser {
+				id: 16,
+				login: "u16",
+			},
+			"acme",
+			["publish"],
+			30.days,
+			"n",
+			77
+		)
+		let at <- Clock.now()
+		// Six people minted through the team; a tick asks about five of them.
+		let step <- Teams.sweep("acme", at.toEpochMillis())
+		expect step == TeamStepFailed
+		// The cursor moved past the five, so the next tick is for the sixth alone.
+		let next <- Organisation("acme").teamWork(at.toEpochMillis(), 5)
+		expect next is WorkFor(_, _, pairs, _, _) && pairs.map((p) => p.person) == [16]
+		let again <- Teams.sweep("acme", at.toEpochMillis())
+		expect again == TeamStepFailed
+		// And the pass over this organisation ended: the cursor is back at the start.
+		let restart <- Organisation("acme").teamWork(at.toEpochMillis(), 5)
+		expect restart is WorkFor(_, _, pairs, _, _)
+			&& pairs.map((p) => p.person) == [11, 12, 13, 14, 15]
+	}
 }
