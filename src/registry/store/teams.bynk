@@ -1,0 +1,875 @@
+// GitHub teams as a source of members (design 2026-12-13-github-claims.md, D6,
+// slice S5): the owner of a bound organisation names a team, and a member of the
+// team may mint publish tokens, checked live with the installation token each
+// time. GitHub being unreachable refuses the mint; only GitHub's `404` is "not a
+// member". The daily sweep asks again about the people who minted through a team,
+// and ends the tokens of any who have left it.
+context registry.store
+
+consumes bynk { Secrets, Fetch, Request, Method, Clock }
+
+---
+How many people's team-minted tokens one sweep tick looks at in one
+organisation: each is a handful of GitHub requests (their login, their
+membership of the organisation, and of the team), so a tick stays inside the
+Worker's subrequest limit however many people minted.
+---
+const TeamMinterBatch: Int = 5
+
+---
+How many pages of an organisation's teams (a hundred each) a renamed team is
+looked for in. A team that is on none of them is not guessed at: the check
+refuses instead (it fails closed).
+---
+const TeamPages: Int = 3
+
+---
+A team as GitHub answers `GET /orgs/{org}/teams/{slug}`: its id, its slug now,
+and its organisation (the team's, not a guess from the URL).
+---
+type GitHubTeamAnswer = {
+	id: Int,
+	slug: String,
+	organization: IdAnswer,
+}
+
+---
+A team as a listing of an organisation's teams gives it.
+---
+type TeamListed = {
+	id: Int,
+	slug: String,
+}
+
+---
+A person's membership of a team: `role` is `member` or `maintainer` (an owner of
+the organisation shows as `maintainer`), `state` is `active` or `pending`. The
+answer carries no ids, so the person is pinned by id through their membership of
+the organisation, asked just before.
+---
+type TeamMembershipAnswer = {
+	state: String,
+	role: String,
+}
+
+---
+What asking GitHub about one person and the teams they are to be in found.
+`InTeam` names the first of those teams they are an active member of;
+`NotInTeam` is only ever GitHub's `404`, or the team being gone, or the account
+being gone; `VerdictChanged` is answers that don't agree (the login changed
+hands between requests); `Unsure` is anything else GitHub did, and a finding
+about no one.
+---
+type TeamVerdict =
+	| InTeam(team: Int)
+	| NotInTeam
+	| VerdictChanged
+	| Unsure(why: String)
+
+---
+One person to ask about, by GitHub id, and the ids of the teams to look for them
+in (a mint tries each of the organisation's; the sweep asks about the one a token
+was minted through).
+---
+type TeamAsked = {
+	person: Int,
+	teams: List[Int],
+}
+
+---
+What asking about people found: the App isn't set up, the installation is gone
+(or reinstalled under a new id: `verify` finds it), nothing can be said (GitHub's
+fault), or a verdict for each person asked, in order, and the teams GitHub has
+renamed since they were last asked about, as they are called now.
+---
+type TeamAsk =
+	| AskOff
+	| AskNoApp
+	| AskDown(why: String)
+	| Asked(renamed: List[TeamSource], verdicts: List[TeamVerdict])
+
+---
+What looking a team up by its slug found, for naming it.
+---
+type TeamFound =
+	| TeamIs(id: Int, slug: String)
+	| TeamNone
+	| FindOff
+	| FindNoApp
+	| FindChanged
+	| FindDown(why: String)
+
+---
+How GitHub is opened for the questions about teams: the installation token
+(used for these requests and dropped) and the organisation's login as GitHub
+has it now, fetched by id.
+---
+type Opened =
+	| OpenedAs(token: String, login: String)
+	| OpenNoApp
+	| OpenDown(why: String)
+
+---
+Where a team stands now: under this slug, or not on GitHub at all.
+---
+type TeamNow =
+	| TeamPresent(slug: String)
+	| TeamAbsent
+
+---
+What a person's membership of the organisation said: active, not (a `404`, or
+pending), or about someone else or another organisation.
+---
+type OrgSeen = enum { SeenIn, SeenOut, SeenDisagree }
+
+---
+A team a question refers to, as GitHub has it now.
+---
+type TeamResolved = {
+	id: Int,
+	now: TeamNow,
+}
+
+---
+GitHub's side of teams, through the installation token (*Members: read*, as for
+every other check: S0, C11 and C12). Only a `404` means "no such team" or "not a
+member"; every other failure is GitHub's and changes nothing.
+---
+capability GitHubTeams {
+	---
+	The team called `slug` in the bound organisation: its id and the slug GitHub
+	gives it, for naming it. Its organisation, as GitHub states it, must be the
+	binding's.
+	---
+	fn find(b: Binding, slug: String) -> Effect[TeamFound]
+	---
+	Ask GitHub about `people` in the organisation `b` is bound to, with `sources`
+	the teams they may be in. One installation token and one fetch of each team's
+	current slug serve all of them: a renamed team is found by its id and asked
+	about under its new slug. Each person is asked by id: their login as GitHub has
+	it, their membership of the organisation (whose answer carries both ids, and
+	must carry the ones asked about), then of the team.
+	---
+	fn ask(b: Binding, sources: List[TeamSource], people: List[TeamAsked]) -> Effect[TeamAsk]
+}
+
+provides GitHubTeams = InstallationTeams given AppJwt, GitHub, Fetch, Secrets, CheckLimit, Clock {
+	fn find(b: Binding, slug: String) -> Effect[TeamFound] {
+		let api <- Secrets.get("GITHUB_API_BASE")
+		let base = api.map((a) => a.reveal()).getOrElse("https://api.github.com")
+		let jwt <- AppJwt.token()
+		let Ok(appToken) = jwt else match {
+			Err(_) => Effect.pure(FindOff),
+		}
+		if !isGitHubName(slug) {
+			Effect.pure(TeamNone)
+		} else {
+			let opened <- openTeams(base, appToken, b)
+			match opened {
+				OpenNoApp => Effect.pure(FindNoApp),
+				OpenDown(why) => Effect.pure(FindDown(why)),
+				OpenedAs(token, login) => {
+					let found <- teamBySlug(base, token, login, slug)
+					Effect.pure(match found {
+						Err(why) => FindDown(why),
+						Ok(None) => TeamNone,
+						Ok(Some(t)) => if t.organization.id != b.id
+							|| t.id < 1
+							|| !isGitHubName(t.slug) {
+							FindChanged
+						} else {
+							TeamIs(t.id, t.slug)
+						},
+					})
+				},
+			}
+		}
+	}
+
+	fn ask(b: Binding, sources: List[TeamSource], people: List[TeamAsked]) -> Effect[TeamAsk] {
+		let api <- Secrets.get("GITHUB_API_BASE")
+		let base = api.map((a) => a.reveal()).getOrElse("https://api.github.com")
+		let jwt <- AppJwt.token()
+		let Ok(appToken) = jwt else match {
+			Err(_) => Effect.pure(AskOff),
+		}
+		let opened <- openTeams(base, appToken, b)
+		match opened {
+			OpenNoApp => Effect.pure(AskNoApp),
+			OpenDown(why) => Effect.pure(AskDown(why)),
+			OpenedAs(token, login) => {
+				// Only the teams somebody is asked about are fetched.
+				let wanted = people.flatMap((p) => p.teams).distinct()
+				let needed = sources.filter((s) => wanted.any((w) => w == s.id))
+				let resolved <- needed.traverseAll((s) => resolveTeam(base, token, login, b.id, s))
+				match firstTeamFailure(resolved) {
+					Some(why) => Effect.pure(AskDown(why)),
+					None => {
+						let teams = resolved.filterMap((r) => match r {
+							Ok(t) => Some(t),
+							Err(_) => {
+								let none: Option[TeamResolved] = None
+								none
+							},
+						})
+						let verdicts <- people.traverse((p) => askPerson(
+							base,
+							token,
+							login,
+							b.id,
+							teams,
+							p
+						))
+						let renamed = needed.filterMap((s) => renamedFrom(s, teams))
+						Effect.pure(Asked(renamed, verdicts))
+					},
+				}
+			},
+		}
+	}
+}
+
+---
+The installation token for the binding's stored installation (a `404` is the
+App not being installed there any more: a reinstall has a new id, found by
+`verify`), and the organisation's login now, by id. The token is used for the
+requests that follow in one function and dropped: never stored, logged or answered.
+---
+fn openTeams(base: String, appToken: String, b: Binding) -> Effect[Opened] given Fetch, GitHub {
+	match b.installationId {
+		None => Effect.pure(OpenNoApp),
+		Some(iid) => {
+			let minted <- Fetch.send(Request {
+				method: Post,
+				url: base
+					.concat("/app/installations/")
+					.concat(iid.toString())
+					.concat("/access_tokens"),
+				contentType: Some("application/json"),
+				authorization: None,
+				headers: githubHeaders("application/vnd.github+json").insert(
+					"authorization",
+					"Bearer ".concat(appToken)
+				),
+				body: Some("{\"permissions\":{\"members\":\"read\"}}"),
+			})
+			let Ok(m) = minted else { Effect.pure(OpenDown("GitHub couldn't be reached")) }
+			if m.status == 404 {
+				Effect.pure(OpenNoApp)
+			} else {
+				if m.status != 201 {
+					Effect.pure(OpenDown(
+						"GitHub wouldn't issue an installation token (\(m.status))"
+					))
+				} else {
+					let Ok(issued) = Json.decode[InstallationToken](m.body) else {
+						Effect.pure(OpenDown("GitHub's answer couldn't be read"))
+					}
+					// The organisation's login now: a team is addressed under it.
+					let account <- GitHub.userById(b.id)
+					match account {
+						Err(why) => Effect.pure(OpenDown(why)),
+						Ok(None) => Effect.pure(OpenDown(
+							"the organisation's GitHub account wasn't found"
+						)),
+						Ok(Some(a)) => Effect.pure(OpenedAs(issued.token, a.login)),
+					}
+				}
+			}
+		},
+	}
+}
+
+---
+The team called `slug` in the organisation `login`
+(`GET /orgs/{login}/teams/{slug}`): `Ok(None)` for a `404`, an error for any
+other failure or an answer that can't be read.
+---
+fn teamBySlug(base: String, token: String, login: String, slug: String)
+	-> Effect[Result[Option[GitHubTeamAnswer], String]]
+	given Fetch
+{
+	if !isGitHubLogin(login) || !isGitHubName(slug) {
+		Effect.pure(Err("GitHub's answer couldn't be read"))
+	} else {
+		let seen <- Fetch.send(Request {
+			method: Get,
+			url: base.concat("/orgs/").concat(login).concat("/teams/").concat(slug),
+			contentType: None,
+			authorization: None,
+			headers: githubHeaders("application/vnd.github+json").insert(
+				"authorization",
+				"Bearer ".concat(token)
+			),
+			body: None,
+		})
+		let Ok(s) = seen else { Effect.pure(Err("GitHub couldn't be reached")) }
+		if s.status == 404 {
+			Effect.pure(Ok(None))
+		} else {
+			if s.status != 200 {
+				Effect.pure(Err("GitHub couldn't look up the team (\(s.status))"))
+			} else {
+				let Ok(t) = Json.decode[GitHubTeamAnswer](s.body) else {
+					Effect.pure(Err("GitHub's answer couldn't be read"))
+				}
+				Effect.pure(Ok(Some(t)))
+			}
+		}
+	}
+}
+
+---
+Where the team `src` stands now, by its id (design 2026-12-13, D6): asked
+under the slug it was last known by, and, if that is a `404` or another team's
+(it was renamed, or its old slug was taken), found by its id among the
+organisation's teams, a bounded number of pages of them. A team on none of the
+pages is gone; if the pages ran out before the end of the list nothing is said.
+---
+fn resolveTeam(base: String, token: String, login: String, orgId: Int, src: TeamSource)
+	-> Effect[Result[TeamResolved, String]]
+	given Fetch, CheckLimit, Clock
+{
+	let direct <- teamBySlug(base, token, login, src.slug)
+	match direct {
+		Err(why) => Effect.pure(Err(why)),
+		Ok(Some(t)) => if t.id == src.id {
+			if t.organization.id != orgId || !isGitHubName(t.slug) {
+				Effect.pure(Err("GitHub's answers don't agree"))
+			} else {
+				Effect.pure(Ok(TeamResolved { id: src.id, now: TeamPresent(t.slug) }))
+			}
+		} else {
+			findAmong(base, token, login, src.id, 1)
+		},
+		Ok(None) => findAmong(base, token, login, src.id, 1),
+	}
+}
+
+---
+The team `id` among the organisation's teams, from page `page` of a hundred.
+---
+fn findAmong(base: String, token: String, login: String, id: Int, page: Int)
+	-> Effect[Result[TeamResolved, String]]
+	given Fetch, CheckLimit, Clock
+{
+	let now <- Clock.now()
+	// Every page is a GitHub request: each spends a unit of the shared budget, and
+	// when it is spent the check refuses rather than guess.
+	let allowed <- CheckLimit.allowShared(now.toEpochMillis())
+	if page > TeamPages {
+		Effect.pure(Err("the organisation has too many teams to follow a renamed one"))
+	} else if !allowed {
+		Effect.pure(Err("the registry's GitHub checks are busy; try again later"))
+	} else {
+		let seen <- Fetch.send(Request {
+			method: Get,
+			url: base
+				.concat("/orgs/")
+				.concat(login)
+				.concat("/teams?per_page=100&page=")
+				.concat(page.toString()),
+			contentType: None,
+			authorization: None,
+			headers: githubHeaders("application/vnd.github+json").insert(
+				"authorization",
+				"Bearer ".concat(token)
+			),
+			body: None,
+		})
+		let Ok(s) = seen else { Effect.pure(Err("GitHub couldn't be reached")) }
+		if s.status != 200 {
+			Effect.pure(Err("GitHub couldn't list the organisation's teams (\(s.status))"))
+		} else {
+			let Ok(listed) = Json.decode[List[TeamListed]](s.body) else {
+				Effect.pure(Err("GitHub's answer couldn't be read"))
+			}
+			match listed.find((t) => t.id == id) {
+				Some(t) => if isGitHubName(t.slug) {
+					Effect.pure(Ok(TeamResolved { id: id, now: TeamPresent(t.slug) }))
+				} else {
+					Effect.pure(Err("GitHub's answer couldn't be read"))
+				},
+				None => if listed.length() < 100 {
+					Effect.pure(Ok(TeamResolved { id: id, now: TeamAbsent }))
+				} else {
+					findAmong(base, token, login, id, page + 1)
+				},
+			}
+		}
+	}
+}
+
+---
+Whether the person `person` (their id, and their login now) is an active member
+of the organisation `orgId`: `GET /organizations/{orgId}/memberships/{login}`,
+whose answer names the organisation and the user, and must name the ones asked
+about. This is what ties the login the team questions use to the person.
+---
+fn orgSeen(base: String, token: String, orgId: Int, person: GitHubUser)
+	-> Effect[Result[OrgSeen, String]]
+	given Fetch
+{
+	if !isGitHubLogin(person.login) {
+		Effect.pure(Err("GitHub's answer couldn't be read"))
+	} else {
+		let seen <- Fetch.send(Request {
+			method: Get,
+			url: base
+				.concat("/organizations/")
+				.concat(orgId.toString())
+				.concat("/memberships/")
+				.concat(person.login),
+			contentType: None,
+			authorization: None,
+			headers: githubHeaders("application/vnd.github+json").insert(
+				"authorization",
+				"Bearer ".concat(token)
+			),
+			body: None,
+		})
+		let Ok(s) = seen else { Effect.pure(Err("GitHub couldn't be reached")) }
+		if s.status == 404 {
+			Effect.pure(Ok(SeenOut))
+		} else {
+			if s.status != 200 {
+				Effect.pure(Err("GitHub couldn't look up the membership (\(s.status))"))
+			} else {
+				let Ok(ms) = Json.decode[MembershipAnswer](s.body) else {
+					Effect.pure(Err("GitHub's answer couldn't be read"))
+				}
+				if ms.organization.id != orgId || ms.user.id != person.id {
+					Effect.pure(Ok(SeenDisagree))
+				} else {
+					Effect.pure(Ok(if ms.state == "active" { SeenIn } else { SeenOut }))
+				}
+			}
+		}
+	}
+}
+
+---
+Whether `login` is an active member of the team `slug` in the organisation
+`org` (`GET /orgs/{org}/teams/{slug}/memberships/{login}`): `Ok(false)` for a
+`404`, and for a membership that is pending; an error for anything else. A team's
+child teams count, as GitHub counts them, and so do an organisation's owners
+(`maintainer`).
+---
+fn teamSeen(base: String, token: String, org: String, slug: String, login: String)
+	-> Effect[Result[Bool, String]]
+	given Fetch
+{
+	if !isGitHubLogin(org) || !isGitHubName(slug) || !isGitHubLogin(login) {
+		Effect.pure(Err("GitHub's answer couldn't be read"))
+	} else {
+		let seen <- Fetch.send(Request {
+			method: Get,
+			url: base
+				.concat("/orgs/")
+				.concat(org)
+				.concat("/teams/")
+				.concat(slug)
+				.concat("/memberships/")
+				.concat(login),
+			contentType: None,
+			authorization: None,
+			headers: githubHeaders("application/vnd.github+json").insert(
+				"authorization",
+				"Bearer ".concat(token)
+			),
+			body: None,
+		})
+		let Ok(s) = seen else { Effect.pure(Err("GitHub couldn't be reached")) }
+		if s.status == 404 {
+			Effect.pure(Ok(false))
+		} else {
+			if s.status != 200 {
+				Effect.pure(Err("GitHub couldn't look up the team membership (\(s.status))"))
+			} else {
+				let Ok(m) = Json.decode[TeamMembershipAnswer](s.body) else {
+					Effect.pure(Err("GitHub's answer couldn't be read"))
+				}
+				Effect.pure(Ok(m.state == "active"
+					&& (m.role == "member" || m.role == "maintainer")))
+			}
+		}
+	}
+}
+
+---
+One person's verdict: their login by id (an account GitHub no longer has is in
+no team), their membership of the organisation, then the teams in turn.
+---
+fn askPerson(
+	base: String,
+	token: String,
+	login: String,
+	orgId: Int,
+	teams: List[TeamResolved],
+	asked: TeamAsked
+) -> Effect[TeamVerdict] given Fetch, GitHub {
+	// A team GitHub no longer has has no members: nobody is asked about.
+	let live = asked.teams.any((id) => teams.any((t) => t.id == id
+		&& match t.now {
+			TeamPresent(_) => true,
+			TeamAbsent => false,
+		}))
+	if !live {
+		Effect.pure(NotInTeam)
+	} else {
+		askLivePerson(base, token, login, orgId, teams, asked)
+	}
+}
+
+---
+One person's verdict when some team they may be in still exists.
+---
+fn askLivePerson(
+	base: String,
+	token: String,
+	login: String,
+	orgId: Int,
+	teams: List[TeamResolved],
+	asked: TeamAsked
+) -> Effect[TeamVerdict] given Fetch, GitHub {
+	let account <- GitHub.userById(asked.person)
+	match account {
+		Err(why) => Effect.pure(Unsure(why)),
+		Ok(None) => Effect.pure(NotInTeam),
+		Ok(Some(me)) => {
+			let seen <- orgSeen(base, token, orgId, me)
+			match seen {
+				Err(why) => Effect.pure(Unsure(why)),
+				Ok(SeenOut) => Effect.pure(NotInTeam),
+				Ok(SeenDisagree) => Effect.pure(VerdictChanged),
+				Ok(SeenIn) => inAnyTeam(base, token, login, me.login, teams, asked.teams),
+			}
+		},
+	}
+}
+
+---
+The first of `wanted` the person `who` is an active member of; `NotInTeam` when
+none, and a team that is gone is skipped. An error stops at once: nothing is
+said of the rest.
+---
+fn inAnyTeam(
+	base: String,
+	token: String,
+	org: String,
+	who: String,
+	teams: List[TeamResolved],
+	wanted: List[Int]
+) -> Effect[TeamVerdict] given Fetch {
+	match wanted.first() {
+		None => Effect.pure(NotInTeam),
+		Some(id) => {
+			let known = teams.find((t) => t.id == id)
+			let slug: Option[String] = match known {
+				Some(t) => match t.now {
+					TeamPresent(s) => Some(s),
+					TeamAbsent => None,
+				},
+				None => None,
+			}
+			match slug {
+				None => inAnyTeam(base, token, org, who, teams, wanted.skip(1)),
+				Some(s) => {
+					let member <- teamSeen(base, token, org, s, who)
+					match member {
+						Err(why) => Effect.pure(Unsure(why)),
+						Ok(true) => Effect.pure(InTeam(id)),
+						Ok(false) => inAnyTeam(base, token, org, who, teams, wanted.skip(1)),
+					}
+				},
+			}
+		},
+	}
+}
+
+---
+The first reason resolving a team failed, if one did.
+---
+fn firstTeamFailure(seen: List[Result[TeamResolved, String]]) -> Option[String] {
+	seen.filterMap((r) => match r {
+		Err(why) => Some(why),
+		Ok(_) => {
+			let none: Option[String] = None
+			none
+		},
+	}).first()
+}
+
+---
+The source `s` with the slug GitHub has for it now, when that isn't the one it
+was kept under.
+---
+fn renamedFrom(s: TeamSource, teams: List[TeamResolved]) -> Option[TeamSource] {
+	match teams.find((t) => t.id == s.id) {
+		Some(t) => match t.now {
+			TeamPresent(slug) => if slug != s.slug {
+				Some(TeamSource { ...s, slug: slug })
+			} else {
+				let none: Option[TeamSource] = None
+				none
+			},
+			TeamAbsent => {
+				let none: Option[TeamSource] = None
+				none
+			},
+		},
+		None => {
+			let none: Option[TeamSource] = None
+			none
+		},
+	}
+}
+
+---
+What a person's ask to mint came to, as far as teams go: nothing to ask (the
+mint goes as it always did), the person is in a team, the person is in none, the
+checks are spent, or why GitHub couldn't be asked.
+---
+type TeamPass =
+	| PassDirect
+	| PassVia(team: Int)
+	| PassNotMember
+	| PassLimited
+	| PassBusy
+	| PassOff
+	| PassNoApp
+	| PassChanged
+	| PassDown(why: String)
+
+---
+What naming a team did, or why it was refused. Every refusal changes nothing.
+---
+type TeamNamed =
+	| NamedAs(team: TeamSource)
+	| NameRefused(why: Changed)
+	| NameUnbound
+	| NameGone
+	| NameNoTeam
+	| NameFull
+	| NameLimited
+	| NameBusy
+	| NameOff
+	| NameNoApp
+	| NameChanged
+	| NameDown(why: String)
+
+---
+What one organisation's team step of the sweep did: nothing to do, finished
+(tokens ended), more remain (tokens ended so far), held because the hour's
+budget is spent, or GitHub couldn't be asked.
+---
+type TeamStep =
+	| TeamStepNone
+	| TeamStepDone(ended: Int)
+	| TeamStepMore(ended: Int)
+	| TeamStepHeld
+	| TeamStepFailed
+
+---
+Teams as a source of members: the mint's live check, naming and removing a team,
+and the sweep's step.
+---
+capability Teams {
+	---
+	For a person who asks to mint in `org`: `PassDirect` when teams have nothing to
+	say (they are a member, or the organisation has no teams, or isn't bound to a
+	GitHub organisation); otherwise one of the person's hourly checks, then the
+	shared budget's, then GitHub is asked live. Only an active membership of one of
+	the organisation's teams passes (`PassVia` the team); a `404` is
+	`PassNotMember`; anything else refuses and changes nothing.
+	---
+	fn pass(org: String, person: GitHubUser, now: Int) -> Effect[TeamPass]
+	---
+	Name the team `slug` as a source of `org`'s members, for its owner (or an
+	operator): resolved to its id and its organisation's now, and kept by those.
+	---
+	fn name(org: String, who: Principal, slug: String, now: Int) -> Effect[TeamNamed]
+	---
+	Remove the team `id` as a source, ending the tokens it minted (their grants
+	revoked): as `removeMember` ends a removed member's.
+	---
+	fn remove(org: String, who: Principal, id: Int) -> Effect[TeamRemoved]
+	---
+	One organisation's turn of the sweep (design D6 and D9), after its binding was
+	checked: a bounded batch of the people who minted through a team, asked about
+	with the shared budget alone, and the tokens of any no longer in the team they
+	minted through ended. Anything GitHub fails at is no finding.
+	---
+	fn sweep(org: String, now: Int) -> Effect[TeamStep]
+}
+
+provides Teams = OrganisationTeams given GitHubTeams, CheckLimit {
+	fn pass(org: String, person: GitHubUser, now: Int) -> Effect[TeamPass] {
+		let access <- Organisation(org).teamAccess(Person(person))
+		match access {
+			AccessDirect => Effect.pure(PassDirect),
+			AccessAsk(b, sources) => {
+				let allowed <- CheckLimit.allow(person.id, now)
+				match allowed {
+					PersonLimited => Effect.pure(PassLimited),
+					BudgetSpent => Effect.pure(PassBusy),
+					CheckAllowed => {
+						let asked <- GitHubTeams.ask(
+							b,
+							sources,
+							[TeamAsked { person: person.id, teams: sources.map((s) => s.id) }]
+						)
+						match asked {
+							AskOff => Effect.pure(PassOff),
+							AskNoApp => Effect.pure(PassNoApp),
+							AskDown(why) => Effect.pure(PassDown(why)),
+							Asked(renamed, verdicts) => {
+								let _ <- renamed.traverse((s) => Organisation(org).teamRenamed(
+									s.id,
+									s.slug
+								))
+								match verdicts.first() {
+									Some(InTeam(t)) => Effect.pure(PassVia(t)),
+									Some(NotInTeam) => Effect.pure(PassNotMember),
+									Some(VerdictChanged) => Effect.pure(PassChanged),
+									Some(Unsure(why)) => Effect.pure(PassDown(why)),
+									None => Effect.pure(PassDown(
+										"GitHub's answer couldn't be read"
+									)),
+								}
+							},
+						}
+					},
+				}
+			},
+		}
+	}
+
+	fn name(org: String, who: Principal, slug: String, now: Int) -> Effect[TeamNamed] {
+		let target <- Organisation(org).teamTarget(who)
+		match target {
+			TargetRefused(why) => Effect.pure(NameRefused(why)),
+			TargetUnbound => Effect.pure(NameUnbound),
+			TargetGone => Effect.pure(NameGone),
+			TargetFor(b) => if !isGitHubName(slug) {
+				Effect.pure(NameNoTeam)
+			} else {
+				let allowed <- match who {
+					Person(u) => CheckLimit.allow(u.id, now),
+					Operator => {
+						let shared <- CheckLimit.allowShared(now)
+						Effect.pure(if shared { CheckAllowed } else { BudgetSpent })
+					},
+				}
+				match allowed {
+					PersonLimited => Effect.pure(NameLimited),
+					BudgetSpent => Effect.pure(NameBusy),
+					CheckAllowed => {
+						let found <- GitHubTeams.find(b, slug)
+						match found {
+							FindOff => Effect.pure(NameOff),
+							FindNoApp => Effect.pure(NameNoApp),
+							FindChanged => Effect.pure(NameChanged),
+							FindDown(why) => Effect.pure(NameDown(why)),
+							TeamNone => Effect.pure(NameNoTeam),
+							TeamIs(id, current) => {
+								let source = TeamSource {
+									id: id,
+									orgId: b.id,
+									slug: current,
+								}
+								let saved <- Organisation(org).addTeam(who, source)
+								Effect.pure(match saved {
+									TeamSaved => NamedAs(source),
+									TeamsFull => NameFull,
+									TeamsNotBound => NameUnbound,
+									TeamSetRefused(why) => NameRefused(why),
+								})
+							},
+						}
+					},
+				}
+			},
+		}
+	}
+
+	fn remove(org: String, who: Principal, id: Int) -> Effect[TeamRemoved] {
+		let removed <- Organisation(org).removeTeam(who, id)
+		match removed {
+			TeamRemovedNow(ended) => {
+				let _ <- ended.traverse((t) => PublishToken(t).revoke())
+				Effect.pure(removed)
+			},
+			refused => Effect.pure(refused),
+		}
+	}
+
+	fn sweep(org: String, now: Int) -> Effect[TeamStep] {
+		let work <- Organisation(org).teamWork(now, TeamMinterBatch)
+		match work {
+			WorkNone => Effect.pure(TeamStepNone),
+			WorkFor(b, sources, pairs, last, more) => {
+				let people = pairs.map((p) => p.person).distinct()
+				// One unit of the shared budget to open GitHub, and one for each person.
+				let units = people.append(0)
+				let granted <- units.traverse((u) => CheckLimit.allowShared(now))
+				let covered = granted.takeWhile((g) => g).length() - 1
+				if covered < 1 {
+					Effect.pure(TeamStepHeld)
+				} else {
+					let chosen = people.take(covered)
+					let batch = pairs.filter((p) => chosen.any((c) => c == p.person))
+					let asked = batch.map((p) => TeamAsked { person: p.person, teams: [p.team] })
+					let answered <- GitHubTeams.ask(b, sources, asked)
+					let finished = covered >= people.length()
+					match answered {
+						AskOff => Effect.pure(TeamStepFailed),
+						AskNoApp => Effect.pure(TeamStepFailed),
+						AskDown(_) => {
+							// Nothing is recorded, and the cursor moves past this batch,
+							// so an organisation GitHub always fails at is passed over, not
+							// asked about again for ever; the pass goes on to the next.
+							let _ <- Organisation(org).teamProgress(
+								chosen.lastOrElse(last),
+								!finished || more
+							)
+							Effect.pure(TeamStepFailed)
+						},
+						Asked(renamed, verdicts) => {
+							let _ <- renamed.traverse((s) => Organisation(org).teamRenamed(
+								s.id,
+								s.slug
+							))
+							// A finding only ever ends tokens: GitHub's `404`, a deleted
+							// team or account. A failure, or answers that disagree, change
+							// nothing.
+							let gone = batch.zipWith(verdicts, (p, v) => match v {
+								NotInTeam => Some(p),
+								_ => {
+									let none: Option[TeamPair] = None
+									none
+								},
+							}).filterMap((p) => p)
+							let endedLists <- gone.traverse((p) => Organisation(org).endTeamTokens(
+								p.person,
+								p.team
+							))
+							let ended = endedLists.flatMap((ids) => ids)
+							let _ <- ended.traverse((t) => PublishToken(t).revoke())
+							let finished = covered >= people.length()
+							let _ <- Organisation(org).teamProgress(
+								chosen.lastOrElse(last),
+								!finished || more
+							)
+							Effect.pure(if finished && !more {
+								TeamStepDone(ended.length())
+							} else {
+								TeamStepMore(ended.length())
+							})
+						},
+					}
+				}
+			},
+		}
+	}
+}

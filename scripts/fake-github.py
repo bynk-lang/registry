@@ -76,6 +76,29 @@ and two more controls:
   repofault `id`, `status`: `GET /repositories/{id}` answers that status (a `null`
             status lifts it)
 
+Teams (design 2026-12-13, S5), with the installation token of the team's
+organisation:
+
+  GET  /orgs/{login}/teams/{slug}            the team called that in that organisation
+                                             (id, slug, organisation), or 404
+  GET  /orgs/{login}/teams?per_page=&page=   the organisation's teams, by id, `id` and
+                                             `slug`, a page of `per_page` (at most 100)
+  GET  /orgs/{login}/teams/{slug}/memberships/{username}
+                                             `role` and `state`, or 404
+
+  team        `id`, `org` (an organisation id), `slug`: a team, replacing one with
+              that id; `remove: true` deletes it
+  teammember  `team`, `user`, `role` (`member`, `maintainer`) and `state` (`active`,
+              `pending`); `remove: true` drops the membership
+  teamrename  `id`, `slug`: the team's slug from then on (the old one is a 404)
+  teamfault   `id` and `at` (`team`, `membership`), or `org` and `at` (`list`), and
+              `status` (and an optional `body`): that call answers it; a `null`
+              status lifts it
+  teambend    `id`, `org`: the team's answer names that organisation id instead
+
+and `orgfault` takes `at` `account` too: `GET /user/{id}` for that organisation answers
+that status.
+
 `GET /_fake/seen` answers every installation token minted and every JWT that
 verified, for a script to look for in answers and logs, what each verified call
 was (`calls`), and every request to the three endpoints, verified or not
@@ -145,6 +168,8 @@ tokens = {}  # installation token -> org id
 seen = {"tokens": [], "jwts": [], "calls": [], "hits": []}
 repos = {}  # repository id -> owner account id (organisations and people alike)
 repo_faults = {}  # repository id -> status
+teams = {}  # team id -> {"id", "org", "slug", "members": {user id: {"role", "state"}}, "bend": org id or None}
+team_faults = {}  # ("team" | "membership", team id) or ("list", org id) -> {"status", "body"}
 OUTAGE_USER = "outage"
 OUTAGE_REPOSITORY = "conformance-fixture/outage"
 
@@ -167,6 +192,8 @@ class Fake(BaseHTTPRequestHandler):
 
     def app_control(self, what, body):
         org = orgs.get(body.get("id"))
+        if what in ("team", "teammember", "teamrename", "teamfault", "teambend"):
+            return self.team_control(what, body)
         if what == "repo":
             if body.get("remove"):
                 repos.pop(body["id"], None)
@@ -208,6 +235,88 @@ class Fake(BaseHTTPRequestHandler):
         else:
             return self.answer(404, {"message": "no such control"})
         self.answer(200, {"ok": True})
+
+    def team_control(self, what, body):
+        if what == "team":
+            if body.get("remove"):
+                teams.pop(body["id"], None)
+            else:
+                old = teams.get(body["id"], {})
+                teams[body["id"]] = {
+                    "id": body["id"], "org": body["org"], "slug": body["slug"],
+                    "members": old.get("members", {}), "bend": None,
+                }
+        elif what == "teammember":
+            team = teams.get(body["team"])
+            if team is None:
+                return self.answer(404, {"message": "no such fake team"})
+            if body.get("remove"):
+                team["members"].pop(body["user"], None)
+            else:
+                team["members"][body["user"]] = {
+                    "role": body.get("role", "member"), "state": body.get("state", "active"),
+                }
+        elif what == "teamrename":
+            teams[body["id"]]["slug"] = body["slug"]
+        elif what == "teambend":
+            teams[body["id"]]["bend"] = body.get("org")
+        elif what == "teamfault":
+            key = ("list", body["org"]) if body["at"] == "list" else (body["at"], body["id"])
+            if body.get("status") is None:
+                team_faults.pop(key, None)
+            else:
+                team_faults[key] = {"status": body["status"], "body": body.get("body", {"message": "fault"})}
+        self.answer(200, {"ok": True})
+
+    def team_get(self):
+        """GET /orgs/{login}/teams[/{slug}[/memberships/{username}]], installation token."""
+        url = urlparse(self.path)
+        parts = url.path.split("/")
+        if not (len(parts) in (4, 5, 7) and parts[1] == "orgs" and parts[3] == "teams"):
+            return False
+        if len(parts) == 7 and parts[5] != "memberships":
+            return False
+        seen["hits"].append(self.path)
+        token = (self.headers.get("authorization") or "").removeprefix("Bearer ")
+        org_id = tokens.get(token)
+        if org_id is None:
+            return self.answer(401, {"message": "Bad credentials"})
+        org = next((o for o in orgs.values() if o["login"] == parts[2]), None)
+        if org is None or org["id"] != org_id:
+            return self.answer(404, {"message": "Not Found"})
+        if len(parts) == 4:
+            query = {k: v[0] for k, v in parse_qs(url.query).items()}
+            page, per = int(query.get("page", 1)), min(int(query.get("per_page", 30)), 100)
+            seen["calls"].append(["teams", parts[2], str(page)])
+            fault = team_faults.get(("list", org["id"]))
+            if fault:
+                return self.answer(fault["status"], fault["body"])
+            mine = sorted((t for t in teams.values() if t["org"] == org["id"]), key=lambda t: t["id"])
+            return self.answer(200, [{"id": t["id"], "slug": t["slug"]} for t in mine[(page - 1) * per:page * per]])
+        team = next((t for t in teams.values() if t["org"] == org["id"] and t["slug"] == parts[4]), None)
+        if len(parts) == 5:
+            seen["calls"].append(["team", parts[2], parts[4]])
+            fault = team_faults.get(("team", team["id"])) if team else None
+            if fault:
+                return self.answer(fault["status"], fault["body"])
+            if team is None:
+                return self.answer(404, {"message": "Not Found"})
+            return self.answer(200, {
+                "id": team["id"], "slug": team["slug"], "name": team["slug"],
+                "organization": {"id": team["bend"] or org["id"], "login": org["login"]},
+            })
+        seen["calls"].append(["teammembership", parts[2], parts[4], parts[6]])
+        fault = team_faults.get(("membership", team["id"])) if team else None
+        if fault:
+            return self.answer(fault["status"], fault["body"])
+        user = next((u for u in EVERYONE if u["login"].lower() == parts[6].lower()), None)
+        m = team["members"].get(user["id"]) if team and user else None
+        if m is None:
+            return self.answer(404, {"message": "Not Found"})
+        return self.answer(200, {
+            "url": f"https://api.github.com/teams/{team['id']}/memberships/{parts[6]}",
+            "role": m["role"], "state": m["state"],
+        })
 
     def verified_jwt(self):
         """The App JWT in `Authorization`, if it verifies; else None (and why)."""
@@ -359,7 +468,8 @@ class Fake(BaseHTTPRequestHandler):
         if what == "seenreset":
             seen.update({"tokens": [], "jwts": [], "calls": [], "hits": []})
             return self.answer(200, {"ok": True})
-        if what in ("org", "member", "orgrename", "orgfault", "orgbend", "orgdrop", "repo", "repofault"):
+        if what in ("org", "member", "orgrename", "orgfault", "orgbend", "orgdrop", "repo", "repofault",
+                    "team", "teammember", "teamrename", "teamfault", "teambend"):
             return self.app_control(what, body)
         user = next((u for u in EVERYONE if u["id"] == body.get("id")), None)
         if user is None:
@@ -428,6 +538,8 @@ class Fake(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/_fake/seen":
             return self.answer(200, seen)
+        if self.path.startswith("/orgs/") and "/teams" in self.path and self.team_get() is not False:
+            return
         if self.path.startswith(("/orgs/", "/organizations/")) and self.app_get() is not False:
             return
         if self.path.startswith("/app/") and self.installation_by_id() is not False:
@@ -463,6 +575,9 @@ class Fake(BaseHTTPRequestHandler):
             user = next((u for u in EVERYONE if str(u["id"]) == wanted), None)
             if user is None:
                 org = orgs.get(int(wanted)) if wanted.isdigit() else None
+                if org is not None and "account" in org["faults"]:
+                    f = org["faults"]["account"]
+                    return self.answer(f["status"], f["body"])
                 if org is not None:
                     return self.answer(200, {"id": org["id"], "login": org["login"], "type": "Organization"})
                 return self.answer(404, {"message": "Not Found"})

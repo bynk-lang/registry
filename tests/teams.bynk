@@ -1,0 +1,3283 @@
+suite registry.store {
+	consumes bynk { Response, Secret, Secrets, Fetch, FetchError, Clock }
+
+	// GitHub teams as a source of members, slice S5 (design
+	// 2026-12-13-github-claims.md, D6): naming and removing a team, a team
+	// member minting (checked live, by ids, failing closed), a renamed team
+	// followed by its id, and the daily sweep ending the tokens of a person who
+	// left. GitHub is stubbed answer by answer in the order the code asks;
+	// scripts/check-claims.sh runs the same against a fake GitHub App. Every
+	// refusal asserts that nothing changed.
+
+	fn errorOf(body: Bytes) -> String {
+		match body.decodeUtf8() {
+			Some(text) => match Json.decode[Problem](text) {
+				Ok(p) => p.error,
+				Err(_) => "",
+			},
+			None => "",
+		}
+	}
+
+	fn answer(status: Int, body: String) -> Result[Response, FetchError] {
+		Ok(Response { status: status, headers: Map.empty(), body: body })
+	}
+
+	fn who(id: Int, login: String) -> Result[Response, FetchError] {
+		answer(
+			200,
+			"{\"id\":".concat(id.toString()).concat(",\"login\":\"").concat(login).concat("\"}")
+		)
+	}
+
+	fn minted() -> Result[Response, FetchError] {
+		answer(201, "{\"token\":\"ghs_SECRETTOKEN\"}")
+	}
+
+	fn installed(id: Int, accountId: Int, login: String) -> Result[Response, FetchError] {
+		answer(
+			200,
+			"{\"id\":"
+				.concat(id.toString())
+				.concat(",\"account\":{\"id\":")
+				.concat(accountId.toString())
+				.concat(",\"login\":\"")
+				.concat(login)
+				.concat("\"},\"target_type\":\"Organization\",\"suspended_at\":null}")
+		)
+	}
+
+	fn member(role: String, state: String, orgId: Int, userId: Int)
+		-> Result[Response, FetchError]
+	{
+		answer(
+			200,
+			"{\"state\":\""
+				.concat(state)
+				.concat("\",\"role\":\"")
+				.concat(role)
+				.concat("\",\"organization\":{\"id\":")
+				.concat(orgId.toString())
+				.concat("},\"user\":{\"id\":")
+				.concat(userId.toString())
+				.concat("}}")
+		)
+	}
+
+	fn team(id: Int, slug: String, orgId: Int) -> Result[Response, FetchError] {
+		answer(
+			200,
+			"{\"id\":"
+				.concat(id.toString())
+				.concat(",\"slug\":\"")
+				.concat(slug)
+				.concat("\",\"organization\":{\"id\":")
+				.concat(orgId.toString())
+				.concat("}}")
+		)
+	}
+
+	fn listing(ids: List[Int], slugs: List[String]) -> Result[Response, FetchError] {
+		answer(
+			200,
+			"[".concat(ids.zipWith(slugs, (i, s) => "{\"id\":"
+				.concat(i.toString())
+				.concat(",\"slug\":\"")
+				.concat(s)
+				.concat("\"}")).join(",")).concat("]")
+		)
+	}
+
+	fn inTeam(role: String, state: String) -> Result[Response, FetchError] {
+		answer(
+			200,
+			"{\"state\":\"".concat(state).concat("\",\"role\":\"").concat(role).concat("\"}")
+		)
+	}
+
+	fn notFound() -> Result[Response, FetchError] {
+		answer(404, "{\"message\":\"Not Found\"}")
+	}
+
+	fn bearerOf(token: String) -> RequestHeaders {
+		RequestHeaders.of(["Authorization: Bearer ".concat(token)])
+	}
+
+	fn bound(id: Int, login: String, installation: Int, at: Int) -> Binding {
+		Binding {
+			kind: Org,
+			id: id,
+			login: login,
+			installationId: Some(installation),
+			verifiedAt: at,
+			app: Installed,
+			account: Present,
+			appMissingSince: None,
+		}
+	}
+
+	fn ann() -> GitHubUser {
+		GitHubUser {
+			id: 7,
+			login: "ann",
+		}
+	}
+
+	fn bob() -> GitHubUser {
+		GitHubUser {
+			id: 8,
+			login: "bob",
+		}
+	}
+
+	fn zed() -> GitHubUser {
+		GitHubUser {
+			id: 9,
+			login: "zed",
+		}
+	}
+
+	fn yan() -> GitHubUser {
+		GitHubUser {
+			id: 10,
+			login: "yan",
+		}
+	}
+
+	fn core() -> TeamSource {
+		TeamSource {
+			id: 77,
+			orgId: 5001,
+			slug: "core",
+		}
+	}
+
+	fn mintBody() -> TokenRequest {
+		TokenRequest {
+			can: ["publish"],
+			days: 1,
+			note: "team",
+		}
+	}
+
+	fn infoOf(r: HttpResult[Minted]) -> Option[TokenInfo] {
+		match r {
+			Created(m) => Some(m.info),
+			_ => None,
+		}
+	}
+
+	case "the owner names a team: resolved to its id and organisation's, kept by them, and no one gets an index entry" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [minted(), who(5001, "acme"), team(77, "core", 5001), minted(), who(5001, "acme"), team(77, "core", 5001)]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let named <- account.PUT(
+			"/_/account/orgs/:org/teams/:slug",
+			"acme",
+			"core",
+			annH
+		) by Visitor
+		expect named is Ok(t) && t.id == 77 && t.slug == "core"
+		expect Fetch.send called 3 times
+		let view <- account.GET("/_/account/orgs/:org", "acme", annH) by Visitor
+		expect view is Ok(v) && v.teams == [core()] && v.members.length() == 2
+		// Naming it again changes nothing.
+		let again <- account.PUT(
+			"/_/account/orgs/:org/teams/:slug",
+			"acme",
+			"core",
+			annH
+		) by Visitor
+		expect again is Ok(t) && t.id == 77
+		let view2 <- account.GET("/_/account/orgs/:org", "acme", annH) by Visitor
+		expect view2 is Ok(v) && v.teams == [core()] && v.members.length() == 2
+		// A team is no one's membership: nothing is indexed for anyone in it.
+		let zedList <- Memberships(9).list()
+		expect zedList == []
+	}
+
+	case "naming a team is the owner's: a member and a stranger are refused before GitHub is asked, and nothing changes" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns answer(500, "{}")
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let byMember <- account.PUT(
+			"/_/account/orgs/:org/teams/:slug",
+			"acme",
+			"core",
+			bobH
+		) by Visitor
+		expect byMember is RawError(403, body, _) && errorOf(body) == "forbidden"
+		let byStranger <- account.PUT(
+			"/_/account/orgs/:org/teams/:slug",
+			"acme",
+			"core",
+			zedH
+		) by Visitor
+		expect byStranger is RawError(403, body, _) && errorOf(body) == "forbidden"
+		let signedOut <- account.PUT(
+			"/_/account/orgs/:org/teams/:slug",
+			"acme",
+			"core",
+			RequestHeaders.of([])
+		) by Visitor
+		expect signedOut is RawError(401, _, _)
+		expect Fetch.send called 0 times
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.teams == []
+	}
+
+	case "an unbound organisation and a personal name have no teams to name: 409 not_bound, GitHub not asked" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns answer(500, "{}")
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- NameBindings.reserve(7, "ann")
+		let _ <- Organisation("ann").claim(
+			ann(),
+			false,
+			Some(Binding {
+				kind: User,
+				id: 7,
+				login: "ann",
+				installationId: None,
+				verifiedAt: t0.toEpochMillis(),
+				app: Installed,
+				account: Present,
+				appMissingSince: None,
+			})
+		)
+		let _ <- Organisation("plain").claim(ann(), false, None)
+		let personal <- account.PUT(
+			"/_/account/orgs/:org/teams/:slug",
+			"ann",
+			"core",
+			annH
+		) by Visitor
+		expect personal is RawError(409, body, _) && errorOf(body) == "not_bound"
+		let unbound <- account.PUT(
+			"/_/account/orgs/:org/teams/:slug",
+			"plain",
+			"core",
+			annH
+		) by Visitor
+		expect unbound is RawError(409, body, _) && errorOf(body) == "not_bound"
+		expect Fetch.send called 0 times
+		let v1 <- Organisation("ann").view(Person(ann()))
+		let v2 <- Organisation("plain").view(Person(ann()))
+		expect v1 is Some(a) && a.teams == []
+		expect v2 is Some(b) && b.teams == []
+	}
+
+	case "a team that isn't in the organisation's GitHub organisation is refused: a 404, and an answer naming another organisation" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [minted(), who(5001, "acme"), notFound(), minted(), who(5001, "acme"), team(77, "core", 6000)]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let missing <- account.PUT(
+			"/_/account/orgs/:org/teams/:slug",
+			"acme",
+			"elsewhere",
+			annH
+		) by Visitor
+		expect missing is RawError(404, body, _) && errorOf(body) == "not_found"
+		let other <- account.PUT(
+			"/_/account/orgs/:org/teams/:slug",
+			"acme",
+			"core",
+			annH
+		) by Visitor
+		expect other is RawError(409, body, _) && errorOf(body) == "github_changed"
+		expect Fetch.send called 6 times
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.teams == []
+	}
+
+	case "a team can't be named while the App is missing, or not installed: 409 app_not_installed, nothing changes" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [answer(404, "{}")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").recordAppMissing("acme", t0.toEpochMillis())
+		let frozen <- account.PUT(
+			"/_/account/orgs/:org/teams/:slug",
+			"acme",
+			"core",
+			annH
+		) by Visitor
+		expect frozen is RawError(409, body, _) && errorOf(body) == "app_not_installed"
+		expect Fetch.send called 0 times
+		let _ <- Organisation("acme").recordCurrent(7, "acme", Some(9001), true, t0.toEpochMillis())
+		let gone <- account.PUT("/_/account/orgs/:org/teams/:slug", "acme", "core", annH) by Visitor
+		expect gone is RawError(409, body, _) && errorOf(body) == "app_not_installed"
+		expect Fetch.send called once
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.teams == []
+	}
+
+	case "with the App unset, naming a team is 503 github_app_unavailable and nothing is asked of GitHub" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Err("the GitHub App isn't set up")
+		stub Fetch.send(_) returns answer(500, "{}")
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let r <- account.PUT("/_/account/orgs/:org/teams/:slug", "acme", "core", annH) by Visitor
+		expect r is RawError(503, body, _) && errorOf(body) == "github_app_unavailable"
+		expect Fetch.send called 0 times
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.teams == []
+	}
+
+	case "naming a team when GitHub fails is 502, never a refusal about the team: the installation token fails (500); nothing changes" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [answer(500, "{}")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let r <- account.PUT("/_/account/orgs/:org/teams/:slug", "acme", "core", annH) by Visitor
+		expect r is RawError(502, body, _) && errorOf(body) == "github"
+		expect Fetch.send called once
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.teams == []
+	}
+
+	case "naming a team when GitHub fails is 502, never a refusal about the team: the installation token is refused (403); nothing changes" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [answer(403, "{}")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let r <- account.PUT("/_/account/orgs/:org/teams/:slug", "acme", "core", annH) by Visitor
+		expect r is RawError(502, body, _) && errorOf(body) == "github"
+		expect Fetch.send called once
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.teams == []
+	}
+
+	case "naming a team when GitHub fails is 502, never a refusal about the team: the installation token's answer can't be read; nothing changes" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [answer(201, "nope")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let r <- account.PUT("/_/account/orgs/:org/teams/:slug", "acme", "core", annH) by Visitor
+		expect r is RawError(502, body, _) && errorOf(body) == "github"
+		expect Fetch.send called once
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.teams == []
+	}
+
+	case "naming a team when GitHub fails is 502, never a refusal about the team: GitHub can't say what the organisation is called now (500); nothing changes" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [minted(), answer(500, "{}")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let r <- account.PUT("/_/account/orgs/:org/teams/:slug", "acme", "core", annH) by Visitor
+		expect r is RawError(502, body, _) && errorOf(body) == "github"
+		expect Fetch.send called 2 times
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.teams == []
+	}
+
+	case "naming a team when GitHub fails is 502, never a refusal about the team: the team lookup fails (500); nothing changes" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [minted(), who(5001, "acme"), answer(500, "{}")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let r <- account.PUT("/_/account/orgs/:org/teams/:slug", "acme", "core", annH) by Visitor
+		expect r is RawError(502, body, _) && errorOf(body) == "github"
+		expect Fetch.send called 3 times
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.teams == []
+	}
+
+	case "naming a team when GitHub fails is 502, never a refusal about the team: the team lookup is refused (403); nothing changes" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [minted(), who(5001, "acme"), answer(403, "{}")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let r <- account.PUT("/_/account/orgs/:org/teams/:slug", "acme", "core", annH) by Visitor
+		expect r is RawError(502, body, _) && errorOf(body) == "github"
+		expect Fetch.send called 3 times
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.teams == []
+	}
+
+	case "naming a team when GitHub fails is 502, never a refusal about the team: the team lookup is rate limited (429); nothing changes" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [minted(), who(5001, "acme"), answer(429, "{}")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let r <- account.PUT("/_/account/orgs/:org/teams/:slug", "acme", "core", annH) by Visitor
+		expect r is RawError(502, body, _) && errorOf(body) == "github"
+		expect Fetch.send called 3 times
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.teams == []
+	}
+
+	case "naming a team when GitHub fails is 502, never a refusal about the team: the team lookup's answer can't be read; nothing changes" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [minted(), who(5001, "acme"), answer(200, "nope")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let r <- account.PUT("/_/account/orgs/:org/teams/:slug", "acme", "core", annH) by Visitor
+		expect r is RawError(502, body, _) && errorOf(body) == "github"
+		expect Fetch.send called 3 times
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.teams == []
+	}
+
+	case "an organisation names at most three teams: a fourth is 409 teams_full, and a team already named can still be named again" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [minted(), who(5001, "acme"), team(80, "four", 5001), minted(), who(5001, "acme"), team(77, "core-renamed", 5001)]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let _ <- Organisation("acme").addTeam(Person(ann()), TeamSource {
+			id: 78,
+			orgId: 5001,
+			slug: "two",
+		})
+		let _ <- Organisation("acme").addTeam(Person(ann()), TeamSource {
+			id: 79,
+			orgId: 5001,
+			slug: "three",
+		})
+		let fourth <- account.PUT(
+			"/_/account/orgs/:org/teams/:slug",
+			"acme",
+			"four",
+			annH
+		) by Visitor
+		expect fourth is RawError(409, body, _) && errorOf(body) == "teams_full"
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.teams.length() == 3 && v.teams.any((t) => t.id == 80) == false
+		let again <- account.PUT(
+			"/_/account/orgs/:org/teams/:slug",
+			"acme",
+			"core-renamed",
+			annH
+		) by Visitor
+		expect again is Ok(t) && t.id == 77 && t.slug == "core-renamed"
+		let view2 <- Organisation("acme").view(Person(ann()))
+		expect view2 is Some(v) && v.teams.length() == 3
+	}
+
+	case "a slug that can't be a team's is a 404 before GitHub is asked" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns answer(500, "{}")
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let r <- account.PUT(
+			"/_/account/orgs/:org/teams/:slug",
+			"acme",
+			"no such team!",
+			annH
+		) by Visitor
+		expect r is RawError(404, body, _) && errorOf(body) == "not_found"
+		expect Fetch.send called 0 times
+	}
+
+	case "a team member mints a publish token: checked live by ids, recorded with the team, no member added, no index entry" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [minted(), who(5001, "acme"), team(77, "core", 5001), who(9, "zed"), member("member", "active", 5001, 9), inTeam("member", "active")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let minted <- account.POST(
+			"/_/account/orgs/:org/tokens",
+			"acme",
+			mintBody(),
+			zedH
+		) by Visitor
+		expect infoOf(minted).map((i) => i.mintedBy == 9 && i.team == Some(77)) == Some(true)
+		expect Fetch.send called 6 times
+		let id = match minted {
+			Created(m) => m.info.id,
+			_ => "",
+		}
+		let now <- Clock.now()
+		let grant <- PublishToken(id).check("acme", "publish", now)
+		expect grant is Allowed(_)
+		let listed <- Organisation("acme").status(Some(id))
+		expect listed.listed
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.members.length() == 2 && v.tokens.length() == 1
+		let theirs <- Memberships(9).list()
+		expect theirs == []
+		let orgs <- account.GET("/_/account/orgs", zedH) by Visitor
+		expect orgs is Ok(o) && o.orgs == []
+	}
+
+	case "a team's maintainer mints, an organisation owner among them; a pending team membership doesn't" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [minted(), who(5001, "acme"), team(77, "core", 5001), who(9, "zed"), member("admin", "active", 5001, 9), inTeam("maintainer", "active"), minted(), who(5001, "acme"), team(77, "core", 5001), who(9, "zed"), member("member", "active", 5001, 9), inTeam("member", "pending")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let first <- account.POST(
+			"/_/account/orgs/:org/tokens",
+			"acme",
+			mintBody(),
+			zedH
+		) by Visitor
+		expect first is Created(_)
+		let second <- account.POST(
+			"/_/account/orgs/:org/tokens",
+			"acme",
+			mintBody(),
+			zedH
+		) by Visitor
+		expect second is RawError(404, body, _) && errorOf(body) == "not_found"
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.tokens.length() == 1
+	}
+
+	case "a person who has left the team can't mint, nor one who has left the organisation: 404 as for a stranger, nothing changes" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [minted(), who(5001, "acme"), team(77, "core", 5001), who(9, "zed"), member("member", "active", 5001, 9), notFound(), minted(), who(5001, "acme"), team(77, "core", 5001), who(9, "zed"), notFound()]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let leftTeam <- account.POST(
+			"/_/account/orgs/:org/tokens",
+			"acme",
+			mintBody(),
+			zedH
+		) by Visitor
+		expect leftTeam is RawError(404, body, _) && errorOf(body) == "not_found"
+		let leftOrg <- account.POST(
+			"/_/account/orgs/:org/tokens",
+			"acme",
+			mintBody(),
+			zedH
+		) by Visitor
+		expect leftOrg is RawError(404, body, _) && errorOf(body) == "not_found"
+		expect Fetch.send called 11 times
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.tokens == [] && v.members.length() == 2
+	}
+
+	case "minting through a team fails closed when the installation token fails (500): refused, and nothing is minted" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [answer(500, "{}")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let r <- account.POST("/_/account/orgs/:org/tokens", "acme", mintBody(), zedH) by Visitor
+		expect r is RawError(502, body, _) && errorOf(body) == "github"
+		expect Fetch.send called once
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.tokens == [] && v.members.length() == 2
+		let theirs <- Memberships(9).list()
+		expect theirs == []
+	}
+
+	case "minting through a team fails closed when the installation token is refused (403): refused, and nothing is minted" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [answer(403, "{}")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let r <- account.POST("/_/account/orgs/:org/tokens", "acme", mintBody(), zedH) by Visitor
+		expect r is RawError(502, body, _) && errorOf(body) == "github"
+		expect Fetch.send called once
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.tokens == [] && v.members.length() == 2
+		let theirs <- Memberships(9).list()
+		expect theirs == []
+	}
+
+	case "minting through a team fails closed when the installation token's answer can't be read: refused, and nothing is minted" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [answer(201, "nope")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let r <- account.POST("/_/account/orgs/:org/tokens", "acme", mintBody(), zedH) by Visitor
+		expect r is RawError(502, body, _) && errorOf(body) == "github"
+		expect Fetch.send called once
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.tokens == [] && v.members.length() == 2
+		let theirs <- Memberships(9).list()
+		expect theirs == []
+	}
+
+	case "minting through a team fails closed when the installation is gone (404): refused, and nothing is minted" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [answer(404, "{}")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let r <- account.POST("/_/account/orgs/:org/tokens", "acme", mintBody(), zedH) by Visitor
+		expect r is RawError(409, body, _) && errorOf(body) == "app_not_installed"
+		expect Fetch.send called once
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.tokens == [] && v.members.length() == 2
+		let theirs <- Memberships(9).list()
+		expect theirs == []
+	}
+
+	case "minting through a team fails closed when GitHub can't say what the organisation is called (500): refused, and nothing is minted" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [minted(), answer(500, "{}")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let r <- account.POST("/_/account/orgs/:org/tokens", "acme", mintBody(), zedH) by Visitor
+		expect r is RawError(502, body, _) && errorOf(body) == "github"
+		expect Fetch.send called 2 times
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.tokens == [] && v.members.length() == 2
+		let theirs <- Memberships(9).list()
+		expect theirs == []
+	}
+
+	case "minting through a team fails closed when the organisation's account is not found (404): refused, and nothing is minted" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [minted(), notFound()]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let r <- account.POST("/_/account/orgs/:org/tokens", "acme", mintBody(), zedH) by Visitor
+		expect r is RawError(502, body, _) && errorOf(body) == "github"
+		expect Fetch.send called 2 times
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.tokens == [] && v.members.length() == 2
+		let theirs <- Memberships(9).list()
+		expect theirs == []
+	}
+
+	case "minting through a team fails closed when the team lookup fails (500): refused, and nothing is minted" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [minted(), who(5001, "acme"), answer(500, "{}")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let r <- account.POST("/_/account/orgs/:org/tokens", "acme", mintBody(), zedH) by Visitor
+		expect r is RawError(502, body, _) && errorOf(body) == "github"
+		expect Fetch.send called 3 times
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.tokens == [] && v.members.length() == 2
+		let theirs <- Memberships(9).list()
+		expect theirs == []
+	}
+
+	case "minting through a team fails closed when the team lookup is refused (403): refused, and nothing is minted" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [minted(), who(5001, "acme"), answer(403, "{}")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let r <- account.POST("/_/account/orgs/:org/tokens", "acme", mintBody(), zedH) by Visitor
+		expect r is RawError(502, body, _) && errorOf(body) == "github"
+		expect Fetch.send called 3 times
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.tokens == [] && v.members.length() == 2
+		let theirs <- Memberships(9).list()
+		expect theirs == []
+	}
+
+	case "minting through a team fails closed when the team lookup is rate limited (429): refused, and nothing is minted" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [minted(), who(5001, "acme"), answer(429, "{}")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let r <- account.POST("/_/account/orgs/:org/tokens", "acme", mintBody(), zedH) by Visitor
+		expect r is RawError(502, body, _) && errorOf(body) == "github"
+		expect Fetch.send called 3 times
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.tokens == [] && v.members.length() == 2
+		let theirs <- Memberships(9).list()
+		expect theirs == []
+	}
+
+	case "minting through a team fails closed when the team lookup's answer can't be read: refused, and nothing is minted" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [minted(), who(5001, "acme"), answer(200, "nope")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let r <- account.POST("/_/account/orgs/:org/tokens", "acme", mintBody(), zedH) by Visitor
+		expect r is RawError(502, body, _) && errorOf(body) == "github"
+		expect Fetch.send called 3 times
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.tokens == [] && v.members.length() == 2
+		let theirs <- Memberships(9).list()
+		expect theirs == []
+	}
+
+	case "minting through a team fails closed when the team's answer names another organisation: refused, and nothing is minted" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [minted(), who(5001, "acme"), team(77, "core", 6000)]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let r <- account.POST("/_/account/orgs/:org/tokens", "acme", mintBody(), zedH) by Visitor
+		expect r is RawError(502, body, _) && errorOf(body) == "github"
+		expect Fetch.send called 3 times
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.tokens == [] && v.members.length() == 2
+		let theirs <- Memberships(9).list()
+		expect theirs == []
+	}
+
+	case "minting through a team fails closed when the person's account can't be looked up (500): refused, and nothing is minted" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [minted(), who(5001, "acme"), team(77, "core", 5001), answer(500, "{}")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let r <- account.POST("/_/account/orgs/:org/tokens", "acme", mintBody(), zedH) by Visitor
+		expect r is RawError(502, body, _) && errorOf(body) == "github"
+		expect Fetch.send called 4 times
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.tokens == [] && v.members.length() == 2
+		let theirs <- Memberships(9).list()
+		expect theirs == []
+	}
+
+	case "minting through a team fails closed when the membership lookup fails (500): refused, and nothing is minted" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [minted(), who(5001, "acme"), team(77, "core", 5001), who(9, "zed"), answer(500, "{}")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let r <- account.POST("/_/account/orgs/:org/tokens", "acme", mintBody(), zedH) by Visitor
+		expect r is RawError(502, body, _) && errorOf(body) == "github"
+		expect Fetch.send called 5 times
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.tokens == [] && v.members.length() == 2
+		let theirs <- Memberships(9).list()
+		expect theirs == []
+	}
+
+	case "minting through a team fails closed when the membership lookup is refused (403): refused, and nothing is minted" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [minted(), who(5001, "acme"), team(77, "core", 5001), who(9, "zed"), answer(403, "{}")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let r <- account.POST("/_/account/orgs/:org/tokens", "acme", mintBody(), zedH) by Visitor
+		expect r is RawError(502, body, _) && errorOf(body) == "github"
+		expect Fetch.send called 5 times
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.tokens == [] && v.members.length() == 2
+		let theirs <- Memberships(9).list()
+		expect theirs == []
+	}
+
+	case "minting through a team fails closed when the membership's answer can't be read: refused, and nothing is minted" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [minted(), who(5001, "acme"), team(77, "core", 5001), who(9, "zed"), answer(200, "nope")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let r <- account.POST("/_/account/orgs/:org/tokens", "acme", mintBody(), zedH) by Visitor
+		expect r is RawError(502, body, _) && errorOf(body) == "github"
+		expect Fetch.send called 5 times
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.tokens == [] && v.members.length() == 2
+		let theirs <- Memberships(9).list()
+		expect theirs == []
+	}
+
+	case "minting through a team fails closed when the membership names another person: refused, and nothing is minted" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [minted(), who(5001, "acme"), team(77, "core", 5001), who(9, "zed"), member("member", "active", 5001, 99)]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let r <- account.POST("/_/account/orgs/:org/tokens", "acme", mintBody(), zedH) by Visitor
+		expect r is RawError(409, body, _) && errorOf(body) == "github_changed"
+		expect Fetch.send called 5 times
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.tokens == [] && v.members.length() == 2
+		let theirs <- Memberships(9).list()
+		expect theirs == []
+	}
+
+	case "minting through a team fails closed when the membership names another organisation: refused, and nothing is minted" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [minted(), who(5001, "acme"), team(77, "core", 5001), who(9, "zed"), member("member", "active", 6000, 9)]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let r <- account.POST("/_/account/orgs/:org/tokens", "acme", mintBody(), zedH) by Visitor
+		expect r is RawError(409, body, _) && errorOf(body) == "github_changed"
+		expect Fetch.send called 5 times
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.tokens == [] && v.members.length() == 2
+		let theirs <- Memberships(9).list()
+		expect theirs == []
+	}
+
+	case "minting through a team fails closed when the team membership lookup fails (500): refused, and nothing is minted" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [minted(), who(5001, "acme"), team(77, "core", 5001), who(9, "zed"), member("member", "active", 5001, 9), answer(500, "{}")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let r <- account.POST("/_/account/orgs/:org/tokens", "acme", mintBody(), zedH) by Visitor
+		expect r is RawError(502, body, _) && errorOf(body) == "github"
+		expect Fetch.send called 6 times
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.tokens == [] && v.members.length() == 2
+		let theirs <- Memberships(9).list()
+		expect theirs == []
+	}
+
+	case "minting through a team fails closed when the team membership lookup is refused (403): refused, and nothing is minted" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [minted(), who(5001, "acme"), team(77, "core", 5001), who(9, "zed"), member("member", "active", 5001, 9), answer(403, "{}")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let r <- account.POST("/_/account/orgs/:org/tokens", "acme", mintBody(), zedH) by Visitor
+		expect r is RawError(502, body, _) && errorOf(body) == "github"
+		expect Fetch.send called 6 times
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.tokens == [] && v.members.length() == 2
+		let theirs <- Memberships(9).list()
+		expect theirs == []
+	}
+
+	case "minting through a team fails closed when the team membership lookup is rate limited (429): refused, and nothing is minted" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [minted(), who(5001, "acme"), team(77, "core", 5001), who(9, "zed"), member("member", "active", 5001, 9), answer(429, "{}")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let r <- account.POST("/_/account/orgs/:org/tokens", "acme", mintBody(), zedH) by Visitor
+		expect r is RawError(502, body, _) && errorOf(body) == "github"
+		expect Fetch.send called 6 times
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.tokens == [] && v.members.length() == 2
+		let theirs <- Memberships(9).list()
+		expect theirs == []
+	}
+
+	case "minting through a team fails closed when the team membership's answer can't be read: refused, and nothing is minted" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [minted(), who(5001, "acme"), team(77, "core", 5001), who(9, "zed"), member("member", "active", 5001, 9), answer(200, "nope")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let r <- account.POST("/_/account/orgs/:org/tokens", "acme", mintBody(), zedH) by Visitor
+		expect r is RawError(502, body, _) && errorOf(body) == "github"
+		expect Fetch.send called 6 times
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.tokens == [] && v.members.length() == 2
+		let theirs <- Memberships(9).list()
+		expect theirs == []
+	}
+
+	case "with the App unset a stranger's mint is 503 for teams, and a member's mint is untouched" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Err("the GitHub App isn't set up")
+		stub Fetch.send(_) returns answer(500, "{}")
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let theirs <- account.POST(
+			"/_/account/orgs/:org/tokens",
+			"acme",
+			mintBody(),
+			zedH
+		) by Visitor
+		expect theirs is RawError(503, body, _) && errorOf(body) == "github_app_unavailable"
+		let members <- account.POST(
+			"/_/account/orgs/:org/tokens",
+			"acme",
+			mintBody(),
+			bobH
+		) by Visitor
+		expect members is Created(_)
+		expect Fetch.send called 0 times
+	}
+
+	case "a member mints with no GitHub request even when teams are named, and a stranger of an organisation with no teams is refused with none" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns answer(500, "{}")
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let _ <- Organisation("plain").claim(ann(), false, None)
+		let member <- account.POST(
+			"/_/account/orgs/:org/tokens",
+			"acme",
+			mintBody(),
+			bobH
+		) by Visitor
+		expect infoOf(member).map((i) => i.team == None && i.mintedBy == 8) == Some(true)
+		let owner <- account.POST(
+			"/_/account/orgs/:org/tokens",
+			"acme",
+			mintBody(),
+			annH
+		) by Visitor
+		expect infoOf(owner).map((i) => i.team == None) == Some(true)
+		let stranger <- account.POST(
+			"/_/account/orgs/:org/tokens",
+			"plain",
+			mintBody(),
+			zedH
+		) by Visitor
+		expect stranger is RawError(404, body, _) && errorOf(body) == "not_found"
+		let unbound <- account.POST(
+			"/_/account/orgs/:org/tokens",
+			"plain",
+			mintBody(),
+			annH
+		) by Visitor
+		expect unbound is Created(_)
+		expect Fetch.send called 0 times
+	}
+
+	case "while the App is missing a team member can't mint and GitHub isn't asked; a team that was removed grants nothing" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns answer(500, "{}")
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let _ <- Organisation("acme").recordAppMissing("acme", t0.toEpochMillis())
+		let frozen <- account.POST(
+			"/_/account/orgs/:org/tokens",
+			"acme",
+			mintBody(),
+			zedH
+		) by Visitor
+		expect frozen is RawError(404, body, _) && errorOf(body) == "not_found"
+		expect Fetch.send called 0 times
+		let _ <- Organisation("acme").recordCurrent(7, "acme", Some(9001), true, t0.toEpochMillis())
+		// What `issue` takes as proof a person is in a team is the team still being
+		// one of the organisation's: a removed team grants nothing.
+		let now <- Clock.now()
+		let info = TokenInfo {
+			id: "t1",
+			can: ["publish"],
+			expiresAt: now.toEpochMillis() + 1000000,
+			note: "n",
+			mintedBy: 9,
+			team: Some(78),
+		}
+		let notNamed <- Organisation("acme").issue(Person(zed()), info, now.toEpochMillis())
+		expect notNamed == NotMember
+		let named <- Organisation("acme").issue(
+			Person(zed()),
+			TokenInfo {
+				...info,
+				team: Some(77),
+			},
+			now.toEpochMillis()
+		)
+		expect named == Done
+		let operatorAs <- Organisation("acme").issue(Operator, info, now.toEpochMillis())
+		expect operatorAs == Done
+	}
+
+	case "each team mint spends one of the person's ten hourly GitHub checks: the eleventh is 429 and GitHub is not asked" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns answer(500, "{}")
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let r0 <- account.POST("/_/account/orgs/:org/tokens", "acme", mintBody(), zedH) by Visitor
+		expect r0 is RawError(502, _, _)
+		let r1 <- account.POST("/_/account/orgs/:org/tokens", "acme", mintBody(), zedH) by Visitor
+		expect r1 is RawError(502, _, _)
+		let r2 <- account.POST("/_/account/orgs/:org/tokens", "acme", mintBody(), zedH) by Visitor
+		expect r2 is RawError(502, _, _)
+		let r3 <- account.POST("/_/account/orgs/:org/tokens", "acme", mintBody(), zedH) by Visitor
+		expect r3 is RawError(502, _, _)
+		let r4 <- account.POST("/_/account/orgs/:org/tokens", "acme", mintBody(), zedH) by Visitor
+		expect r4 is RawError(502, _, _)
+		let r5 <- account.POST("/_/account/orgs/:org/tokens", "acme", mintBody(), zedH) by Visitor
+		expect r5 is RawError(502, _, _)
+		let r6 <- account.POST("/_/account/orgs/:org/tokens", "acme", mintBody(), zedH) by Visitor
+		expect r6 is RawError(502, _, _)
+		let r7 <- account.POST("/_/account/orgs/:org/tokens", "acme", mintBody(), zedH) by Visitor
+		expect r7 is RawError(502, _, _)
+		let r8 <- account.POST("/_/account/orgs/:org/tokens", "acme", mintBody(), zedH) by Visitor
+		expect r8 is RawError(502, _, _)
+		let r9 <- account.POST("/_/account/orgs/:org/tokens", "acme", mintBody(), zedH) by Visitor
+		expect r9 is RawError(502, _, _)
+		let last <- account.POST("/_/account/orgs/:org/tokens", "acme", mintBody(), zedH) by Visitor
+		expect last is RawError(429, body, _) && errorOf(body) == "rate_limited"
+		expect Fetch.send called 10 times
+		let other <- account.POST(
+			"/_/account/orgs/:org/tokens",
+			"acme",
+			mintBody(),
+			yanH
+		) by Visitor
+		expect other is RawError(502, _, _)
+		expect Fetch.send called 11 times
+	}
+
+	case "a renamed team is followed by its id: found by listing, used under its new slug, and recorded, so the next check asks it at once" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [minted(), who(5001, "acme"), notFound(), listing([5, 77], ["other", "platform"]), who(9, "zed"), member("member", "active", 5001, 9), inTeam("member", "active"), minted(), who(5001, "acme"), team(77, "platform", 5001), who(9, "zed"), member("member", "active", 5001, 9), inTeam("member", "active")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let first <- account.POST(
+			"/_/account/orgs/:org/tokens",
+			"acme",
+			mintBody(),
+			zedH
+		) by Visitor
+		expect infoOf(first).map((i) => i.team == Some(77)) == Some(true)
+		expect Fetch.send called 7 times
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.teams == [TeamSource { id: 77, orgId: 5001, slug: "platform" }]
+		let second <- account.POST(
+			"/_/account/orgs/:org/tokens",
+			"acme",
+			mintBody(),
+			zedH
+		) by Visitor
+		expect second is Created(_)
+		expect Fetch.send called 13 times
+	}
+
+	case "an old slug that another team now holds is not that team: the check finds ours by id, and asks about it under its own slug" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [minted(), who(5001, "acme"), team(99, "core", 5001), listing([99, 77], ["core", "platform"]), who(9, "zed"), member("member", "active", 5001, 9), inTeam("member", "active")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let r <- account.POST("/_/account/orgs/:org/tokens", "acme", mintBody(), zedH) by Visitor
+		expect infoOf(r).map((i) => i.team == Some(77)) == Some(true)
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.teams == [TeamSource { id: 77, orgId: 5001, slug: "platform" }]
+	}
+
+	case "a deleted team grants nothing: not on the organisation's list, so a member of it can't mint (404)" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [minted(), who(5001, "acme"), notFound(), listing([5], ["other"])]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let r <- account.POST("/_/account/orgs/:org/tokens", "acme", mintBody(), zedH) by Visitor
+		expect r is RawError(404, body, _) && errorOf(body) == "not_found"
+		expect Fetch.send called 4 times
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.tokens == [] && v.teams.length() == 1
+	}
+
+	case "a renamed team that isn't within the pages looked at is not guessed at: the check fails closed (502), nothing minted" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [minted(), who(5001, "acme"), notFound(), listing([1000, 1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 1010, 1011, 1012, 1013, 1014, 1015, 1016, 1017, 1018, 1019, 1020, 1021, 1022, 1023, 1024, 1025, 1026, 1027, 1028, 1029, 1030, 1031, 1032, 1033, 1034, 1035, 1036, 1037, 1038, 1039, 1040, 1041, 1042, 1043, 1044, 1045, 1046, 1047, 1048, 1049, 1050, 1051, 1052, 1053, 1054, 1055, 1056, 1057, 1058, 1059, 1060, 1061, 1062, 1063, 1064, 1065, 1066, 1067, 1068, 1069, 1070, 1071, 1072, 1073, 1074, 1075, 1076, 1077, 1078, 1079, 1080, 1081, 1082, 1083, 1084, 1085, 1086, 1087, 1088, 1089, 1090, 1091, 1092, 1093, 1094, 1095, 1096, 1097, 1098, 1099], ["t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8", "t9", "t10", "t11", "t12", "t13", "t14", "t15", "t16", "t17", "t18", "t19", "t20", "t21", "t22", "t23", "t24", "t25", "t26", "t27", "t28", "t29", "t30", "t31", "t32", "t33", "t34", "t35", "t36", "t37", "t38", "t39", "t40", "t41", "t42", "t43", "t44", "t45", "t46", "t47", "t48", "t49", "t50", "t51", "t52", "t53", "t54", "t55", "t56", "t57", "t58", "t59", "t60", "t61", "t62", "t63", "t64", "t65", "t66", "t67", "t68", "t69", "t70", "t71", "t72", "t73", "t74", "t75", "t76", "t77", "t78", "t79", "t80", "t81", "t82", "t83", "t84", "t85", "t86", "t87", "t88", "t89", "t90", "t91", "t92", "t93", "t94", "t95", "t96", "t97", "t98", "t99"]), listing([1000, 1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 1010, 1011, 1012, 1013, 1014, 1015, 1016, 1017, 1018, 1019, 1020, 1021, 1022, 1023, 1024, 1025, 1026, 1027, 1028, 1029, 1030, 1031, 1032, 1033, 1034, 1035, 1036, 1037, 1038, 1039, 1040, 1041, 1042, 1043, 1044, 1045, 1046, 1047, 1048, 1049, 1050, 1051, 1052, 1053, 1054, 1055, 1056, 1057, 1058, 1059, 1060, 1061, 1062, 1063, 1064, 1065, 1066, 1067, 1068, 1069, 1070, 1071, 1072, 1073, 1074, 1075, 1076, 1077, 1078, 1079, 1080, 1081, 1082, 1083, 1084, 1085, 1086, 1087, 1088, 1089, 1090, 1091, 1092, 1093, 1094, 1095, 1096, 1097, 1098, 1099], ["t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8", "t9", "t10", "t11", "t12", "t13", "t14", "t15", "t16", "t17", "t18", "t19", "t20", "t21", "t22", "t23", "t24", "t25", "t26", "t27", "t28", "t29", "t30", "t31", "t32", "t33", "t34", "t35", "t36", "t37", "t38", "t39", "t40", "t41", "t42", "t43", "t44", "t45", "t46", "t47", "t48", "t49", "t50", "t51", "t52", "t53", "t54", "t55", "t56", "t57", "t58", "t59", "t60", "t61", "t62", "t63", "t64", "t65", "t66", "t67", "t68", "t69", "t70", "t71", "t72", "t73", "t74", "t75", "t76", "t77", "t78", "t79", "t80", "t81", "t82", "t83", "t84", "t85", "t86", "t87", "t88", "t89", "t90", "t91", "t92", "t93", "t94", "t95", "t96", "t97", "t98", "t99"]), listing([1000, 1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 1010, 1011, 1012, 1013, 1014, 1015, 1016, 1017, 1018, 1019, 1020, 1021, 1022, 1023, 1024, 1025, 1026, 1027, 1028, 1029, 1030, 1031, 1032, 1033, 1034, 1035, 1036, 1037, 1038, 1039, 1040, 1041, 1042, 1043, 1044, 1045, 1046, 1047, 1048, 1049, 1050, 1051, 1052, 1053, 1054, 1055, 1056, 1057, 1058, 1059, 1060, 1061, 1062, 1063, 1064, 1065, 1066, 1067, 1068, 1069, 1070, 1071, 1072, 1073, 1074, 1075, 1076, 1077, 1078, 1079, 1080, 1081, 1082, 1083, 1084, 1085, 1086, 1087, 1088, 1089, 1090, 1091, 1092, 1093, 1094, 1095, 1096, 1097, 1098, 1099], ["t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8", "t9", "t10", "t11", "t12", "t13", "t14", "t15", "t16", "t17", "t18", "t19", "t20", "t21", "t22", "t23", "t24", "t25", "t26", "t27", "t28", "t29", "t30", "t31", "t32", "t33", "t34", "t35", "t36", "t37", "t38", "t39", "t40", "t41", "t42", "t43", "t44", "t45", "t46", "t47", "t48", "t49", "t50", "t51", "t52", "t53", "t54", "t55", "t56", "t57", "t58", "t59", "t60", "t61", "t62", "t63", "t64", "t65", "t66", "t67", "t68", "t69", "t70", "t71", "t72", "t73", "t74", "t75", "t76", "t77", "t78", "t79", "t80", "t81", "t82", "t83", "t84", "t85", "t86", "t87", "t88", "t89", "t90", "t91", "t92", "t93", "t94", "t95", "t96", "t97", "t98", "t99"])]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let r <- account.POST("/_/account/orgs/:org/tokens", "acme", mintBody(), zedH) by Visitor
+		expect r is RawError(502, body, _) && errorOf(body) == "github"
+		expect Fetch.send called 6 times
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.tokens == []
+	}
+
+	case "a failing listing while looking for a renamed team is 502, and nothing is minted" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [minted(), who(5001, "acme"), notFound(), answer(500, "{}")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let r <- account.POST("/_/account/orgs/:org/tokens", "acme", mintBody(), zedH) by Visitor
+		expect r is RawError(502, body, _) && errorOf(body) == "github"
+		expect Fetch.send called 4 times
+	}
+
+	case "removing a team ends the tokens it minted, as removing a member does, and no one else's; its members can't mint after" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [minted(), who(5001, "acme"), team(77, "core", 5001), who(9, "zed"), member("member", "active", 5001, 9), inTeam("member", "active")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let minted <- account.POST(
+			"/_/account/orgs/:org/tokens",
+			"acme",
+			mintBody(),
+			zedH
+		) by Visitor
+		let tz = match minted {
+			Created(m) => m.info.id,
+			_ => "",
+		}
+		let mb <- Accounts.mint(Person(bob()), "acme", ["publish"], 30.days, "bob's", None)
+		let tb = match mb {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let removed <- account.DELETE(
+			"/_/account/orgs/:org/teams/:id",
+			"acme",
+			"77",
+			annH
+		) by Visitor
+		expect removed is Ok(a) && a.ok
+		let now <- Clock.now()
+		let gz <- PublishToken(tz).check("acme", "publish", now)
+		let gb <- PublishToken(tb).check("acme", "publish", now)
+		expect gz == Revoked
+		expect gb is Allowed(_)
+		let lz <- Organisation("acme").status(Some(tz))
+		let lb <- Organisation("acme").status(Some(tb))
+		expect lz.listed == false && lb.listed
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.teams == [] && v.members.length() == 2
+		let after <- account.POST(
+			"/_/account/orgs/:org/tokens",
+			"acme",
+			mintBody(),
+			zedH
+		) by Visitor
+		expect after is RawError(404, _, _)
+		expect Fetch.send called 6 times
+	}
+
+	case "removing a team is the owner's, and an unknown team or id is a 404: nothing changes" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns answer(500, "{}")
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let byMember <- account.DELETE(
+			"/_/account/orgs/:org/teams/:id",
+			"acme",
+			"77",
+			bobH
+		) by Visitor
+		expect byMember is RawError(403, body, _) && errorOf(body) == "forbidden"
+		let byStranger <- account.DELETE(
+			"/_/account/orgs/:org/teams/:id",
+			"acme",
+			"77",
+			zedH
+		) by Visitor
+		expect byStranger is RawError(403, body, _) && errorOf(body) == "forbidden"
+		let unknown <- account.DELETE(
+			"/_/account/orgs/:org/teams/:id",
+			"acme",
+			"78",
+			annH
+		) by Visitor
+		expect unknown is RawError(404, body, _) && errorOf(body) == "not_found"
+		let bad <- account.DELETE("/_/account/orgs/:org/teams/:id", "acme", "core", annH) by Visitor
+		expect bad is RawError(404, body, _) && errorOf(body) == "not_found"
+		let signedOut <- account.DELETE(
+			"/_/account/orgs/:org/teams/:id",
+			"acme",
+			"77",
+			RequestHeaders.of([])
+		) by Visitor
+		expect signedOut is RawError(401, _, _)
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.teams == [core()]
+		expect Fetch.send called 0 times
+	}
+
+	case "removing one of two teams ends only the tokens minted through it" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns answer(500, "{}")
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let _ <- Organisation("acme").addTeam(Person(ann()), TeamSource {
+			id: 78,
+			orgId: 5001,
+			slug: "docs",
+		})
+		let m1 <- Accounts.mintViaTeam(zed(), "acme", ["publish"], 30.days, "via core", 77)
+		let m2 <- Accounts.mintViaTeam(yan(), "acme", ["publish"], 30.days, "via docs", 78)
+		let t1 = match m1 {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let t2 = match m2 {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let removed <- account.DELETE(
+			"/_/account/orgs/:org/teams/:id",
+			"acme",
+			"77",
+			annH
+		) by Visitor
+		expect removed is Ok(_)
+		let l1 <- Organisation("acme").status(Some(t1))
+		let l2 <- Organisation("acme").status(Some(t2))
+		expect l1.listed == false && l2.listed
+	}
+
+	case "a team member revokes what they minted, even after leaving the team; no one else's, and a stranger's revoke is refused" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns answer(500, "{}")
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let mz <- Accounts.mintViaTeam(zed(), "acme", ["publish"], 30.days, "zed's", 77)
+		let my <- Accounts.mintViaTeam(yan(), "acme", ["publish"], 30.days, "yan's", 77)
+		let tz = match mz {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let ty = match my {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let theirs <- account.DELETE("/_/account/orgs/:org/tokens/:id", "acme", ty, zedH) by Visitor
+		expect theirs is RawError(404, _, _)
+		let l1 <- Organisation("acme").status(Some(ty))
+		expect l1.listed
+		let own <- account.DELETE("/_/account/orgs/:org/tokens/:id", "acme", tz, zedH) by Visitor
+		expect own is Ok(a) && a.ok
+		let now <- Clock.now()
+		let g <- PublishToken(tz).check("acme", "publish", now)
+		expect g == Revoked
+		let l2 <- Organisation("acme").status(Some(tz))
+		expect l2.listed == false
+		let stranger <- account.DELETE(
+			"/_/account/orgs/:org/tokens/:id",
+			"acme",
+			ty,
+			RequestHeaders.of(["Authorization: Bearer ".concat(zedIn.token)])
+		) by Visitor
+		expect stranger is RawError(404, _, _)
+		let l3 <- Organisation("acme").status(Some(ty))
+		expect l3.listed
+		expect Fetch.send called 0 times
+	}
+
+	case "the sweep ends the tokens of a person who left the team, and nobody else's: members', owner's and those still in the team" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [who(5001, "acme"), who(7, "ann"), installed(9001, 5001, "acme"), minted(), member("admin", "active", 5001, 7), minted(), who(5001, "acme"), team(77, "core", 5001), who(9, "zed"), member("member", "active", 5001, 9), notFound(), who(10, "yan"), member("member", "active", 5001, 10), inTeam("member", "active")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let mz <- Accounts.mintViaTeam(zed(), "acme", ["publish"], 30.days, "zed's", 77)
+		let my <- Accounts.mintViaTeam(yan(), "acme", ["publish"], 30.days, "yan's", 77)
+		let mb <- Accounts.mint(Person(bob()), "acme", ["publish"], 30.days, "bob's", None)
+		let ma <- Accounts.mint(Person(ann()), "acme", ["publish"], 30.days, "ann's", None)
+		let tz = match mz {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let ty = match my {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let tb = match mb {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let ta = match ma {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let at <- Clock.now()
+		let swept <- Lifecycle.sweep(at.toEpochMillis())
+		expect swept == Swept {
+			idle: false,
+			examined: 1,
+			checked: 1,
+			failed: 0,
+			deferred: 0,
+			ended: 1,
+		}
+		expect Fetch.send called 14 times
+		let lz <- Organisation("acme").status(Some(tz))
+		let ly <- Organisation("acme").status(Some(ty))
+		let lb <- Organisation("acme").status(Some(tb))
+		let la <- Organisation("acme").status(Some(ta))
+		expect lz.listed == false && ly.listed && lb.listed && la.listed
+		let gz <- PublishToken(tz).check("acme", "publish", at)
+		let gy <- PublishToken(ty).check("acme", "publish", at)
+		expect gz == Revoked
+		expect gy is Allowed(_)
+		// The pass is over: a second tick at once has nothing due, and asks nothing.
+		let again <- Lifecycle.sweep(at.toEpochMillis())
+		expect again.idle
+		expect Fetch.send called 14 times
+	}
+
+	case "the sweep changes nothing when GitHub fails at the teams (the installation token fails): their token stays, nothing is guessed" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [who(5001, "acme"), who(7, "ann"), installed(9001, 5001, "acme"), minted(), member("admin", "active", 5001, 7), answer(500, "{}")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let mz <- Accounts.mintViaTeam(zed(), "acme", ["publish"], 30.days, "zed's", 77)
+		let tz = match mz {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let at <- Clock.now()
+		let swept <- Lifecycle.sweep(at.toEpochMillis())
+		expect swept.ended == 0 && swept.failed == 0
+		expect Fetch.send called 6 times
+		let lz <- Organisation("acme").status(Some(tz))
+		expect lz.listed
+		let gz <- PublishToken(tz).check("acme", "publish", at)
+		expect gz is Allowed(_)
+	}
+
+	case "the sweep changes nothing when GitHub fails at the teams (the organisation's login can't be had): their token stays, nothing is guessed" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [who(5001, "acme"), who(7, "ann"), installed(9001, 5001, "acme"), minted(), member("admin", "active", 5001, 7), minted(), answer(500, "{}")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let mz <- Accounts.mintViaTeam(zed(), "acme", ["publish"], 30.days, "zed's", 77)
+		let tz = match mz {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let at <- Clock.now()
+		let swept <- Lifecycle.sweep(at.toEpochMillis())
+		expect swept.ended == 0 && swept.failed == 0
+		expect Fetch.send called 7 times
+		let lz <- Organisation("acme").status(Some(tz))
+		expect lz.listed
+		let gz <- PublishToken(tz).check("acme", "publish", at)
+		expect gz is Allowed(_)
+	}
+
+	case "the sweep changes nothing when GitHub fails at the teams (the team lookup fails): their token stays, nothing is guessed" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [who(5001, "acme"), who(7, "ann"), installed(9001, 5001, "acme"), minted(), member("admin", "active", 5001, 7), minted(), who(5001, "acme"), answer(500, "{}")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let mz <- Accounts.mintViaTeam(zed(), "acme", ["publish"], 30.days, "zed's", 77)
+		let tz = match mz {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let at <- Clock.now()
+		let swept <- Lifecycle.sweep(at.toEpochMillis())
+		expect swept.ended == 0 && swept.failed == 0
+		expect Fetch.send called 8 times
+		let lz <- Organisation("acme").status(Some(tz))
+		expect lz.listed
+		let gz <- PublishToken(tz).check("acme", "publish", at)
+		expect gz is Allowed(_)
+	}
+
+	case "the sweep changes nothing when GitHub fails at the teams (the team lookup is refused (403)): their token stays, nothing is guessed" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [who(5001, "acme"), who(7, "ann"), installed(9001, 5001, "acme"), minted(), member("admin", "active", 5001, 7), minted(), who(5001, "acme"), answer(403, "{}")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let mz <- Accounts.mintViaTeam(zed(), "acme", ["publish"], 30.days, "zed's", 77)
+		let tz = match mz {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let at <- Clock.now()
+		let swept <- Lifecycle.sweep(at.toEpochMillis())
+		expect swept.ended == 0 && swept.failed == 0
+		expect Fetch.send called 8 times
+		let lz <- Organisation("acme").status(Some(tz))
+		expect lz.listed
+		let gz <- PublishToken(tz).check("acme", "publish", at)
+		expect gz is Allowed(_)
+	}
+
+	case "the sweep changes nothing when GitHub fails at the teams (the person's account can't be looked up): their token stays, nothing is guessed" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [who(5001, "acme"), who(7, "ann"), installed(9001, 5001, "acme"), minted(), member("admin", "active", 5001, 7), minted(), who(5001, "acme"), team(77, "core", 5001), answer(500, "{}")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let mz <- Accounts.mintViaTeam(zed(), "acme", ["publish"], 30.days, "zed's", 77)
+		let tz = match mz {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let at <- Clock.now()
+		let swept <- Lifecycle.sweep(at.toEpochMillis())
+		expect swept.ended == 0 && swept.failed == 0
+		expect Fetch.send called 9 times
+		let lz <- Organisation("acme").status(Some(tz))
+		expect lz.listed
+		let gz <- PublishToken(tz).check("acme", "publish", at)
+		expect gz is Allowed(_)
+	}
+
+	case "the sweep changes nothing when GitHub fails at the teams (the membership lookup fails): their token stays, nothing is guessed" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [who(5001, "acme"), who(7, "ann"), installed(9001, 5001, "acme"), minted(), member("admin", "active", 5001, 7), minted(), who(5001, "acme"), team(77, "core", 5001), who(9, "zed"), answer(500, "{}")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let mz <- Accounts.mintViaTeam(zed(), "acme", ["publish"], 30.days, "zed's", 77)
+		let tz = match mz {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let at <- Clock.now()
+		let swept <- Lifecycle.sweep(at.toEpochMillis())
+		expect swept.ended == 0 && swept.failed == 0
+		expect Fetch.send called 10 times
+		let lz <- Organisation("acme").status(Some(tz))
+		expect lz.listed
+		let gz <- PublishToken(tz).check("acme", "publish", at)
+		expect gz is Allowed(_)
+	}
+
+	case "the sweep changes nothing when GitHub fails at the teams (the membership names another person): their token stays, nothing is guessed" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [who(5001, "acme"), who(7, "ann"), installed(9001, 5001, "acme"), minted(), member("admin", "active", 5001, 7), minted(), who(5001, "acme"), team(77, "core", 5001), who(9, "zed"), member("member", "active", 5001, 99)]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let mz <- Accounts.mintViaTeam(zed(), "acme", ["publish"], 30.days, "zed's", 77)
+		let tz = match mz {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let at <- Clock.now()
+		let swept <- Lifecycle.sweep(at.toEpochMillis())
+		expect swept.ended == 0 && swept.failed == 0
+		expect Fetch.send called 10 times
+		let lz <- Organisation("acme").status(Some(tz))
+		expect lz.listed
+		let gz <- PublishToken(tz).check("acme", "publish", at)
+		expect gz is Allowed(_)
+	}
+
+	case "the sweep changes nothing when GitHub fails at the teams (the team membership lookup fails (500)): their token stays, nothing is guessed" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [who(5001, "acme"), who(7, "ann"), installed(9001, 5001, "acme"), minted(), member("admin", "active", 5001, 7), minted(), who(5001, "acme"), team(77, "core", 5001), who(9, "zed"), member("member", "active", 5001, 9), answer(500, "{}")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let mz <- Accounts.mintViaTeam(zed(), "acme", ["publish"], 30.days, "zed's", 77)
+		let tz = match mz {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let at <- Clock.now()
+		let swept <- Lifecycle.sweep(at.toEpochMillis())
+		expect swept.ended == 0 && swept.failed == 0
+		expect Fetch.send called 11 times
+		let lz <- Organisation("acme").status(Some(tz))
+		expect lz.listed
+		let gz <- PublishToken(tz).check("acme", "publish", at)
+		expect gz is Allowed(_)
+	}
+
+	case "the sweep changes nothing when GitHub fails at the teams (the team membership lookup is rate limited (429)): their token stays, nothing is guessed" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [who(5001, "acme"), who(7, "ann"), installed(9001, 5001, "acme"), minted(), member("admin", "active", 5001, 7), minted(), who(5001, "acme"), team(77, "core", 5001), who(9, "zed"), member("member", "active", 5001, 9), answer(429, "{}")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let mz <- Accounts.mintViaTeam(zed(), "acme", ["publish"], 30.days, "zed's", 77)
+		let tz = match mz {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let at <- Clock.now()
+		let swept <- Lifecycle.sweep(at.toEpochMillis())
+		expect swept.ended == 0 && swept.failed == 0
+		expect Fetch.send called 11 times
+		let lz <- Organisation("acme").status(Some(tz))
+		expect lz.listed
+		let gz <- PublishToken(tz).check("acme", "publish", at)
+		expect gz is Allowed(_)
+	}
+
+	case "the sweep changes nothing when GitHub fails at the teams (the team membership lookup is refused (403)): their token stays, nothing is guessed" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [who(5001, "acme"), who(7, "ann"), installed(9001, 5001, "acme"), minted(), member("admin", "active", 5001, 7), minted(), who(5001, "acme"), team(77, "core", 5001), who(9, "zed"), member("member", "active", 5001, 9), answer(403, "{}")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let mz <- Accounts.mintViaTeam(zed(), "acme", ["publish"], 30.days, "zed's", 77)
+		let tz = match mz {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let at <- Clock.now()
+		let swept <- Lifecycle.sweep(at.toEpochMillis())
+		expect swept.ended == 0 && swept.failed == 0
+		expect Fetch.send called 11 times
+		let lz <- Organisation("acme").status(Some(tz))
+		expect lz.listed
+		let gz <- PublishToken(tz).check("acme", "publish", at)
+		expect gz is Allowed(_)
+	}
+
+	case "the sweep changes nothing when GitHub fails at the teams (the team membership's answer can't be read): their token stays, nothing is guessed" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [who(5001, "acme"), who(7, "ann"), installed(9001, 5001, "acme"), minted(), member("admin", "active", 5001, 7), minted(), who(5001, "acme"), team(77, "core", 5001), who(9, "zed"), member("member", "active", 5001, 9), answer(200, "nope")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let mz <- Accounts.mintViaTeam(zed(), "acme", ["publish"], 30.days, "zed's", 77)
+		let tz = match mz {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let at <- Clock.now()
+		let swept <- Lifecycle.sweep(at.toEpochMillis())
+		expect swept.ended == 0 && swept.failed == 0
+		expect Fetch.send called 11 times
+		let lz <- Organisation("acme").status(Some(tz))
+		expect lz.listed
+		let gz <- PublishToken(tz).check("acme", "publish", at)
+		expect gz is Allowed(_)
+	}
+
+	case "the sweep asks about at most five people a tick in an organisation, and carries on from there; the pass ends when all are asked" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [who(5001, "acme"), who(7, "ann"), installed(9001, 5001, "acme"), minted(), member("admin", "active", 5001, 7), minted(), who(5001, "acme"), team(77, "core", 5001), who(11, "u11"), member("member", "active", 5001, 11), inTeam("member", "active"), who(12, "u12"), member("member", "active", 5001, 12), inTeam("member", "active"), who(13, "u13"), member("member", "active", 5001, 13), inTeam("member", "active"), who(14, "u14"), member("member", "active", 5001, 14), inTeam("member", "active"), who(15, "u15"), member("member", "active", 5001, 15), inTeam("member", "active"), who(5001, "acme"), who(7, "ann"), installed(9001, 5001, "acme"), minted(), member("admin", "active", 5001, 7), minted(), who(5001, "acme"), team(77, "core", 5001), who(16, "u16"), member("member", "active", 5001, 16), notFound()]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let m11 <- Accounts.mintViaTeam(
+			GitHubUser {
+				id: 11,
+				login: "u11",
+			},
+			"acme",
+			["publish"],
+			30.days,
+			"n",
+			77
+		)
+		let m12 <- Accounts.mintViaTeam(
+			GitHubUser {
+				id: 12,
+				login: "u12",
+			},
+			"acme",
+			["publish"],
+			30.days,
+			"n",
+			77
+		)
+		let m13 <- Accounts.mintViaTeam(
+			GitHubUser {
+				id: 13,
+				login: "u13",
+			},
+			"acme",
+			["publish"],
+			30.days,
+			"n",
+			77
+		)
+		let m14 <- Accounts.mintViaTeam(
+			GitHubUser {
+				id: 14,
+				login: "u14",
+			},
+			"acme",
+			["publish"],
+			30.days,
+			"n",
+			77
+		)
+		let m15 <- Accounts.mintViaTeam(
+			GitHubUser {
+				id: 15,
+				login: "u15",
+			},
+			"acme",
+			["publish"],
+			30.days,
+			"n",
+			77
+		)
+		let m16 <- Accounts.mintViaTeam(
+			GitHubUser {
+				id: 16,
+				login: "u16",
+			},
+			"acme",
+			["publish"],
+			30.days,
+			"n",
+			77
+		)
+		let at <- Clock.now()
+		let first <- Lifecycle.sweep(at.toEpochMillis())
+		expect first.examined == 1 && first.ended == 0
+		expect Fetch.send called 23 times
+		let held <- BindingSweep(BindingSweepKey).position()
+		expect held.running && held.offset == 0
+		let second <- Lifecycle.sweep(at.toEpochMillis())
+		expect second.examined == 1 && second.ended == 1
+		expect Fetch.send called 34 times
+		let done <- BindingSweep(BindingSweepKey).position()
+		expect done.running == false
+		let last = match m16 {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let first5 = match m11 {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let l16 <- Organisation("acme").status(Some(last))
+		let l11 <- Organisation("acme").status(Some(first5))
+		expect l16.listed == false && l11.listed
+	}
+
+	case "the sweep spends only the shared budget: when it runs out part way, the person it reached is asked, the rest wait, and the pass stays on the organisation" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub CheckLimit.allowShared(_) returns each [true, true, true, false, false, false, false]
+		stub Fetch.send(_) returns each [who(5001, "acme"), who(7, "ann"), installed(9001, 5001, "acme"), minted(), member("admin", "active", 5001, 7), minted(), who(5001, "acme"), team(77, "core", 5001), who(9, "zed"), member("member", "active", 5001, 9), notFound()]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let mz <- Accounts.mintViaTeam(zed(), "acme", ["publish"], 30.days, "zed's", 77)
+		let my <- Accounts.mintViaTeam(yan(), "acme", ["publish"], 30.days, "yan's", 77)
+		let mb <- Accounts.mint(Person(bob()), "acme", ["publish"], 30.days, "bob's", None)
+		let ma <- Accounts.mint(Person(ann()), "acme", ["publish"], 30.days, "ann's", None)
+		let tz = match mz {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let ty = match my {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let tb = match mb {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let ta = match ma {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let at <- Clock.now()
+		let swept <- Lifecycle.sweep(at.toEpochMillis())
+		expect swept.ended == 1
+		expect Fetch.send called 11 times
+		let lz <- Organisation("acme").status(Some(tz))
+		let ly <- Organisation("acme").status(Some(ty))
+		expect lz.listed == false && ly.listed
+		let held <- BindingSweep(BindingSweepKey).position()
+		expect held.running && held.offset == 0
+	}
+
+	case "a person who is also a member isn't asked about, and the sweep asks nothing of the team when no one minted through it" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [who(5001, "acme"), who(7, "ann"), installed(9001, 5001, "acme"), minted(), member("admin", "active", 5001, 7), who(5001, "acme"), who(7, "ann"), installed(9001, 5001, "acme"), minted(), member("admin", "active", 5001, 7)]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let mz <- Accounts.mintViaTeam(zed(), "acme", ["publish"], 30.days, "zed's", 77)
+		let my <- Accounts.mintViaTeam(yan(), "acme", ["publish"], 30.days, "yan's", 77)
+		let mb <- Accounts.mint(Person(bob()), "acme", ["publish"], 30.days, "bob's", None)
+		let ma <- Accounts.mint(Person(ann()), "acme", ["publish"], 30.days, "ann's", None)
+		let tz = match mz {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let ty = match my {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let tb = match mb {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let ta = match ma {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let _ <- Organisation("acme").addMember(Person(ann()), zed())
+		let _ <- Organisation("acme").addMember(Person(ann()), yan())
+		let at <- Clock.now()
+		let swept <- Lifecycle.sweep(at.toEpochMillis())
+		expect swept.ended == 0 && swept.checked == 1
+		expect Fetch.send called 5 times
+		let lz <- Organisation("acme").status(Some(tz))
+		expect lz.listed
+	}
+
+	case "a team that GitHub no longer has ends the tokens minted through it at the next sweep: a deleted team has no members" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [who(5001, "acme"), who(7, "ann"), installed(9001, 5001, "acme"), minted(), member("admin", "active", 5001, 7), minted(), who(5001, "acme"), notFound(), listing([5], ["other"])]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let mz <- Accounts.mintViaTeam(zed(), "acme", ["publish"], 30.days, "zed's", 77)
+		let tz = match mz {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let at <- Clock.now()
+		let swept <- Lifecycle.sweep(at.toEpochMillis())
+		expect swept.ended == 1
+		let lz <- Organisation("acme").status(Some(tz))
+		expect lz.listed == false
+	}
+
+	case "a renamed team is followed in the sweep too: the person is asked about under the new slug, and the new slug is kept" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [who(5001, "acme"), who(7, "ann"), installed(9001, 5001, "acme"), minted(), member("admin", "active", 5001, 7), minted(), who(5001, "acme"), notFound(), listing([77], ["platform"]), who(9, "zed"), member("member", "active", 5001, 9), inTeam("member", "active")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let mz <- Accounts.mintViaTeam(zed(), "acme", ["publish"], 30.days, "zed's", 77)
+		let tz = match mz {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let at <- Clock.now()
+		let swept <- Lifecycle.sweep(at.toEpochMillis())
+		expect swept.ended == 0
+		let lz <- Organisation("acme").status(Some(tz))
+		expect lz.listed
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.teams == [TeamSource { id: 77, orgId: 5001, slug: "platform" }]
+	}
+
+	case "with the App missing the sweep asks nothing of the teams, and ends no team-minted token" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [who(5001, "acme"), who(7, "ann"), notFound()]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let mz <- Accounts.mintViaTeam(zed(), "acme", ["publish"], 30.days, "zed's", 77)
+		let tz = match mz {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let at <- Clock.now()
+		let swept <- Lifecycle.sweep(at.toEpochMillis())
+		expect swept.ended == 0
+		let lz <- Organisation("acme").status(Some(tz))
+		expect lz.listed
+	}
+
+	case "a cursor left by a pass that ended early starts over: the next pass asks about everyone again, the first minters included" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [who(5001, "acme"), who(7, "ann"), installed(9001, 5001, "acme"), minted(), member("admin", "active", 5001, 7), minted(), who(5001, "acme"), team(77, "core", 5001), who(11, "u11"), member("member", "active", 5001, 11), inTeam("member", "active"), who(12, "u12"), member("member", "active", 5001, 12), inTeam("member", "active"), who(13, "u13"), member("member", "active", 5001, 13), inTeam("member", "active"), who(14, "u14"), member("member", "active", 5001, 14), inTeam("member", "active"), who(15, "u15"), member("member", "active", 5001, 15), inTeam("member", "active"), who(5001, "acme"), who(7, "ann"), installed(9001, 5001, "acme"), minted(), member("admin", "active", 5001, 7), who(5001, "acme"), who(7, "ann"), installed(9001, 5001, "acme"), minted(), member("admin", "active", 5001, 7), minted(), who(5001, "acme"), team(77, "core", 5001), who(11, "u11"), member("member", "active", 5001, 11), notFound(), who(12, "u12"), member("member", "active", 5001, 12), inTeam("member", "active"), who(13, "u13"), member("member", "active", 5001, 13), inTeam("member", "active"), who(14, "u14"), member("member", "active", 5001, 14), inTeam("member", "active"), who(15, "u15"), member("member", "active", 5001, 15), inTeam("member", "active")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let m11 <- Accounts.mintViaTeam(
+			GitHubUser {
+				id: 11,
+				login: "u11",
+			},
+			"acme",
+			["publish"],
+			30.days,
+			"n",
+			77
+		)
+		let m12 <- Accounts.mintViaTeam(
+			GitHubUser {
+				id: 12,
+				login: "u12",
+			},
+			"acme",
+			["publish"],
+			30.days,
+			"n",
+			77
+		)
+		let m13 <- Accounts.mintViaTeam(
+			GitHubUser {
+				id: 13,
+				login: "u13",
+			},
+			"acme",
+			["publish"],
+			30.days,
+			"n",
+			77
+		)
+		let m14 <- Accounts.mintViaTeam(
+			GitHubUser {
+				id: 14,
+				login: "u14",
+			},
+			"acme",
+			["publish"],
+			30.days,
+			"n",
+			77
+		)
+		let m15 <- Accounts.mintViaTeam(
+			GitHubUser {
+				id: 15,
+				login: "u15",
+			},
+			"acme",
+			["publish"],
+			30.days,
+			"n",
+			77
+		)
+		let m16 <- Accounts.mintViaTeam(
+			GitHubUser {
+				id: 16,
+				login: "u16",
+			},
+			"acme",
+			["publish"],
+			30.days,
+			"n",
+			77
+		)
+		let at <- Clock.now()
+		let first <- Lifecycle.sweep(at.toEpochMillis())
+		expect first.ended == 0
+		let id16 = match m16 {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let id11 = match m11 {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		// The last minter's token goes before the next tick, so nothing is left after the cursor.
+		let _ <- Organisation("acme").forget(id16)
+		let second <- Lifecycle.sweep(at.toEpochMillis())
+		expect second.ended == 0
+		let over <- BindingSweep(BindingSweepKey).position()
+		expect over.running == false
+		advance Clock by 25.hours
+		let later <- Clock.now()
+		let third <- Lifecycle.sweep(later.toEpochMillis())
+		expect third.ended == 1
+		let l11 <- Organisation("acme").status(Some(id11))
+		expect l11.listed == false
+	}
+
+	case "an organisation whose team checks always fail does not stall the pass: the next organisation's departed minter is ended in the same pass" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [who(5001, "acme"), who(7, "ann"), installed(9001, 5001, "acme"), minted(), member("admin", "active", 5001, 7), minted(), who(5001, "acme"), answer(500, "{}"), who(5002, "beta"), who(7, "ann"), installed(9002, 5002, "beta"), minted(), member("admin", "active", 5002, 7), minted(), who(5002, "beta"), team(88, "t", 5002), who(9, "zed"), member("member", "active", 5002, 9), notFound()]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let _ <- NameBindings.reserve(5002, "beta")
+		let _ <- Organisation("beta").claim(
+			ann(),
+			false,
+			Some(bound(5002, "beta", 9002, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("beta")
+		let _ <- Organisation("beta").addTeam(Person(ann()), TeamSource {
+			id: 88,
+			orgId: 5002,
+			slug: "t",
+		})
+		let ma <- Accounts.mintViaTeam(zed(), "acme", ["publish"], 30.days, "acme's", 77)
+		let mb <- Accounts.mintViaTeam(zed(), "beta", ["publish"], 30.days, "beta's", 88)
+		let ta = match ma {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let tb = match mb {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let at <- Clock.now()
+		let swept <- Lifecycle.sweep(at.toEpochMillis())
+		expect swept.examined == 2 && swept.ended == 1 && swept.deferred == 0
+		let la <- Organisation("acme").status(Some(ta))
+		let lb <- Organisation("beta").status(Some(tb))
+		expect la.listed && lb.listed == false
+		let over <- BindingSweep(BindingSweepKey).position()
+		expect over.running == false
+	}
+
+	case "looking for a renamed team spends the shared budget for every page: with it spent the check refuses (502), never falling back to the slug" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub CheckLimit.allowShared(_) returns false
+		stub Fetch.send(_) returns each [minted(), who(5001, "acme"), notFound()]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let r <- account.POST("/_/account/orgs/:org/tokens", "acme", mintBody(), zedH) by Visitor
+		expect r is RawError(502, body, _) && errorOf(body) == "github"
+		expect Fetch.send called 3 times
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.tokens == []
+	}
+
+	case "an export carries the teams and a restore brings them back; an export from before teams decodes with none" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns answer(500, "{}")
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let snapshot <- Organisation("acme").snapshot()
+		expect snapshot.teams == [core()]
+		let restored <- Organisation("copy").restore(snapshot)
+		expect restored == RestoredNow
+		let copy <- Organisation("copy").snapshot()
+		expect copy.teams == [core()]
+		let again <- Organisation("copy").restore(snapshot)
+		expect again == AlreadyRestored
+		let old = "{\"name\":\"acme\",\"owner\":{\"id\":1,\"login\":\"ann\"},\"members\":[{\"id\":1,\"login\":\"ann\"}],\"blocked\":false,\"trusted\":[]}"
+		let decoded = Json.decode[OrgExport](old)
+		expect decoded is Ok(s) && s.teams == []
+	}
+
+	case "a token stored before teams decodes with no team" {
+		let old = "{\"id\":\"abc\",\"can\":[\"publish\"],\"expiresAt\":5,\"note\":\"n\",\"mintedBy\":3}"
+		let decoded = Json.decode[TokenInfo](old)
+		expect decoded is Ok(t) && t.team == None && t.mintedBy == 3
+	}
+}

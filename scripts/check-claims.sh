@@ -46,6 +46,14 @@
 #   9. The bounds (slice S4): the twenty-name limit (`429 claim_limit` before
 #      GitHub is asked), raised only by an operator, and the list of 100 with
 #      `truncated`.
+#  10. Teams (slice S5): an owner names GitHub teams (refused for a member, a
+#      team of another organisation, GitHub failing, the App gone, an unbound
+#      name, a fourth team); a team member mints, checked live by ids with no
+#      membership added, and a person who left the team, is pending or is not in
+#      the organisation can't; GitHub failing at each call refuses the mint and
+#      mints nothing; a renamed team is followed by its id; the sweep ends the
+#      tokens of a person who left their team, or whose team was deleted, and no
+#      one else's; removing a team ends the tokens it minted.
 #
 #   BYNK=<path to bynk> scripts/check-claims.sh
 #
@@ -559,6 +567,127 @@ read -r f_state f_login f_id f_verified <<<"$(gh_view lapse-f "$f_owner")"
 [[ "$f_state" == current ]] || fail "lapse-f starts as $f_state"
 works lapse-a "$a_owner_tok"; works lapse-a "$a_member_tok"; works lapse-b "$b_tok"; works lapse-d "$d_tok"; works lapse-e "$e_tok"
 
+# lapse-t (slice S5, teams): its owner names GitHub teams; people in them mint
+# without being members, checked live by ids; GitHub failing refuses the mint;
+# a renamed team is followed by its id. Before the pass one person leaves a team
+# and another's team is deleted: the pass ends exactly their tokens.
+token_count() { python3 -c 'import json,sys; print(len(json.loads(sys.argv[1])["tokens"]))' "$(expect 200 GET "/_/account/orgs/$1" "$2")"; }
+team_ids() { python3 -c 'import json,sys; print(",".join(str(t["id"]) for t in sorted(json.loads(sys.argv[1])["teams"], key=lambda t: t["id"])))' "$(expect 200 GET "/_/account/orgs/$1" "$2")"; }
+team_slugs() { python3 -c 'import json,sys; print(",".join(t["slug"] for t in sorted(json.loads(sys.argv[1])["teams"], key=lambda t: t["id"])))' "$(expect 200 GET "/_/account/orgs/$1" "$2")"; }
+member_count() { python3 -c 'import json,sys; print(len(json.loads(sys.argv[1])["members"]))' "$(expect 200 GET "/_/account/orgs/$1" "$2")"; }
+in_team() { # in_team <org id> <team id> [role] [state]: a fresh person, in the organisation and the team: `P_*`
+  person
+  member "$1" "$P_ID" member
+  fake teammember "{\"team\":$2,\"user\":$P_ID,\"role\":\"${3:-member}\",\"state\":\"${4:-active}\"}"
+}
+team_refused() { # team_refused <status> <code> <why>: a fresh member of the release team can't mint, and nothing is minted
+  local before got
+  in_team 5907 7701
+  before="$(token_count lapse-t "$t_owner")"
+  got="$(call POST /_/account/orgs/lapse-t/tokens "$P_TOKEN" '{"can":["publish"],"days":1,"note":"e2e"}')"
+  [[ "$(head -1 <<<"$got")" == "$1" && "$(field "$(tail -n +2 <<<"$got")" error)" == "$2" ]] || fail "a team member's mint with $3 wasn't $1 $2: $got"
+  [[ "$(token_count lapse-t "$t_owner")" == "$before" ]] || fail "a refused team mint ($3) minted a token"
+}
+org 5907 lapse-t 9907
+person; t_owner="$P_TOKEN"; t_owner_id="$P_ID"; member 5907 "$t_owner_id" admin
+expect 201 POST /_/account/orgs/lapse-t "$t_owner" '{"block":false}' >/dev/null
+read -r t_owner_tok _ < <(mint lapse-t "$t_owner")
+org 5908 elsewhere-co 9908
+fake team '{"id":7701,"org":5907,"slug":"release"}'
+fake team '{"id":7702,"org":5907,"slug":"docs"}'
+fake team '{"id":7703,"org":5907,"slug":"ops"}'
+fake team '{"id":7704,"org":5907,"slug":"extra"}'
+fake team '{"id":7801,"org":5908,"slug":"theirs"}'
+# Naming a team: refusals first, each changing nothing. The owner is held to ten
+# GitHub checks an hour, so the ones that are about GitHub, not the person, are an
+# operator's (who names as any owner would, and spends only the shared budget).
+in_team 5907 7701; t_stay="$P_TOKEN"; t_stay_id="$P_ID"; t_stay_login="$P_LOGIN"
+expect 401 PUT /_/account/orgs/lapse-t/teams/release - >/dev/null
+[[ "$(code_of "$(expect 403 PUT /_/account/orgs/lapse-t/teams/release "$t_stay")")" == forbidden ]] || fail "a team member named a team"
+[[ "$(code_of "$(expect 404 PUT /_/account/orgs/lapse-t/teams/theirs "$t_owner")")" == not_found ]] || fail "a team of another organisation was named"
+fake teambend '{"id":7701,"org":5908}'
+[[ "$(code_of "$(expect 409 PUT /_/account/orgs/lapse-t/teams/release "$operator")")" == github_changed ]] || fail "a team answering as another organisation's wasn't github_changed"
+fake teambend '{"id":7701,"org":null}'
+for status in 500 403 429; do
+  fake teamfault "{\"id\":7701,\"at\":\"team\",\"status\":$status}"
+  [[ "$(code_of "$(expect 502 PUT /_/account/orgs/lapse-t/teams/release "$operator")")" == github ]] || fail "naming with the team lookup answering $status wasn't 502 github"
+  fake teamfault '{"id":7701,"at":"team","status":null}'
+done
+fake orgfault '{"id":5907,"at":"token","status":500}'
+[[ "$(code_of "$(expect 502 PUT /_/account/orgs/lapse-t/teams/release "$operator")")" == github ]] || fail "naming with the installation token failing wasn't 502 github"
+fake orgfault '{"id":5907,"at":"token","status":null}'
+fake orgfault '{"id":5907,"at":"account","status":500}'
+[[ "$(code_of "$(expect 502 PUT /_/account/orgs/lapse-t/teams/release "$operator")")" == github ]] || fail "naming with the organisation's account failing wasn't 502 github"
+fake orgfault '{"id":5907,"at":"account","status":null}'
+org 5907 lapse-t null
+[[ "$(code_of "$(expect 409 PUT /_/account/orgs/lapse-t/teams/release "$operator")")" == app_not_installed ]] || fail "naming with the App uninstalled wasn't app_not_installed"
+org 5907 lapse-t 9907
+person; expect 201 POST /_/account/orgs/lapse-u "$operator" "{\"block\":false,\"owner\":\"$P_LOGIN\"}" >/dev/null
+[[ "$(code_of "$(expect 409 PUT /_/account/orgs/lapse-u/teams/release "$P_TOKEN")")" == not_bound ]] || fail "an unbound organisation named a team"
+[[ -z "$(team_ids lapse-t "$t_owner")" ]] || fail "a refused naming left a team: $(team_ids lapse-t "$t_owner")"
+# Named: resolved to its id and organisation's, kept by them; again changes nothing; at most three.
+named="$(expect 200 PUT /_/account/orgs/lapse-t/teams/release "$t_owner")"
+[[ "$(field "$named" id)" == 7701 && "$(field "$named" slug)" == release ]] || fail "naming the release team answered wrongly: $named"
+expect 200 PUT /_/account/orgs/lapse-t/teams/release "$t_owner" >/dev/null
+expect 200 PUT /_/account/orgs/lapse-t/teams/docs "$t_owner" >/dev/null
+expect 200 PUT /_/account/orgs/lapse-t/teams/ops "$t_owner" >/dev/null
+[[ "$(code_of "$(expect 409 PUT /_/account/orgs/lapse-t/teams/extra "$t_owner")")" == teams_full ]] || fail "a fourth team wasn't teams_full"
+[[ "$(team_ids lapse-t "$t_owner")" == 7701,7702,7703 ]] || fail "lapse-t's teams are $(team_ids lapse-t "$t_owner")"
+# A team member mints, checked live; no one is added, and the person's list is empty.
+fake seenreset '{}'
+read -r t_stay_tok _ < <(mint lapse-t "$t_stay")
+python3 - "$(seen)" "$t_stay_login" <<'PY' || fail "a team member's mint wasn't checked live, by ids: $(seen)"
+import json, sys
+s = json.loads(sys.argv[1])
+calls = [tuple(c) for c in s["calls"]]
+assert ("teammembership", "lapse-t", "release", sys.argv[2]) in calls, calls
+assert any(c[0] == "membership" and c[1] == "5907" for c in calls), calls
+assert any(c[0] == "token" for c in calls), calls
+PY
+works lapse-t "$t_stay_tok"
+[[ "$(member_count lapse-t "$t_owner")" == 1 ]] || fail "a team member became a member of lapse-t"
+[[ -z "$(listing "$t_stay")" ]] || fail "a team member's list isn't empty: $(listing "$t_stay")"
+in_team 5907 7701 maintainer; read -r t_max_tok _ < <(mint lapse-t "$P_TOKEN")
+in_team 5907 7701; t_leaver="$P_TOKEN"; t_leaver_id="$P_ID"; read -r t_leaver_tok _ < <(mint lapse-t "$t_leaver")
+in_team 5907 7702; read -r t_docs_tok _ < <(mint lapse-t "$P_TOKEN")
+in_team 5907 7703; t_ops="$P_TOKEN"; read -r t_ops_tok _ < <(mint lapse-t "$t_ops")
+works lapse-t "$t_max_tok"; works lapse-t "$t_leaver_tok"; works lapse-t "$t_docs_tok"; works lapse-t "$t_ops_tok"
+# A person who is not in the team, or whose membership is pending, can't, and
+# neither can someone outside the organisation: all the same refusal as a stranger's.
+person; member 5907 "$P_ID" member
+[[ "$(code_of "$(expect 404 POST /_/account/orgs/lapse-t/tokens "$P_TOKEN" '{"can":["publish"],"days":1,"note":"x"}')")" == not_found ]] || fail "an organisation member outside the teams minted"
+in_team 5907 7701 member pending
+[[ "$(code_of "$(expect 404 POST /_/account/orgs/lapse-t/tokens "$P_TOKEN" '{"can":["publish"],"days":1,"note":"x"}')")" == not_found ]] || fail "a pending team member minted"
+person; fake teammember "{\"team\":7701,\"user\":$P_ID}"
+[[ "$(code_of "$(expect 404 POST /_/account/orgs/lapse-t/tokens "$P_TOKEN" '{"can":["publish"],"days":1,"note":"x"}')")" == not_found ]] || fail "a team member who isn't in the organisation minted"
+# GitHub failing refuses the mint, whatever fails, and mints nothing.
+for status in 500 403 429; do
+  fake teamfault "{\"id\":7701,\"at\":\"team\",\"status\":$status}"; team_refused 502 github "the team lookup answering $status"; fake teamfault '{"id":7701,"at":"team","status":null}'
+  fake teamfault "{\"id\":7701,\"at\":\"membership\",\"status\":$status}"; team_refused 502 github "the team membership answering $status"; fake teamfault '{"id":7701,"at":"membership","status":null}'
+done
+fake orgfault '{"id":5907,"at":"token","status":500}'; team_refused 502 github "the installation token failing"; fake orgfault '{"id":5907,"at":"token","status":null}'
+fake orgfault '{"id":5907,"at":"token","status":404}'; team_refused 409 app_not_installed "the installation gone"; fake orgfault '{"id":5907,"at":"token","status":null}'
+fake orgfault '{"id":5907,"at":"account","status":500}'; team_refused 502 github "the organisation's account failing"; fake orgfault '{"id":5907,"at":"account","status":null}'
+fake orgfault '{"id":5907,"at":"membership","status":403}'; team_refused 502 github "the organisation membership refused"; fake orgfault '{"id":5907,"at":"membership","status":null}'
+fake orgbend '{"id":5907,"membership_user":1}'; team_refused 409 github_changed "the membership answering about another person"; fake orgbend '{"id":5907}'
+fake orgbend '{"id":5907,"membership_org":1}'; team_refused 409 github_changed "the membership answering about another organisation"; fake orgbend '{"id":5907}'
+fake teambend '{"id":7701,"org":5908}'; team_refused 502 github "the team answering as another organisation's"; fake teambend '{"id":7701,"org":null}'
+# A renamed team is followed by its id: the next mint finds it through the list
+# and records the new slug; the old slug is a 404 on GitHub.
+fake teamrename '{"id":7701,"slug":"shipping"}'
+[[ "$(team_slugs lapse-t "$t_owner")" == release,docs,ops ]] || fail "the slugs before the rename are $(team_slugs lapse-t "$t_owner")"
+fake seenreset '{}'
+read -r t_stay_tok2 _ < <(mint lapse-t "$t_stay")
+works lapse-t "$t_stay_tok2"
+python3 - "$(seen)" "$t_stay_login" <<'PY' || fail "a renamed team wasn't followed by its id: $(seen)"
+import json, sys
+calls = [tuple(c) for c in json.loads(sys.argv[1])["calls"]]
+assert ("team", "lapse-t", "release") in calls and ("teams", "lapse-t", "1") in calls, calls
+assert ("teammembership", "lapse-t", "shipping", sys.argv[2]) in calls, calls
+PY
+[[ "$(team_slugs lapse-t "$t_owner")" == shipping,docs,ops ]] || fail "the renamed slug wasn't kept: $(team_slugs lapse-t "$t_owner")"
+echo "check-claims: an owner names a team (refused for a member, another organisation's team, GitHub failing, the App gone, an unbound name, a fourth); a team member mints, live and by ids, with no membership; GitHub failing refuses the mint; a renamed team is followed by its id"
+
 # GitHub changes behind the registry's back.
 fake member "{\"org\":5901,\"user\":$a_owner_id,\"remove\":true}"
 org 5902 lapse-b null
@@ -567,6 +696,8 @@ fake orgdrop '{"id":5904}'
 fake member "{\"org\":5905,\"user\":$e_id,\"remove\":true}"
 fake orgfault '{"id":5905,"at":"membership","status":403,"body":{"message":"Resource not accessible by integration"}}'
 fake rename "{\"id\":$g_id,\"login\":\"renamed-$g_id\"}"
+fake teammember "{\"team\":7701,\"user\":$t_leaver_id,\"remove\":true}"
+fake team '{"id":7702,"org":5907,"remove":true}'
 fake seenreset '{}'
 sleep 1
 
@@ -697,6 +828,27 @@ echo "check-claims: a sweep in which GitHub fails changes nothing: no lapse, no 
 [[ "$(gh_state lapse-f "$f_owner")" == current ]]; works lapse-f "$f_tok"
 [[ "$(gh_login "$g_login" "$g_token")" == "renamed-$g_id" ]] || fail "a renamed person's name isn't refreshed: $(gh_view "$g_login" "$g_token")"
 echo "check-claims: an untouched organisation stays current, and a person's own name shows their login now"
+
+# lapse-t: the pass asked about the people who minted through a team, and ended
+# the tokens of the one who left it and of the one whose team was deleted, and no
+# one else's; the owner's own token and the team members still in their teams stay.
+ended lapse-t "$t_leaver_tok"; ended lapse-t "$t_docs_tok"
+works lapse-t "$t_stay_tok"; works lapse-t "$t_stay_tok2"; works lapse-t "$t_max_tok"; works lapse-t "$t_ops_tok"; works lapse-t "$t_owner_tok"
+[[ "$(member_count lapse-t "$t_owner")" == 1 ]] || fail "the sweep changed lapse-t's members"
+[[ "$(code_of "$(expect 404 POST /_/account/orgs/lapse-t/tokens "$t_leaver" '{"can":["publish"],"days":1,"note":"x"}')")" == not_found ]] || fail "a person who left the team minted"
+echo "check-claims: the sweep ended the tokens of a person who left their team and of one whose team was deleted, and nobody else's"
+# Removing a team ends the tokens minted through it, as removing a member does.
+expect 200 DELETE /_/account/orgs/lapse-t/teams/7703 "$t_owner" >/dev/null
+ended lapse-t "$t_ops_tok"; works lapse-t "$t_stay_tok"; works lapse-t "$t_owner_tok"
+[[ "$(code_of "$(expect 404 POST /_/account/orgs/lapse-t/tokens "$t_ops" '{"can":["publish"],"days":1,"note":"x"}')")" == not_found ]] || fail "a member of a removed team minted"
+[[ "$(code_of "$(expect 403 DELETE /_/account/orgs/lapse-t/teams/7701 "$t_stay")")" == forbidden ]] || fail "a team member removed a team"
+[[ "$(code_of "$(expect 404 DELETE /_/account/orgs/lapse-t/teams/7703 "$t_owner")")" == not_found ]] || fail "a removed team was removed twice"
+[[ "$(team_ids lapse-t "$t_owner")" == 7701,7702 ]] || fail "lapse-t's teams are $(team_ids lapse-t "$t_owner")"
+# A team member revokes what they minted, and nothing of anyone else's.
+[[ "$(code_of "$(expect 404 DELETE "/_/account/orgs/lapse-t/tokens/$(python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest())' "$t_owner_tok")" "$t_stay")")" == not_found ]] || fail "a team member revoked the owner's token"
+expect 200 DELETE "/_/account/orgs/lapse-t/tokens/$(python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest())' "$t_stay_tok")" "$t_stay" >/dev/null
+ended lapse-t "$t_stay_tok"; works lapse-t "$t_stay_tok2"
+echo "check-claims: removing a team ends the tokens it minted; a team member revokes what they minted and no one else's"
 
 # The operator's routes: bearer only, an operator's act.
 person; ob_owner_login="$P_LOGIN"

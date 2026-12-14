@@ -109,6 +109,7 @@ What one organisation's turn in a tick did.
 type SweepStep =
 	| StepSkipped
 	| StepChecked(ended: Int)
+	| StepMoreTeams(ended: Int)
 	| StepFailed
 	| StepDeferred
 
@@ -430,7 +431,7 @@ capability Lifecycle {
 	fn sweep(now: Int) -> Effect[Swept]
 }
 
-provides Lifecycle = BindingLifecycle given Settling, BindingChecks, CheckLimit, ClaimBudget {
+provides Lifecycle = BindingLifecycle given Settling, BindingChecks, CheckLimit, ClaimBudget, Teams {
 	fn fresh(org: String, who: Principal, now: Int) -> Effect[Freshness] {
 		let due <- Organisation(org).checkDue(now, who)
 		match due {
@@ -565,7 +566,7 @@ provides Lifecycle = BindingLifecycle given Settling, BindingChecks, CheckLimit,
 									BindingFailed(_) => Effect.pure(StepFailed),
 									settled => {
 										let ended <- Settling.settle(n, owner.id, settled, now)
-										Effect.pure(StepChecked(ended))
+										teamsAfter(n, settled, ended, now)
 									},
 								}
 							}
@@ -574,7 +575,15 @@ provides Lifecycle = BindingLifecycle given Settling, BindingChecks, CheckLimit,
 					}
 				})
 				let deferred = steps.filter((s) => s == StepDeferred).length()
-				let consumed = batch.length() - deferred
+				// The pass moves past an organisation only once its team-minted tokens
+				// have all been asked about, so it goes no further than the first one
+				// that has more to do or was deferred; the ones after it are asked
+				// again next tick, which changes nothing they already settled.
+				let consumed = steps.takeWhile((s) => match s {
+					StepDeferred => false,
+					StepMoreTeams(_) => false,
+					_ => true,
+				}).length()
 				let _ <- if consumed > 0 || batch.length() == 0 {
 					BindingSweep(BindingSweepKey).advance(offset + consumed, names.length(), now)
 				} else {
@@ -585,17 +594,45 @@ provides Lifecycle = BindingLifecycle given Settling, BindingChecks, CheckLimit,
 					examined: batch.length(),
 					checked: steps.filter((s) => match s {
 						StepChecked(_) => true,
+						StepMoreTeams(_) => true,
 						_ => false,
 					}).length(),
 					failed: steps.filter((s) => s == StepFailed).length(),
 					deferred: deferred,
 					ended: steps.fold(0, (n, s) => match s {
 						StepChecked(e) => n + e,
+						StepMoreTeams(e) => n + e,
 						_ => n,
 					}),
 				})
 			},
 		}
+	}
+}
+
+---
+What one organisation's turn of the sweep comes to after its binding was
+checked and what the finding ended: when the binding is current, the tokens
+people minted through a team (design D6) are asked about too.
+---
+fn teamsAfter(org: String, found: BindingCheck, ended: Int, now: Int)
+	-> Effect[SweepStep]
+	given Teams
+{
+	match found {
+		BindingCurrent(_, _, _, _) => {
+			let teams <- Teams.sweep(org, now)
+			// GitHub failing at the teams is no reason to hold the pass: the cursor
+			// stays, and the next pass asks again.
+			Effect.pure(match teams {
+				TeamStepNone => StepChecked(ended),
+				TeamStepDone(more) => StepChecked(ended + more),
+				TeamStepMore(more) => StepMoreTeams(ended + more),
+				TeamStepHeld => StepMoreTeams(ended),
+				TeamStepFailed => StepChecked(ended),
+			})
+		},
+		_ => Effect.pure(StepChecked(ended)),
 	}
 }
 

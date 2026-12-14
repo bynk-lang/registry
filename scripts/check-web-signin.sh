@@ -32,8 +32,8 @@
 #      with a cookie, a status route answers as it does without one, and nothing
 #      changed.
 #   6b. The state-changing person routes (slice 3): claim, blocked, members,
-#      token mint and revoke, trusted-publisher register and delete, and `DELETE
-#      /_/account/sessions`. The Origin cases on each (an unlisted origin, a
+#      token mint and revoke, trusted-publisher register and delete, naming and
+#      removing a GitHub team (S5), and `DELETE /_/account/sessions`. The Origin cases on each (an unlisted origin, a
 #      sibling subdomain, `null`, neither header, fetch metadata none, another
 #      scheme or port): `401`, nothing changed; a listed origin and `same-origin`
 #      act as the person; a claim of another name is as the bearer's (`503
@@ -558,6 +558,8 @@ routes=(
   "DELETE /_/account/orgs/$org/tokens/$tok_id application/json {}"
   "POST /_/account/orgs/$org/trusted application/json {\"repository\":\"conformance-fixture/widgets\",\"workflow\":\".github/workflows/other.yml\",\"environment\":null,\"can\":[\"publish\"]}"
   "DELETE /_/account/orgs/$org/trusted/$pub_id application/json {}"
+  "PUT /_/account/orgs/$org/teams/core application/json {}"
+  "DELETE /_/account/orgs/$org/teams/77 application/json {}"
   "DELETE /_/account/sessions application/json {}"
 )
 # 10a. Origin: an unlisted origin, a sibling subdomain, `null`, neither header,
@@ -624,6 +626,11 @@ minted_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["in
 [[ "$(cookie_as listed POST "/_/account/orgs/$org/trusted" '{"repository":"conformance-fixture/widgets","workflow":".github/workflows/other.yml","environment":null,"can":["publish"]}')" == 201 ]] || fail "the cookie couldn't register a publisher: $(cat "$work/b")"
 reg_id="$(field "$(cat "$work/b")" id)"
 [[ "$(cookie_as same DELETE "/_/account/orgs/$org/trusted/$reg_id" '{}')" == 200 ]] || fail "the cookie couldn't remove a publisher: $(cat "$work/b")"
+# Teams (S5): the cookie acts as its person on the two team routes. The
+# organisation is unbound, so naming a team is `409 not_bound` and nothing is
+# asked of GitHub, and removing one that was never named is a 404.
+[[ "$(cookie_as listed PUT "/_/account/orgs/$org/teams/core" '{}')" == 409 && "$(field "$(cat "$work/b")" error)" == not_bound ]] || fail "the cookie's naming of a team answered otherwise: $(cat "$work/b")"
+[[ "$(cookie_as same DELETE "/_/account/orgs/$org/teams/77" '{}')" == 404 ]] || fail "the cookie's removal of a team answered otherwise: $(cat "$work/b")"
 [[ "$(org_state)" == "$before" ]] || fail "the cookie's own changes didn't undo: $(org_state) (was $before)"
 echo "check-web-signin: from a listed origin and from the same origin the cookie blocks, adds and removes a member, mints and revokes a token, registers and removes a publisher, as its person"
 

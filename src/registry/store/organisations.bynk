@@ -75,6 +75,20 @@ type GitHubView = {
 }
 
 ---
+A GitHub team an organisation takes members from (design 2026-12-13, D6), named
+by its owner. It is kept by GitHub's numeric ids: the team's `id` and its
+organisation's `orgId`, which every check compares with GitHub's answer. The
+`slug` is what the team was called when it was last asked about: GitHub can
+rename a team, so it is only a hint for the URL, and a check that finds the
+team under another slug records the new one (`teamRenamed`).
+---
+type TeamSource = {
+	id: Int,
+	orgId: Int,
+	slug: String,
+}
+
+---
 Who is acting on the account API: a signed-in person, or an operator token
 with the `operate` capability, which may act as any organisation's owner.
 ---
@@ -123,6 +137,7 @@ type Changed = enum {
 	OwnerStays,
 	OwnerLapsed,
 	AppRemoved,
+	NoSuchTeam,
 }
 
 ---
@@ -142,6 +157,12 @@ How long an uninstalled App may stay missing before the tokens the registry's
 owner minted end (design 2026-12-13, D9 and Q8: seven days).
 ---
 const AppGrace: Duration = 7.days
+
+---
+The most teams one organisation may name (design 2026-12-13, D6): a mint asks
+GitHub about each of them, and the sweep too, so the number is kept small.
+---
+const TeamLimit: Int = 3
 
 ---
 Whether a bound organisation is due a check at a moment: nothing to ask (unbound,
@@ -182,6 +203,63 @@ type Transferred =
 	| TransferPersonal
 
 ---
+Whether naming a team is possible for `who`, and for what (design 2026-12-13,
+D6): refused (not the owner, or management frozen), the organisation isn't
+bound to a GitHub organisation (unbound, or a personal name), its GitHub account
+is gone, or the binding to ask GitHub about.
+---
+type TeamTarget =
+	| TargetRefused(why: Changed)
+	| TargetUnbound
+	| TargetGone
+	| TargetFor(binding: Binding)
+
+---
+What naming a team did.
+---
+type TeamSet =
+	| TeamSaved
+	| TeamsFull
+	| TeamsNotBound
+	| TeamSetRefused(why: Changed)
+
+---
+What removing a team did: it is gone, with the ids of the tokens it minted
+(ended, their grants for the caller to revoke), or it was refused.
+---
+type TeamRemoved =
+	| TeamRemovedNow(ended: List[String])
+	| TeamRemoveRefused(why: Changed)
+
+---
+What a person who asks to mint needs of the teams: nothing (a member, an
+operator, or an organisation with no teams or no GitHub organisation to ask
+about: the mint goes as it always did), or GitHub to be asked about the
+organisation's teams.
+---
+type TeamAccess =
+	| AccessDirect
+	| AccessAsk(binding: Binding, teams: List[TeamSource])
+
+---
+A person who minted through a team, and the team: one question of the sweep.
+---
+type TeamPair = {
+	person: Int,
+	team: Int,
+}
+
+---
+What the sweep has to ask about an organisation's team-minted tokens: nothing,
+or the pairs of a bounded batch of minters (the ones after the cursor), the
+teams to ask about them, the largest minter id in the batch and whether more
+minters remain after it.
+---
+type TeamWork =
+	| WorkNone
+	| WorkFor(binding: Binding, teams: List[TeamSource], pairs: List[TeamPair], last: Int, more: Bool)
+
+---
 An organisation as its members see it.
 ---
 type OrgView = {
@@ -192,6 +270,7 @@ type OrgView = {
 	tokens: List[TokenInfo],
 	trusted: List[TrustedPublisher],
 	github: Option[GitHubView],
+	teams: List[TeamSource],
 }
 
 ---
@@ -229,6 +308,11 @@ type OrgExport = {
 	blocked: Bool,
 	trusted: List[TrustedPublisher],
 	github: Option[Binding],
+	---
+	The teams its members come from (design 2026-12-13, D6); an export from
+	before teams has none.
+	---
+	teams: List[TeamSource] = [],
 }
 
 ---
@@ -271,6 +355,17 @@ agent Organisation {
 	one succeeded): a failed check isn't repeated for `CheckBackoff`.
 	---
 	store failedAt: Cell[Option[Int]] = None
+	---
+	The GitHub teams whose members may mint publish tokens (design 2026-12-13, D6),
+	by team id. A team adds no entry to anyone's `Memberships`: its members are
+	asked of GitHub when they mint, never listed.
+	---
+	store teams: Map[Int, TeamSource]
+	---
+	Where the daily sweep has got to among this organisation's team-minted tokens:
+	the largest minter id it has checked in this pass, `0` for the start.
+	---
+	store teamCursor: Cell[Int] = 0
 
 	---
 	Version 2 kept each collection as one list in one record; each is now a
@@ -279,7 +374,17 @@ agent Organisation {
 	---
 	migrate from 2 (old: OrganisationV2) {
 		members := Map.of(old.members.map((m) => MapEntry { key: m.id, value: m }))
-		tokens := Map.of(old.tokens.map((t) => MapEntry { key: t.id, value: t }))
+		tokens := Map.of(old.tokens.map((t) => MapEntry {
+			key: t.id,
+			value: TokenInfo {
+				id: t.id,
+				can: t.can,
+				expiresAt: t.expiresAt,
+				note: t.note,
+				mintedBy: t.mintedBy,
+				team: None,
+			},
+		}))
 		trusted := Map.of(old.trusted.map((p) => MapEntry { key: p.id, value: p }))
 	}
 
@@ -315,6 +420,7 @@ agent Organisation {
 	on call snapshot() -> Effect[OrgExport] {
 		let ms <- members.values.collect()
 		let ts <- trusted.values.collect()
+		let tms <- teams.values.collect()
 		let bound = github
 		OrgExport {
 			name: self.name,
@@ -323,6 +429,7 @@ agent Organisation {
 			blocked: blocked,
 			trusted: ts,
 			github: bound,
+			teams: tms,
 		}
 	}
 
@@ -623,6 +730,190 @@ agent Organisation {
 	}
 
 	---
+	Whether `who` may name a team, and the binding GitHub is asked about
+	(design 2026-12-13, D6). Management rules apply as for any other: the owner
+	(or an operator), not frozen. Teams are members of a GitHub *organisation*, so
+	an unbound name and a personal one have none, and an account that is gone
+	can't be asked. Nothing is written.
+	---
+	on call teamTarget(who: Principal) -> Effect[TeamTarget] {
+		let Changed.Done = managerCheck(owner, github, ownerLapsed, who) else match {
+			refused => TargetRefused(refused),
+		}
+		match github {
+			None => TargetUnbound,
+			Some(b) => if b.kind != Org {
+				TargetUnbound
+			} else {
+				if b.account == Gone { TargetGone } else { TargetFor(b) }
+			},
+		}
+	}
+
+	---
+	Name a team, after GitHub has said it is one of this organisation's (the caller
+	has asked). The rules are checked again here, in the call that writes: the
+	owner and not frozen, bound to the GitHub organisation the team is in, and at
+	most `TeamLimit` teams. Naming a team again keeps it and records its slug.
+	---
+	on call addTeam(who: Principal, team: TeamSource) -> Effect[TeamSet] {
+		let Changed.Done = managerCheck(owner, github, ownerLapsed, who) else match {
+			refused => TeamSetRefused(refused),
+		}
+		let inOrg = match github {
+			Some(b) => b.kind == Org && b.account == Present && b.id == team.orgId,
+			None => false,
+		}
+		if !inOrg {
+			TeamsNotBound
+		} else {
+			let present <- teams.contains(team.id)
+			let listed <- teams.keys.collect()
+			if !present && listed.length() >= TeamLimit {
+				TeamsFull
+			} else {
+				let _ <- teams.put(team.id, team)
+				TeamSaved
+			}
+		}
+	}
+
+	---
+	Remove a team (owner only, not frozen). The tokens minted through it end as
+	`removeMember` ends a removed member's: unlisted here, which is what ends them,
+	their ids returned for the caller to revoke the grants.
+	---
+	on call removeTeam(who: Principal, id: Int) -> Effect[TeamRemoved] {
+		let Changed.Done = managerCheck(owner, github, ownerLapsed, who) else match {
+			refused => TeamRemoveRefused(refused),
+		}
+		let present <- teams.contains(id)
+		if !present {
+			TeamRemoveRefused(NoSuchTeam)
+		} else {
+			let _ <- teams.remove(id)
+			let theirs <- tokens.filter((t) => t.team == Some(id)).collect()
+			let _ <- theirs.traverse((t) => tokens.remove(t.id))
+			TeamRemovedNow(theirs.map((t) => t.id))
+		}
+	}
+
+	---
+	A check found the team `id` under the slug `slug` (GitHub renamed it): keep
+	that, so the next check finds it at once. Nothing else changes, and a team
+	that has been removed meanwhile is not brought back.
+	---
+	on call teamRenamed(id: Int, slug: String) -> Effect[()] {
+		let current <- teams.get(id)
+		match current {
+			Some(t) => {
+				let _ <- teams.put(id, TeamSource { ...t, slug: slug })
+				Effect.pure(())
+			},
+			None => Effect.pure(()),
+		}
+	}
+
+	---
+	What a person asking to mint needs of GitHub (design 2026-12-13, D6): nothing
+	for an operator, a member, an unclaimed name, an organisation not bound to a
+	GitHub organisation (or whose App is missing, which freezes the mint anyway), or
+	one with no teams; the teams to ask about otherwise. It writes nothing, and what
+	it says is checked again by `issue`.
+	---
+	on call teamAccess(who: Principal) -> Effect[TeamAccess] {
+		let isMember <- match who {
+			Person(u) => members.contains(u.id),
+			Operator => Effect.pure(true),
+		}
+		let current = owner
+		let ts <- teams.values.collect()
+		match github {
+			None => AccessDirect,
+			Some(b) => if isMember
+				|| current.isNone()
+				|| b.kind != Org
+				|| b.account == Gone
+				|| b.app == Missing
+				|| ts == [] {
+				AccessDirect
+			} else {
+				AccessAsk(b, ts.sortBy((t) => t.id))
+			},
+		}
+	}
+
+	---
+	What the sweep asks of GitHub about the tokens people minted through a team
+	(design 2026-12-13, D6 and D9): for a bound organisation with teams, the minters
+	(not members, whose tokens are theirs by right) after the cursor, at most
+	`batch` of them in id order, each paired with the teams they minted through; and
+	whether more remain. Tokens already lapsed are not asked about.
+	---
+	on call teamWork(now: Int, batch: Int) -> Effect[TeamWork] {
+		let ts <- teams.values.collect()
+		let cursor = teamCursor
+		let listed <- tokens.filter((t) => t.team.isSome() && t.expiresAt > now).collect()
+		let ms <- members.keys.collect()
+		let outside = listed.filter((t) => t.mintedBy > cursor && !ms.any((m) => m == t.mintedBy))
+		let people = outside.map((t) => t.mintedBy).distinct().sort()
+		let chosen = people.take(batch)
+		let pairs = outside.filter((t) => chosen.any((p) => p == t.mintedBy)).map((t) => TeamPair {
+			person: t.mintedBy,
+			team: t.team.getOrElse(0),
+		}).distinct().sortBy((p) => p.person * 1_000_000_000 + p.team)
+		let askable = match github {
+			Some(b) => b.kind == Org && b.account == Present && b.app == Installed && ts != [],
+			None => false,
+		}
+		match github {
+			Some(b) => if !askable || chosen == [] {
+				// Nothing to ask, or the pass over this organisation is over: the next
+				// pass starts again from the first minter.
+				teamCursor := 0
+				WorkNone
+			} else {
+				WorkFor(
+					b,
+					ts.sortBy((t) => t.id),
+					pairs,
+					chosen.lastOrElse(cursor),
+					people.length() > batch
+				)
+			},
+			None => WorkNone,
+		}
+	}
+
+	---
+	Move the team cursor: to `last` while more minters remain, back to the start
+	when the pass over this organisation's team-minted tokens is done.
+	---
+	on call teamProgress(last: Int, more: Bool) -> Effect[()] {
+		teamCursor := if more { last } else { 0 }
+		Effect.pure(())
+	}
+
+	---
+	The sweep found that `person` is no longer in the team `team` they minted
+	through: their tokens through it end, as a removed member's do (unlisted, the
+	ids returned for the grants to be revoked). A person who is a member by right
+	is left alone, and so is anything else's token.
+	---
+	on call endTeamTokens(person: Int, team: Int) -> Effect[List[String]] {
+		let isMember <- members.contains(person)
+		if isMember {
+			Effect.pure([])
+		} else {
+			let theirs <- tokens
+				.filter((t) => t.mintedBy == person && t.team == Some(team))
+				.collect()
+			let _ <- theirs.traverse((t) => tokens.remove(t.id))
+			Effect.pure(theirs.map((t) => t.id))
+		}
+	}
+
+	---
 	The trusted publishers listed, for adoption to check each one's repository.
 	---
 	on call trustedPublishers() -> Effect[List[TrustedPublisher]] {
@@ -675,6 +966,7 @@ agent Organisation {
 				github := state.github
 				let _ <- state.members.traverse((m) => members.put(m.id, m))
 				let _ <- state.trusted.traverse((p) => trusted.put(p.id, p))
+				let _ <- state.teams.traverse((t) => teams.put(t.id, t))
 				// Set either way, so a marker a lost organisation left behind is
 				// not believed.
 				let _ <- BlockMarkers.set(self.name, state.blocked)
@@ -756,7 +1048,17 @@ agent Organisation {
 			Person(u) => members.contains(u.id),
 			Operator => Effect.pure(false),
 		}
-		let Changed.Done = memberCheck(owner, isMember, who) else match {
+		// A person GitHub has just said is in the team the token records may mint
+		// without being a member, but only while that team is still one of the
+		// organisation's (the owner may have removed it since they were asked).
+		let viaTeam <- match info.team {
+			Some(t) => match who {
+				Person(_) => teams.contains(t),
+				Operator => Effect.pure(false),
+			},
+			None => Effect.pure(false),
+		}
+		let Changed.Done = memberCheck(owner, isMember || viaTeam, who) else match {
 			refused => refused,
 		}
 		let Changed.Done = frozenCheck(owner, github, ownerLapsed, who) else match {
@@ -782,10 +1084,16 @@ agent Organisation {
 			Person(u) => members.contains(u.id),
 			Operator => Effect.pure(false),
 		}
-		let Changed.Done = memberCheck(current, isMember, who) else match {
+		let listed <- tokens.get(id)
+		// A person may always revoke what they minted: it only reduces access, and
+		// a team member who has left the team is no member to be asked.
+		let minter = match who {
+			Person(u) => listed.map((t) => t.mintedBy == u.id).getOrElse(false),
+			Operator => false,
+		}
+		let Changed.Done = memberCheck(current, isMember || minter, who) else match {
 			refused => refused,
 		}
-		let listed <- tokens.get(id)
 		let Some(t) = listed else { NoSuchToken }
 		let lapsed = ownerLapsed
 		match who {
@@ -893,6 +1201,7 @@ agent Organisation {
 		let ms <- members.values.collect()
 		let ts <- tokens.values.collect()
 		let ps <- trusted.values.collect()
+		let tms <- teams.values.collect()
 		let bound = github
 		let lapsed = ownerLapsed
 		Some(OrgView {
@@ -903,6 +1212,7 @@ agent Organisation {
 			tokens: ts,
 			trusted: ps,
 			github: bound.map((b) => githubView(b, lapsed)),
+			teams: tms.sortBy((t) => t.id),
 		})
 	}
 
@@ -1103,13 +1413,24 @@ provides NameBindings = AgentNameBindings {
 }
 
 ---
+A `TokenInfo` as version 2 stored it: before teams, with no `team`.
+---
+type TokenInfoV2 = {
+	id: String,
+	can: List[String],
+	expiresAt: Int,
+	note: String,
+	mintedBy: Int,
+}
+
+---
 An `Organisation` as version 2 stored it, for its `migrate from 2` step.
 ---
 type OrganisationV2 = {
 	owner: Option[GitHubUser],
 	members: List[GitHubUser],
 	blocked: Bool,
-	tokens: List[TokenInfo],
+	tokens: List[TokenInfoV2],
 	trusted: List[TrustedPublisher],
 }
 

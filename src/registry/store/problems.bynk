@@ -326,6 +326,11 @@ fn refusedChange[T](c: Changed, org: String) -> HttpResult[T] {
 			),
 			"application/json"
 		),
+		NoSuchTeam => RawError(
+			NotFound,
+			problem("not_found", "`\(org)` has no such team"),
+			"application/json"
+		),
 		_ => noSuchOrg[T](org),
 	}
 }
@@ -376,6 +381,92 @@ fn claimLimitReached[T](limit: Int) -> HttpResult[T] {
 		problem(
 			"claim_limit",
 			"\(limit) owned names is the most one person may hold; the registry's operators can raise the limit"
+		),
+		"application/json"
+	)
+}
+
+---
+Teams are a GitHub organisation's: an unbound name, or a personal one, has none.
+---
+fn teamsNeedAnOrg[T](org: String) -> HttpResult[T] {
+	RawError(
+		Conflict,
+		problem(
+			"not_bound",
+			"`\(org)` isn't bound to a GitHub organisation: only an organisation's teams can be named"
+		),
+		"application/json"
+	)
+}
+
+---
+The GitHub account the name is bound to no longer exists: nothing to ask about.
+---
+fn accountGone[T](org: String) -> HttpResult[T] {
+	RawError(
+		Conflict,
+		problem(
+			"account_gone",
+			"the GitHub account of `\(org)` no longer exists; there is nothing to check against"
+		),
+		"application/json"
+	)
+}
+
+---
+GitHub has no such team in the organisation (a `404`): also what a team of
+another organisation, or a slug that can't be one, comes to.
+---
+fn noSuchGitHubTeam[T](org: String, slug: String) -> HttpResult[T] {
+	RawError(
+		NotFound,
+		problem("not_found", "`\(org)`'s GitHub organisation has no team `\(slug)`"),
+		"application/json"
+	)
+}
+
+---
+The organisation already names as many teams as it may.
+---
+fn teamsFull[T](org: String) -> HttpResult[T] {
+	RawError(
+		Conflict,
+		problem(
+			"teams_full",
+			"`\(org)` already names \(TeamLimit) teams, the most it may; remove one first"
+		),
+		"application/json"
+	)
+}
+
+---
+The App isn't set up (`GITHUB_APP_ID` or its key unset or unusable): teams can't
+be asked about, `503`. Publishing and everything not about teams is unaffected.
+---
+fn teamsUnavailable[T]() -> HttpResult[T] {
+	RawError(
+		ServiceUnavailable,
+		problem(
+			"github_app_unavailable",
+			"GitHub teams aren't available right now; try again later"
+		),
+		"application/json"
+	)
+}
+
+---
+The App isn't installed on the organisation under the installation the registry
+knows (removed, or reinstalled under a new id): `409`, nothing changed.
+---
+fn teamsNoApp[T](org: String) -> HttpResult[T] {
+	RawError(
+		Conflict,
+		problem(
+			"app_not_installed",
+			"the registry's GitHub App isn't installed on `\(org)` as the registry last saw it: an owner installs or reinstalls it"
+				.concat(installLink(GitHubAppSlug))
+				.concat(", then runs `verify`")
 		),
 		"application/json"
 	)

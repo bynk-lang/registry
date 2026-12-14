@@ -39,6 +39,15 @@ type TokenRequest = {
 }
 
 ---
+A GitHub team as the registry now names it: its numeric id (what removes it) and
+its slug as GitHub last called it.
+---
+type TeamAnswer = {
+	id: Int,
+	slug: String,
+}
+
+---
 An organisation after a claim.
 ---
 type ClaimAnswer = {
@@ -1046,7 +1055,7 @@ service account from http {
 		org: String,
 		body: TokenRequest,
 		headers: RequestHeaders
-	) -> Effect[HttpResult[Minted]] by who: Web | Visitor given Accounts, Lifecycle, Clock {
+	) -> Effect[HttpResult[Minted]] by who: Web | Visitor given Accounts, Lifecycle, Teams, Clock {
 		let web: Option[Int] = match who {
 			Web(w) => Int.parse(w),
 			Visitor => None,
@@ -1073,21 +1082,134 @@ service account from http {
 					if fresh != Freshness.FreshOk {
 						freshRefusal[Minted](fresh)
 					} else {
-						let minted <- Accounts.mint(
-							p,
-							org,
-							body.can.distinct(),
-							Day * body.days,
-							body.note,
-							None
-						)
-						match minted {
-							Ok(m) => Created(m),
-							Err(c) => refusedChange[Minted](c, org),
+						// A person who is no member may still be in a team the organisation
+						// names (design D6): GitHub is asked, live, and a failure refuses.
+						let pass <- match p {
+							Person(u) => Teams.pass(org, u, now.toEpochMillis()),
+							Operator => Effect.pure(PassDirect),
+						}
+						match pass {
+							PassDirect => {
+								let minted <- Accounts.mint(
+									p,
+									org,
+									body.can.distinct(),
+									Day * body.days,
+									body.note,
+									None
+								)
+								mintedAnswer(org, minted)
+							},
+							PassVia(team) => match p {
+								Person(u) => {
+									let minted <- Accounts.mintViaTeam(
+										u,
+										org,
+										body.can.distinct(),
+										Day * body.days,
+										body.note,
+										team
+									)
+									mintedAnswer(org, minted)
+								},
+								Operator => refusedChange[Minted](NotMember, org),
+							},
+							PassNotMember => refusedChange[Minted](NotMember, org),
+							PassLimited => checkLimited[Minted](),
+							PassBusy => githubBusy[Minted](),
+							PassOff => teamsUnavailable[Minted](),
+							PassNoApp => teamsNoApp[Minted](org),
+							PassChanged => proofRefusal[Minted](org, RefusedChanged),
+							PassDown(why) => githubUnavailable[Minted](why),
 						}
 					}
 				}
 			},
+		}
+	}
+
+	---
+	Name a GitHub team as a source of members (design 2026-12-13, D6): its owner,
+	for an organisation bound to a GitHub organisation. The slug is resolved to the
+	team's numeric id, and its organisation's, now, and the team is kept by those
+	(a renamed team is followed by its id). A member of the team may then mint
+	publish tokens, asked of GitHub live each time. It spends one of the person's
+	hourly GitHub checks. Answers the team `{"id", "slug"}`; naming it again
+	changes nothing. Refused before GitHub is asked: `401`, `403 forbidden` (not
+	the owner), `404` for no such organisation, `409 not_bound` (unbound, or a
+	personal name), `409 account_gone`, `429`. After: `404 not_found` (no such team
+	in its GitHub organisation, or one that is another's), `409 teams_full` (three),
+	`409 app_not_installed`, `409 github_changed`, `502 github`, `503
+	github_app_unavailable`. Every refusal changes nothing.
+	---
+	@rateLimit(AccountLimit, key: clientIp)
+	@cache(noStore: true)
+	on PUT("/_/account/orgs/:org/teams/:slug") (org: String, slug: String, headers: RequestHeaders)
+		-> Effect[HttpResult[TeamAnswer]]
+		by who: Web | Visitor
+		given Accounts, Lifecycle, Teams, Clock
+	{
+		let web: Option[Int] = match who {
+			Web(w) => Int.parse(w),
+			Visitor => None,
+		}
+		let caller <- Accounts.principalOrWeb(headers.bearer(), web)
+		let Some(p) = caller else { signInFirst[TeamAnswer]() }
+		let now <- Clock.now()
+		let freshened <- Lifecycle.fresh(org, p, now.toEpochMillis())
+		let Freshness.FreshOk = freshened else match {
+			refused => freshRefusal[TeamAnswer](refused),
+		}
+		let named <- Teams.name(org, p, slug, now.toEpochMillis())
+		match named {
+			NamedAs(team) => Ok(TeamAnswer { id: team.id, slug: team.slug }),
+			NameRefused(why) => refusedChange[TeamAnswer](why, org),
+			NameUnbound => teamsNeedAnOrg[TeamAnswer](org),
+			NameGone => accountGone[TeamAnswer](org),
+			NameNoTeam => noSuchGitHubTeam[TeamAnswer](org, slug),
+			NameFull => teamsFull[TeamAnswer](org),
+			NameLimited => checkLimited[TeamAnswer](),
+			NameBusy => githubBusy[TeamAnswer](),
+			NameOff => teamsUnavailable[TeamAnswer](),
+			NameNoApp => teamsNoApp[TeamAnswer](org),
+			NameChanged => proofRefusal[TeamAnswer](org, RefusedChanged),
+			NameDown(why) => githubUnavailable[TeamAnswer](why),
+		}
+	}
+
+	---
+	Remove a team by its GitHub id (owner only, as a member is removed). The tokens
+	minted through it end, as a removed member's do. Asks GitHub nothing.
+	---
+	@rateLimit(AccountLimit, key: clientIp)
+	@cache(noStore: true)
+	on DELETE("/_/account/orgs/:org/teams/:id") (org: String, id: String, headers: RequestHeaders)
+		-> Effect[HttpResult[Acknowledged]]
+		by who: Web | Visitor
+		given Accounts, Lifecycle, Teams, Clock
+	{
+		let web: Option[Int] = match who {
+			Web(w) => Int.parse(w),
+			Visitor => None,
+		}
+		let caller <- Accounts.principalOrWeb(headers.bearer(), web)
+		let Some(p) = caller else { signInFirst[Acknowledged]() }
+		let now <- Clock.now()
+		let freshened <- Lifecycle.fresh(org, p, now.toEpochMillis())
+		let Freshness.FreshOk = freshened else match {
+			refused => freshRefusal[Acknowledged](refused),
+		}
+		let Some(n) = Int.parse(id) else {
+			RawError(
+				NotFound,
+				problem("not_found", "a team is named by its GitHub id"),
+				"application/json"
+			)
+		}
+		let removed <- Teams.remove(org, p, n)
+		match removed {
+			TeamRemovedNow(_) => changedAnswer(Done, org),
+			TeamRemoveRefused(why) => changedAnswer(why, org),
 		}
 	}
 
@@ -1137,5 +1259,15 @@ service account from http {
 				"application/json"
 			),
 		}
+	}
+}
+
+---
+A mint's answer: the token, created, or why it was refused.
+---
+fn mintedAnswer(org: String, minted: Result[Minted, Changed]) -> HttpResult[Minted] {
+	match minted {
+		Ok(m) => Created(m),
+		Err(c) => refusedChange[Minted](c, org),
 	}
 }
