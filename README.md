@@ -679,7 +679,7 @@ names at most **three** teams (`409 teams_full`).
 - **A renamed team is followed by its id.** The slug is only a hint for the URL.
   If the stored slug is now a `404`, or is another team's, the registry looks for
   the team **by id** among the organisation's teams (at most three pages of a
-  hundred), asks about it under its current slug and keeps that slug. A team that
+  hundred; **each page is a GitHub request and spends a unit of the shared budget**, and with it spent the check refuses), asks about it under its current slug and keeps that slug. A team that
   is on no page is gone, and grants nothing; if the pages ran out before the end of
   the list nothing is guessed: the check is `502`.
 - **Tokens end when the person leaves.** A token already minted stays valid until
@@ -693,7 +693,7 @@ names at most **three** teams (`409 teams_full`).
   person asked, and the opening of GitHub for the organisation, spend one check of
   the shared budget alone, and a tick that finds it spent holds the rest for the
   next. Only a finding ends tokens (a `404`, a team or account gone): GitHub failing
-  changes nothing, and the organisation's tokens are asked again on the next pass.
+  changes nothing, the organisation's cursor moves past the batch it failed at, and the pass goes on to the next organisation: one that always fails stalls no one. Those people are asked again on the next pass.
 - **Removing a team** (`DELETE /_/account/orgs/<org>/teams/<id>`, the owner's)
   ends the tokens minted through it, exactly as removing a member ends theirs.
 

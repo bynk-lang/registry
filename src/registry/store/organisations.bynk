@@ -855,32 +855,33 @@ agent Organisation {
 		let cursor = teamCursor
 		let listed <- tokens.filter((t) => t.team.isSome() && t.expiresAt > now).collect()
 		let ms <- members.keys.collect()
+		let outside = listed.filter((t) => t.mintedBy > cursor && !ms.any((m) => m == t.mintedBy))
+		let people = outside.map((t) => t.mintedBy).distinct().sort()
+		let chosen = people.take(batch)
+		let pairs = outside.filter((t) => chosen.any((p) => p == t.mintedBy)).map((t) => TeamPair {
+			person: t.mintedBy,
+			team: t.team.getOrElse(0),
+		}).distinct().sortBy((p) => p.person * 1_000_000_000 + p.team)
+		let askable = match github {
+			Some(b) => b.kind == Org && b.account == Present && b.app == Installed && ts != [],
+			None => false,
+		}
 		match github {
-			None => WorkNone,
-			Some(b) => if b.kind != Org || b.account == Gone || b.app == Missing || ts == [] {
+			Some(b) => if !askable || chosen == [] {
+				// Nothing to ask, or the pass over this organisation is over: the next
+				// pass starts again from the first minter.
+				teamCursor := 0
 				WorkNone
 			} else {
-				let outside = listed.filter((t) => t.mintedBy > cursor
-					&& !ms.any((m) => m == t.mintedBy))
-				let people = outside.map((t) => t.mintedBy).distinct().sort()
-				let chosen = people.take(batch)
-				let pairs = outside
-					.filter((t) => chosen.any((p) => p == t.mintedBy))
-					.map((t) => TeamPair { person: t.mintedBy, team: t.team.getOrElse(0) })
-					.distinct()
-					.sortBy((p) => p.person * 1_000_000_000 + p.team)
-				if chosen == [] {
-					WorkNone
-				} else {
-					WorkFor(
-						b,
-						ts.sortBy((t) => t.id),
-						pairs,
-						chosen.lastOrElse(cursor),
-						people.length() > batch
-					)
-				}
+				WorkFor(
+					b,
+					ts.sortBy((t) => t.id),
+					pairs,
+					chosen.lastOrElse(cursor),
+					people.length() > batch
+				)
 			},
+			None => WorkNone,
 		}
 	}
 

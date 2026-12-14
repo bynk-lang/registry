@@ -3035,6 +3035,209 @@ suite registry.store {
 		expect lz.listed
 	}
 
+	case "a cursor left by a pass that ended early starts over: the next pass asks about everyone again, the first minters included" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [who(5001, "acme"), who(7, "ann"), installed(9001, 5001, "acme"), minted(), member("admin", "active", 5001, 7), minted(), who(5001, "acme"), team(77, "core", 5001), who(11, "u11"), member("member", "active", 5001, 11), inTeam("member", "active"), who(12, "u12"), member("member", "active", 5001, 12), inTeam("member", "active"), who(13, "u13"), member("member", "active", 5001, 13), inTeam("member", "active"), who(14, "u14"), member("member", "active", 5001, 14), inTeam("member", "active"), who(15, "u15"), member("member", "active", 5001, 15), inTeam("member", "active"), who(5001, "acme"), who(7, "ann"), installed(9001, 5001, "acme"), minted(), member("admin", "active", 5001, 7), who(5001, "acme"), who(7, "ann"), installed(9001, 5001, "acme"), minted(), member("admin", "active", 5001, 7), minted(), who(5001, "acme"), team(77, "core", 5001), who(11, "u11"), member("member", "active", 5001, 11), notFound(), who(12, "u12"), member("member", "active", 5001, 12), inTeam("member", "active"), who(13, "u13"), member("member", "active", 5001, 13), inTeam("member", "active"), who(14, "u14"), member("member", "active", 5001, 14), inTeam("member", "active"), who(15, "u15"), member("member", "active", 5001, 15), inTeam("member", "active")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let m11 <- Accounts.mintViaTeam(
+			GitHubUser {
+				id: 11,
+				login: "u11",
+			},
+			"acme",
+			["publish"],
+			30.days,
+			"n",
+			77
+		)
+		let m12 <- Accounts.mintViaTeam(
+			GitHubUser {
+				id: 12,
+				login: "u12",
+			},
+			"acme",
+			["publish"],
+			30.days,
+			"n",
+			77
+		)
+		let m13 <- Accounts.mintViaTeam(
+			GitHubUser {
+				id: 13,
+				login: "u13",
+			},
+			"acme",
+			["publish"],
+			30.days,
+			"n",
+			77
+		)
+		let m14 <- Accounts.mintViaTeam(
+			GitHubUser {
+				id: 14,
+				login: "u14",
+			},
+			"acme",
+			["publish"],
+			30.days,
+			"n",
+			77
+		)
+		let m15 <- Accounts.mintViaTeam(
+			GitHubUser {
+				id: 15,
+				login: "u15",
+			},
+			"acme",
+			["publish"],
+			30.days,
+			"n",
+			77
+		)
+		let m16 <- Accounts.mintViaTeam(
+			GitHubUser {
+				id: 16,
+				login: "u16",
+			},
+			"acme",
+			["publish"],
+			30.days,
+			"n",
+			77
+		)
+		let at <- Clock.now()
+		let first <- Lifecycle.sweep(at.toEpochMillis())
+		expect first.ended == 0
+		let id16 = match m16 {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let id11 = match m11 {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		// The last minter's token goes before the next tick, so nothing is left after the cursor.
+		let _ <- Organisation("acme").forget(id16)
+		let second <- Lifecycle.sweep(at.toEpochMillis())
+		expect second.ended == 0
+		let over <- BindingSweep(BindingSweepKey).position()
+		expect over.running == false
+		advance Clock by 25.hours
+		let later <- Clock.now()
+		let third <- Lifecycle.sweep(later.toEpochMillis())
+		expect third.ended == 1
+		let l11 <- Organisation("acme").status(Some(id11))
+		expect l11.listed == false
+	}
+
+	case "an organisation whose team checks always fail does not stall the pass: the next organisation's departed minter is ended in the same pass" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [who(5001, "acme"), who(7, "ann"), installed(9001, 5001, "acme"), minted(), member("admin", "active", 5001, 7), minted(), who(5001, "acme"), answer(500, "{}"), who(5002, "beta"), who(7, "ann"), installed(9002, 5002, "beta"), minted(), member("admin", "active", 5002, 7), minted(), who(5002, "beta"), team(88, "t", 5002), who(9, "zed"), member("member", "active", 5002, 9), notFound()]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let _ <- NameBindings.reserve(5002, "beta")
+		let _ <- Organisation("beta").claim(
+			ann(),
+			false,
+			Some(bound(5002, "beta", 9002, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("beta")
+		let _ <- Organisation("beta").addTeam(Person(ann()), TeamSource {
+			id: 88,
+			orgId: 5002,
+			slug: "t",
+		})
+		let ma <- Accounts.mintViaTeam(zed(), "acme", ["publish"], 30.days, "acme's", 77)
+		let mb <- Accounts.mintViaTeam(zed(), "beta", ["publish"], 30.days, "beta's", 88)
+		let ta = match ma {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let tb = match mb {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let at <- Clock.now()
+		let swept <- Lifecycle.sweep(at.toEpochMillis())
+		expect swept.examined == 2 && swept.ended == 1 && swept.deferred == 0
+		let la <- Organisation("acme").status(Some(ta))
+		let lb <- Organisation("beta").status(Some(tb))
+		expect la.listed && lb.listed == false
+		let over <- BindingSweep(BindingSweepKey).position()
+		expect over.running == false
+	}
+
+	case "looking for a renamed team spends the shared budget for every page: with it spent the check refuses (502), never falling back to the slug" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub CheckLimit.allowShared(_) returns false
+		stub Fetch.send(_) returns each [minted(), who(5001, "acme"), notFound()]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let yanIn <- Accounts.signIn(yan())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let yanH = bearerOf(yanIn.token)
+		let _ <- Organisation("acme").addTeam(Person(ann()), core())
+		let r <- account.POST("/_/account/orgs/:org/tokens", "acme", mintBody(), zedH) by Visitor
+		expect r is RawError(502, body, _) && errorOf(body) == "github"
+		expect Fetch.send called 3 times
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.tokens == []
+	}
+
 	case "an export carries the teams and a restore brings them back; an export from before teams decodes with none" {
 		stub Secrets.get(_) returns None
 		stub AppJwt.token() returns Ok("jwt")

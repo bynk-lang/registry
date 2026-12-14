@@ -6,7 +6,7 @@
 // and ends the tokens of any who have left it.
 context registry.store
 
-consumes bynk { Secrets, Fetch, Request, Method }
+consumes bynk { Secrets, Fetch, Request, Method, Clock }
 
 ---
 How many people's team-minted tokens one sweep tick looks at in one
@@ -153,7 +153,7 @@ capability GitHubTeams {
 	fn ask(b: Binding, sources: List[TeamSource], people: List[TeamAsked]) -> Effect[TeamAsk]
 }
 
-provides GitHubTeams = InstallationTeams given AppJwt, GitHub, Fetch, Secrets {
+provides GitHubTeams = InstallationTeams given AppJwt, GitHub, Fetch, Secrets, CheckLimit, Clock {
 	fn find(b: Binding, slug: String) -> Effect[TeamFound] {
 		let api <- Secrets.get("GITHUB_API_BASE")
 		let base = api.map((a) => a.reveal()).getOrElse("https://api.github.com")
@@ -328,7 +328,7 @@ pages is gone; if the pages ran out before the end of the list nothing is said.
 ---
 fn resolveTeam(base: String, token: String, login: String, orgId: Int, src: TeamSource)
 	-> Effect[Result[TeamResolved, String]]
-	given Fetch
+	given Fetch, CheckLimit, Clock
 {
 	let direct <- teamBySlug(base, token, login, src.slug)
 	match direct {
@@ -351,10 +351,16 @@ The team `id` among the organisation's teams, from page `page` of a hundred.
 ---
 fn findAmong(base: String, token: String, login: String, id: Int, page: Int)
 	-> Effect[Result[TeamResolved, String]]
-	given Fetch
+	given Fetch, CheckLimit, Clock
 {
+	let now <- Clock.now()
+	// Every page is a GitHub request: each spends a unit of the shared budget, and
+	// when it is spent the check refuses rather than guess.
+	let allowed <- CheckLimit.allowShared(now.toEpochMillis())
 	if page > TeamPages {
 		Effect.pure(Err("the organisation has too many teams to follow a renamed one"))
+	} else if !allowed {
+		Effect.pure(Err("the registry's GitHub checks are busy; try again later"))
 	} else {
 		let seen <- Fetch.send(Request {
 			method: Get,
@@ -815,10 +821,20 @@ provides Teams = OrganisationTeams given GitHubTeams, CheckLimit {
 					let batch = pairs.filter((p) => chosen.any((c) => c == p.person))
 					let asked = batch.map((p) => TeamAsked { person: p.person, teams: [p.team] })
 					let answered <- GitHubTeams.ask(b, sources, asked)
+					let finished = covered >= people.length()
 					match answered {
 						AskOff => Effect.pure(TeamStepFailed),
 						AskNoApp => Effect.pure(TeamStepFailed),
-						AskDown(_) => Effect.pure(TeamStepFailed),
+						AskDown(_) => {
+							// Nothing is recorded, and the cursor moves past this batch,
+							// so an organisation GitHub always fails at is passed over, not
+							// asked about again for ever; the pass goes on to the next.
+							let _ <- Organisation(org).teamProgress(
+								chosen.lastOrElse(last),
+								!finished || more
+							)
+							Effect.pure(TeamStepFailed)
+						},
 						Asked(renamed, verdicts) => {
 							let _ <- renamed.traverse((s) => Organisation(org).teamRenamed(
 								s.id,
