@@ -89,7 +89,7 @@ for _ in $(seq 1 50); do [[ -s "$work/fake.port" ]] && break; sleep 0.1; done
 github="http://127.0.0.1:$(cat "$work/fake.port")"
 
 "$bynk" registry init "$work/reg" --id bynk-fixture --key-out "$work/root.key" >/dev/null
-public="$("$bynk" registry delegate "$work/reg" --key "$work/root.key" --delegate-out "$work/online.key" 2>&1 | grep -o 'ed25519:[A-Za-z0-9+/=]*' | head -1)"
+public="$("$bynk" registry delegate "$work/reg" --key "$work/root.key" --delegate-out "$work/online.key" 2>&1 | grep -o 'ed25519:[A-Za-z0-9+/=]*' | sed -n 1p)"
 python3 - "$work/reg/config.json" <<'PY'
 import json, sys
 p = sys.argv[1]
@@ -128,7 +128,7 @@ serve() {
     sleep 1
   done
   [[ -s "$work/ready.json" ]] || fail "bynk dev never became ready"
-  url="$(grep -o 'http://[^"]*' "$work/ready.json" | head -1)"
+  url="$(grep -o 'http://[^"]*' "$work/ready.json" | sed -n 1p)"
 }
 # `stop`: stop the server, after checking that no secret reached its log (the
 # client secret and the keys, whichever this stretch deployed).
@@ -153,11 +153,11 @@ req() {
 }
 # `header <name>`: the first value of a header of the last answer, lower-cased
 # name, or empty.
-header() { tr -d '\r' <"$work/h" | awk -v n="$(tr 'A-Z' 'a-z' <<<"$1"):" 'tolower($1) == n { sub(/^[^:]*: */, ""); print; exit }'; }
+header() { tr -d '\r' <"$work/h" | awk -v n="$(tr 'A-Z' 'a-z' <<<"$1"):" '!done && tolower($1) == n { sub(/^[^:]*: */, ""); print; done = 1 }'; }
 # `setcookies`: every Set-Cookie line of the last answer.
 setcookies() { tr -d '\r' <"$work/h" | awk 'tolower($1) == "set-cookie:" { sub(/^[^:]*: */, ""); print }'; }
 # `cookie_value <name>`: the value of the named cookie the last answer set.
-cookie_value() { setcookies | awk -F'[=;]' -v n="$1" '$1 == n { print $2; exit }'; }
+cookie_value() { setcookies | awk -F'[=;]' -v n="$1" '!done && $1 == n { print $2; done = 1 }'; }
 # `expect <status> <what> <method> <path> [curl args…]`
 expect() {
   local want="$1" what="$2"; shift 2

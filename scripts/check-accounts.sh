@@ -51,7 +51,7 @@ github="http://127.0.0.1:$(cat "$work/fake.port")"
 # 2. An empty registry with a delegate and an `api`, and one operator token
 # that can `operate` (and nothing else).
 root="$("$bynk" registry init "$work/reg" --id bynk-fixture --key-out "$work/root.key" | grep -o 'ed25519:[^"]*')"
-public="$("$bynk" registry delegate "$work/reg" --key "$work/root.key" --delegate-out "$work/online.key" 2>&1 | grep -o 'ed25519:[A-Za-z0-9+/=]*' | head -1)"
+public="$("$bynk" registry delegate "$work/reg" --key "$work/root.key" --delegate-out "$work/online.key" 2>&1 | grep -o 'ed25519:[A-Za-z0-9+/=]*' | sed -n 1p)"
 python3 - "$work/reg/config.json" <<'PY'
 import json, sys
 p = sys.argv[1]
@@ -84,7 +84,7 @@ for _ in $(seq 1 120); do
   sleep 1
 done
 [[ -s "$work/ready.json" ]] || fail "bynk dev never became ready"
-url="$(grep -o 'http://[^"]*' "$work/ready.json" | head -1)"
+url="$(grep -o 'http://[^"]*' "$work/ready.json" | sed -n 1p)"
 
 # `call <method> <path> <token|-> [json]`: the status, then the body, on two lines.
 # `CALL_IP`, when set, is the client address the request claims. The account
@@ -144,7 +144,7 @@ left = v["expiresAt"] / 1000 - time.time()
 assert 29 * 86400 < left <= 30 * 86400, v
 assert sys.argv[2] not in sys.argv[1]
 PY
-[[ "$(curl -s -D - -o /dev/null -H "authorization: Bearer $ann" "$url/_/account/me" | tr -d '\r' | awk 'tolower($0) ~ /^cache-control:/ { sub(/^[^:]*: */, ""); print; exit }')" == *no-store* ]] ||
+[[ "$(curl -s -D - -o /dev/null -H "authorization: Bearer $ann" "$url/_/account/me" | tr -d '\r' | awk '!done && tolower($0) ~ /^cache-control:/ { sub(/^[^:]*: */, ""); print; done = 1 }')" == *no-store* ]] ||
   fail "/_/account/me isn't no-store"
 for token in - "$operator" bynka_ "bynka_$(printf 'f%.0s' $(seq 64))" "bynk_$(printf 'f%.0s' $(seq 64))"; do
   refusal="$(expect 401 GET /_/account/me "$token")"
@@ -323,7 +323,7 @@ echo "check-accounts: a person claims their own login's name, bound by id, and n
 ui="https://packages.bynk-lang.dev"
 grant() { # grant <header> <curl args…>
   local name="$1"; shift
-  curl -s -o /dev/null -D - "$@" | tr -d '\r' | awk -v n="$name" 'tolower($0) ~ "^"n":" { sub(/^[^:]*: */, ""); print; exit }'
+  curl -s -o /dev/null -D - "$@" | tr -d '\r' | awk -v n="$name" '!done && tolower($0) ~ "^"n":" { sub(/^[^:]*: */, ""); print; done = 1 }'
 }
 preflight=(-X OPTIONS -H "origin: $ui" -H 'access-control-request-method: PUT' -H 'access-control-request-headers: authorization, content-type')
 [[ "$(curl -s -o /dev/null -w '%{http_code}' "${preflight[@]}" "$url/_/account/orgs/$org/members/bob")" == 204 ]] ||
@@ -368,7 +368,7 @@ for token in - "$operator" bynka_ "bynka_$(printf 'f%.0s' $(seq 64))" "bynk_$(pr
   refusal="$(expect 401 GET /_/account/orgs "$token")"
   [[ "$(field "$refusal" error)" == unauthorised ]] || fail "/_/account/orgs with \`$token\` wasn't the account service's 401: $refusal"
 done
-[[ "$(curl -s -D - -o /dev/null -H "authorization: Bearer $ann" "$url/_/account/orgs" | tr -d '\r' | awk 'tolower($0) ~ /^cache-control:/ { sub(/^[^:]*: */, ""); print; exit }')" == *no-store* ]] ||
+[[ "$(curl -s -D - -o /dev/null -H "authorization: Bearer $ann" "$url/_/account/orgs" | tr -d '\r' | awk '!done && tolower($0) ~ /^cache-control:/ { sub(/^[^:]*: */, ""); print; done = 1 }')" == *no-store* ]] ||
   fail "/_/account/orgs isn't no-store"
 [[ "$(field "$(expect 200 GET "/_/account/orgs/$org" "$ann")" name)" == "$org" ]] || fail "/_/account/orgs/<org> lost its meaning"
 # A member added and removed: listed while a member, gone once removed, and an

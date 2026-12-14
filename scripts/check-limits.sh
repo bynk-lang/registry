@@ -32,7 +32,7 @@ fail() {
 # 1. An empty registry, operator tokens for two organisations, and a quota of
 # 10 bytes for one of them.
 root="$("$bynk" registry init "$work/reg" --id bynk-fixture --key-out "$work/root.key" | grep -o 'ed25519:[^"]*')"
-public="$("$bynk" registry delegate "$work/reg" --key "$work/root.key" --delegate-out "$work/online.key" 2>&1 | grep -o 'ed25519:[A-Za-z0-9+/=]*' | head -1)"
+public="$("$bynk" registry delegate "$work/reg" --key "$work/root.key" --delegate-out "$work/online.key" 2>&1 | grep -o 'ed25519:[A-Za-z0-9+/=]*' | sed -n 1p)"
 python3 - "$work/reg/config.json" <<'PY'
 import json, sys
 p = sys.argv[1]
@@ -68,7 +68,7 @@ for _ in $(seq 1 120); do
   sleep 1
 done
 [[ -s "$work/ready.json" ]] || fail "bynk dev never became ready"
-url="$(grep -o 'http://[^"]*' "$work/ready.json" | head -1)"
+url="$(grep -o 'http://[^"]*' "$work/ready.json" | sed -n 1p)"
 
 # 2. The quota: the real client publishes into the organisation with room, and
 # is refused past the 10-byte quota of the other.
