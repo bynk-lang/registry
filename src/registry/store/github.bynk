@@ -1,10 +1,11 @@
 // GitHub (first-party registry R3, #2363): the OAuth device flow people sign
-// in with, the user and repository lookups, and `Claimants`, who an
-// organisation is claimed for.
+// in with, the user and repository lookups, `Claimants`, who an organisation
+// is claimed for, and the GitHub App that proves a person owns an organisation
+// (design 2026-12-13-github-claims.md, S2).
 context registry.store
 
-consumes bynk { Secrets, Fetch, Request, Method, Random }
-consumes bynk.crypto { Crypto, Digest }
+consumes bynk { Secrets, Fetch, Request, Method, Random, Clock }
+consumes bynk.crypto { Crypto, Digest, Signature }
 
 ---
 A device authorisation GitHub started: the code a person enters at
@@ -562,6 +563,353 @@ provides Claimants = GitHubClaimants given GitHub {
 			Operator => match owner {
 				None => Effect.pure(Ok(None)),
 				Some(login) => GitHub.lookup(login),
+			},
+		}
+	}
+}
+
+---
+What an installation of the GitHub App is, as much as the registry reads:
+its id, the account it is installed on, what kind of account that is and
+whether it is suspended (`suspended_at` is set).
+---
+type InstallationAnswer = {
+	id: Int,
+	account: UserAnswer,
+	target_type: String,
+	suspended_at: Option[String],
+}
+
+---
+The installation token GitHub mints, as much as the registry reads. It lives
+for one operation, in one function, and is never stored, logged or answered.
+---
+type InstallationToken = {
+	token: String,
+}
+
+type IdAnswer = {
+	id: Int,
+}
+
+---
+A person's membership of an organisation, as GitHub states it: `role` is
+`admin` for an owner, `state` is `active` once the invitation is accepted, and
+the two ids are the organisation's and the person's, which the registry checks
+against the ones it asked about.
+---
+type MembershipAnswer = {
+	state: String,
+	role: String,
+	organization: IdAnswer,
+	user: IdAnswer,
+}
+
+---
+What proving a person owns an organisation found (design 2026-12-13, D2 and
+D4). `OrgProved` carries the organisation's account as GitHub has it now, by
+its id, and the installation that proved it. Every other outcome refuses, and
+a refusal changes nothing.
+---
+type OrgProof =
+	| OrgProved(account: GitHubUser, installationId: Int)
+	| AppUnavailable
+	| AppNotInstalled
+	| NotAnOwner
+	| AccountChanged
+	| AppFailed(why: String)
+
+---
+The GitHub App's JWT (RFC 7519), signed RS256 with `GITHUB_APP_PRIVATE_KEY`: the
+App's own credential, good for ten minutes, that asks GitHub about an
+installation and mints its token.
+---
+capability AppJwt {
+	---
+	A fresh JWT, or `Err` when the App isn't usable: `GITHUB_APP_ID` or
+	`GITHUB_APP_PRIVATE_KEY` unset, empty, blank or unparseable (an id that isn't
+	digits, a key that isn't a base64 RSA PKCS#8 document). Then nothing is
+	signed, and the error says only that (never which, nor any of the key). The
+	key is read only here, never leaves
+	`importSigningKeyFromSecret` as a string, and appears in no answer.
+	---
+	fn token() -> Effect[Result[String, String]]
+}
+
+provides AppJwt = Rs256Jwt given Secrets, Crypto, Clock {
+	fn token() -> Effect[Result[String, String]] {
+		let unusable = "the GitHub App isn't set up"
+		let id <- Secrets.get("GITHUB_APP_ID")
+		let key <- Secrets.get("GITHUB_APP_PRIVATE_KEY")
+		let Some(rawId) = id else { Effect.pure(Err(unusable)) }
+		let Some(secret) = key else { Effect.pure(Err(unusable)) }
+		let appId = rawId.reveal().trim()
+		if !isAppId(appId) {
+			Effect.pure(Err(unusable))
+		} else {
+			let imported <- Crypto.importSigningKeyFromSecret(RsaPkcs1Sha256, secret)
+			// A key that isn't a base64 RSA PKCS#8 document signs nothing.
+			match imported {
+				Err(_) => Effect.pure(Err(unusable)),
+				Ok(signing) => {
+					let now <- Clock.now()
+					// Issued a minute ago, as GitHub advises for clock drift, and good for
+					// nine minutes more: ten in all, GitHub's limit.
+					let issued = now.toEpochMillis() / 1000 - 60
+					let header = Bytes.fromUtf8("{\"alg\":\"RS256\",\"typ\":\"JWT\"}").toBase64Url()
+					let claims = Bytes.fromUtf8("{\"iat\":"
+						.concat(issued.toString())
+						.concat(",\"exp\":")
+						.concat((issued + 600).toString())
+						.concat(",\"iss\":\"")
+						.concat(appId)
+						.concat("\"}")).toBase64Url()
+					let signed = header.concat(".").concat(claims)
+					let signature <- Crypto.sign(signing, Bytes.fromUtf8(signed))
+					Effect.pure(Ok(signed.concat(".").concat(signature.toBase64Url())))
+				},
+			}
+		}
+	}
+}
+
+---
+A GitHub App id: digits only, at most 20, checked before it goes into a token.
+---
+fn isAppId(s: String) -> Bool {
+	s != "" && s.length() <= 20 && s.chars().all((c) => "0123456789".contains(c))
+}
+
+---
+Proof that a person owns an organisation, through the GitHub App (design
+2026-12-13, A1): the installation (by the organisation's name, App JWT), an
+installation token minted for it, and the person's membership of the
+organisation (by its id, that token). Three requests, each a `404` only for
+what it names; any other failure, a `403` and `429` included, is `AppFailed`
+and nothing changes.
+---
+capability GitHubApp {
+	---
+	`name` is the organisation's registry name (a lower-cased login) and `person`
+	the signed-in person, with the login GitHub has for them now. The proof
+	holds only if the installation is of that organisation, not suspended, and
+	the membership is the person's, in that organisation, `admin` and `active`:
+	the installation's account id must equal the membership's organisation id,
+	and the membership's user id the person's, so a login that changed hands
+	between the requests is refused, not believed.
+	---
+	fn proveOrg(name: String, person: GitHubUser) -> Effect[OrgProof]
+}
+
+provides GitHubApp = InstallationFlow given AppJwt, Fetch, Secrets {
+	fn proveOrg(name: String, person: GitHubUser) -> Effect[OrgProof] {
+		let api <- Secrets.get("GITHUB_API_BASE")
+		let base = api.map((a) => a.reveal()).getOrElse("https://api.github.com")
+		let jwt <- AppJwt.token()
+		let Ok(appToken) = jwt else match {
+			Err(_) => Effect.pure(AppUnavailable),
+		}
+		if !isGitHubLogin(name) || !isGitHubLogin(person.login) || person.id < 1 {
+			Effect.pure(AppNotInstalled)
+		} else {
+			let found <- Fetch.send(Request {
+				method: Get,
+				url: base.concat("/orgs/").concat(name).concat("/installation"),
+				contentType: None,
+				authorization: None,
+				headers: githubHeaders("application/vnd.github+json").insert(
+					"authorization",
+					"Bearer ".concat(appToken)
+				),
+				body: None,
+			})
+			let Ok(f) = found else { Effect.pure(AppFailed("GitHub couldn't be reached")) }
+			// Only a `404` is "not installed"; any other failure is GitHub's.
+			if f.status == 404 {
+				Effect.pure(AppNotInstalled)
+			} else {
+				if f.status != 200 {
+					Effect.pure(AppFailed("GitHub couldn't look up the installation (\(f.status))"))
+				} else {
+					let Ok(inst) = Json.decode[InstallationAnswer](f.body) else {
+						Effect.pure(AppFailed("GitHub's answer couldn't be read"))
+					}
+					if inst.id < 1 || inst.account.id < 1 || !isGitHubLogin(inst.account.login) {
+						Effect.pure(AppFailed("GitHub's answer couldn't be read"))
+					} else {
+						if inst.target_type != "Organization"
+							|| inst.account.login.toLower() != name {
+							// Not the organisation asked about: never taken for it.
+							Effect.pure(AccountChanged)
+						} else {
+							if inst.suspended_at.isSome() {
+								Effect.pure(AppNotInstalled)
+							} else {
+								proveMembership(base, appToken, inst, person)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+---
+The second and third requests of `proveOrg`: the installation's token, then
+the person's membership by organisation id. The token is used for the one
+request and dropped.
+---
+fn proveMembership(base: String, appToken: String, inst: InstallationAnswer, person: GitHubUser)
+	-> Effect[OrgProof]
+	given Fetch
+{
+	let minted <- Fetch.send(Request {
+		method: Post,
+		url: base.concat("/app/installations/").concat(inst.id.toString()).concat("/access_tokens"),
+		contentType: Some("application/json"),
+		authorization: None,
+		headers: githubHeaders("application/vnd.github+json").insert(
+			"authorization",
+			"Bearer ".concat(appToken)
+		),
+		// The least the token needs, whatever the installation holds.
+		body: Some("{\"permissions\":{\"members\":\"read\"}}"),
+	})
+	let Ok(m) = minted else { Effect.pure(AppFailed("GitHub couldn't be reached")) }
+	if m.status == 404 {
+		Effect.pure(AppNotInstalled)
+	} else {
+		if m.status != 201 {
+			Effect.pure(AppFailed("GitHub wouldn't issue an installation token (\(m.status))"))
+		} else {
+			let Ok(issued) = Json.decode[InstallationToken](m.body) else {
+				Effect.pure(AppFailed("GitHub's answer couldn't be read"))
+			}
+			let seen <- Fetch.send(Request {
+				method: Get,
+				url: base
+					.concat("/organizations/")
+					.concat(inst.account.id.toString())
+					.concat("/memberships/")
+					.concat(person.login),
+				contentType: None,
+				authorization: None,
+				headers: githubHeaders("application/vnd.github+json").insert(
+					"authorization",
+					"Bearer ".concat(issued.token)
+				),
+				body: None,
+			})
+			let Ok(s) = seen else { Effect.pure(AppFailed("GitHub couldn't be reached")) }
+			// Only a `404` is "not a member"; a `403` (the App lacks the
+			// permission) is GitHub's, never "not an owner".
+			if s.status == 404 {
+				Effect.pure(NotAnOwner)
+			} else {
+				if s.status != 200 {
+					Effect.pure(AppFailed("GitHub couldn't look up the membership (\(s.status))"))
+				} else {
+					let Ok(ms) = Json.decode[MembershipAnswer](s.body) else {
+						Effect.pure(AppFailed("GitHub's answer couldn't be read"))
+					}
+					if ms.organization.id != inst.account.id || ms.user.id != person.id {
+						Effect.pure(AccountChanged)
+					} else {
+						if ms.role == "admin" && ms.state == "active" {
+							Effect.pure(OrgProved(
+								GitHubUser {
+									id: inst.account.id,
+									login: inst.account.login,
+								},
+								inst.id
+							))
+						} else {
+							Effect.pure(NotAnOwner)
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+---
+Why a claim or bind couldn't be proved: GitHub couldn't be asked (`502`), the
+App isn't set up (`503`), it isn't installed or is suspended (`409`), the
+person isn't an active owner (`403`), or what GitHub said isn't what was asked
+about (`409`).
+---
+type ProofRefusal =
+	| RefusedDown(why: String)
+	| RefusedOff
+	| RefusedNoApp
+	| RefusedNotOwner
+	| RefusedChanged
+
+---
+What proving control of a name found: the person as GitHub has them now (their
+current login, by id) and the binding that holds the name, or why not.
+---
+type Proof =
+	| Proved(me: GitHubUser, binding: Binding)
+	| ProofRefused(why: ProofRefusal)
+
+---
+Proof that the signed-in person controls the GitHub account a name maps to
+(design 2026-12-13, D2 to D4), for a claim and a bind alike: their own login,
+by id; or an organisation they own, through the App.
+---
+capability Proofs {
+	---
+	The login is fetched by id now (the session's may be stale). A name equal to
+	it, lower-cased, is the person's own: bound to their account, no App needed.
+	Any other name is an organisation, proved through the App (`GitHubApp`),
+	and bound to the organisation's id and installation. Every refusal leaves
+	GitHub, and the registry, as they were.
+	---
+	fn prove(name: String, person: GitHubUser) -> Effect[Proof]
+}
+
+provides Proofs = GitHubProofs given GitHub, GitHubApp, Clock {
+	fn prove(name: String, person: GitHubUser) -> Effect[Proof] {
+		let current <- GitHub.userById(person.id)
+		match current {
+			Err(why) => Effect.pure(ProofRefused(RefusedDown(why))),
+			Ok(None) => Effect.pure(ProofRefused(RefusedChanged)),
+			Ok(Some(me)) => {
+				let now <- Clock.now()
+				if name == me.login.toLower() {
+					Effect.pure(Proved(me, Binding {
+						kind: User,
+						id: me.id,
+						login: me.login,
+						installationId: None,
+						verifiedAt: now.toEpochMillis(),
+						app: Installed,
+						account: Present,
+						appMissingSince: None,
+					}))
+				} else {
+					let proof <- GitHubApp.proveOrg(name, me)
+					Effect.pure(match proof {
+						OrgProved(account, installation) => Proved(me, Binding {
+							kind: Org,
+							id: account.id,
+							login: account.login,
+							installationId: Some(installation),
+							verifiedAt: now.toEpochMillis(),
+							app: Installed,
+							account: Present,
+							appMissingSince: None,
+						}),
+						AppUnavailable => ProofRefused(RefusedOff),
+						AppNotInstalled => ProofRefused(RefusedNoApp),
+						NotAnOwner => ProofRefused(RefusedNotOwner),
+						AccountChanged => ProofRefused(RefusedChanged),
+						AppFailed(why) => ProofRefused(RefusedDown(why)),
+					})
+				}
 			},
 		}
 	}

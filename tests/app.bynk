@@ -1,0 +1,384 @@
+suite registry.store {
+	consumes bynk { Response, Secret, Secrets, Fetch, FetchError, Clock }
+	consumes bynk.crypto { Crypto }
+
+	// The GitHub App (design 2026-12-13-github-claims.md, slice S2): the JWT's
+	// fail-closed cases, the three requests of an organisation claim and every
+	// way each can answer, the proof the claim and bind routes share, the hour's
+	// limit on GitHub checks, and the install link. GitHub is stubbed;
+	// scripts/check-claims.sh runs the same against a fake one, with a real RSA
+	// key, so the signature itself is verified there.
+
+	fn answer(status: Int, body: String) -> Result[Response, FetchError] {
+		Ok(Response { status: status, headers: Map.empty(), body: body })
+	}
+
+	fn installation(id: Int, accountId: Int, login: String, kind: String, suspended: Bool)
+		-> Result[Response, FetchError]
+	{
+		answer(
+			200,
+			"{\"id\":"
+				.concat(id.toString())
+				.concat(",\"account\":{\"id\":")
+				.concat(accountId.toString())
+				.concat(",\"login\":\"")
+				.concat(login)
+				.concat("\",\"type\":\"Organization\"},\"target_type\":\"")
+				.concat(kind)
+				.concat("\",\"suspended_at\":")
+				.concat(if suspended { "\"2026-12-14T09:00:00Z\"" } else { "null" })
+				.concat("}")
+		)
+	}
+
+	fn minted() -> Result[Response, FetchError] {
+		answer(201, "{\"token\":\"ghs_SECRETTOKEN\",\"expires_at\":\"2099-01-01T00:00:00Z\"}")
+	}
+
+	fn membership(role: String, state: String, orgId: Int, userId: Int)
+		-> Result[Response, FetchError]
+	{
+		answer(
+			200,
+			"{\"state\":\""
+				.concat(state)
+				.concat("\",\"role\":\"")
+				.concat(role)
+				.concat("\",\"organization\":{\"id\":")
+				.concat(orgId.toString())
+				.concat(",\"login\":\"acme\"},\"user\":{\"id\":")
+				.concat(userId.toString())
+				.concat(",\"login\":\"ann\"}}")
+		)
+	}
+
+	fn notFound() -> Result[Response, FetchError] {
+		answer(404, "{\"message\":\"Not Found\"}")
+	}
+
+	fn ann() -> GitHubUser {
+		GitHubUser {
+			id: 7,
+			login: "ann",
+		}
+	}
+
+	case "an App id that isn't digits is no id" {
+		expect isAppId("424242")
+		expect isAppId("1")
+		expect !isAppId("")
+		expect !isAppId("  ")
+		expect !isAppId("abc")
+		expect !isAppId("12 34")
+		expect !isAppId("-1")
+		expect !isAppId("12.5")
+		expect !isAppId("Iv23liAbc")
+		expect !isAppId("1".repeat(21))
+	}
+
+	case "with the App's id or key unset, empty, blank or unparseable nothing is signed" {
+		// Each secret is stubbed in turn. `Crypto.sign` is never stubbed, so a
+		// case that reached a signature would fail; `Fetch.send` is never asked.
+		stub Secrets.get("GITHUB_APP_ID") returns None
+		stub Secrets.get(_) returns Some(Secret.of("not a key"))
+		let noId <- AppJwt.token()
+		expect noId is Err(why) && why == "the GitHub App isn't set up"
+	}
+
+	case "an unset key is no JWT" {
+		stub Secrets.get("GITHUB_APP_ID") returns Some(Secret.of("424242"))
+		stub Secrets.get(_) returns None
+		let r <- AppJwt.token()
+		expect r is Err(why) && why == "the GitHub App isn't set up"
+	}
+
+	case "an empty or blank key is no JWT" {
+		stub Secrets.get("GITHUB_APP_ID") returns Some(Secret.of("424242"))
+		stub Secrets.get("GITHUB_APP_PRIVATE_KEY") returns Some(Secret.of(""))
+		let empty <- AppJwt.token()
+		expect empty is Err(why) && why == "the GitHub App isn't set up"
+	}
+
+	case "a blank key is no JWT" {
+		stub Secrets.get("GITHUB_APP_ID") returns Some(Secret.of("424242"))
+		stub Secrets.get("GITHUB_APP_PRIVATE_KEY") returns Some(Secret.of("   "))
+		let blank <- AppJwt.token()
+		expect blank is Err(why) && why == "the GitHub App isn't set up"
+	}
+
+	case "a key that isn't base64, or isn't a key, is no JWT, and says nothing of it" {
+		stub Secrets.get("GITHUB_APP_ID") returns Some(Secret.of("424242"))
+		stub Secrets.get("GITHUB_APP_PRIVATE_KEY") returns Some(Secret.of("not base64 !! SECRETKEYTEXT"))
+		let words <- AppJwt.token()
+		expect words is Err(why)
+			&& why == "the GitHub App isn't set up"
+			&& !why.contains("SECRETKEYTEXT")
+	}
+
+	case "base64 that isn't a PKCS#8 document is no JWT" {
+		stub Secrets.get("GITHUB_APP_ID") returns Some(Secret.of("424242"))
+		stub Secrets.get("GITHUB_APP_PRIVATE_KEY") returns Some(Secret.of("Z2FyYmFnZSwgbm90IGEga2V5"))
+		let junk <- AppJwt.token()
+		expect junk is Err(why) && why == "the GitHub App isn't set up"
+	}
+
+	case "a key of another algorithm is no JWT (RFC 8410's Ed25519 example)" {
+		stub Secrets.get("GITHUB_APP_ID") returns Some(Secret.of("424242"))
+		stub Secrets.get("GITHUB_APP_PRIVATE_KEY") returns Some(Secret.of("MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC"))
+		let ed <- AppJwt.token()
+		expect ed is Err(why) && why == "the GitHub App isn't set up"
+	}
+
+	case "an id that isn't digits is no JWT, whatever the key" {
+		stub Secrets.get("GITHUB_APP_ID") returns Some(Secret.of("abc"))
+		stub Secrets.get("GITHUB_APP_PRIVATE_KEY") returns Some(Secret.of("Z2FyYmFnZQ=="))
+		let bad <- AppJwt.token()
+		expect bad is Err(why) && why == "the GitHub App isn't set up"
+	}
+
+	case "an empty or blank id is no JWT" {
+		stub Secrets.get("GITHUB_APP_ID") returns Some(Secret.of("  "))
+		stub Secrets.get("GITHUB_APP_PRIVATE_KEY") returns Some(Secret.of("Z2FyYmFnZQ=="))
+		let blank <- AppJwt.token()
+		expect blank is Err(why) && why == "the GitHub App isn't set up"
+	}
+
+	case "an unusable App is AppUnavailable, and GitHub is not asked" {
+		stub Secrets.get(_) returns None
+		let proof <- GitHubApp.proveOrg("acme", ann())
+		expect proof is AppUnavailable
+		expect Fetch.send called 0 times
+	}
+
+	case "an active owner of the installed organisation is proved, by three requests" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt-SECRET")
+		stub Fetch.send(_) returns each [installation(9001, 5001, "acme", "Organization", false), minted(), membership("admin", "active", 5001, 7)]
+		let proof <- GitHubApp.proveOrg("acme", ann())
+		expect proof is OrgProved(account, inst)
+			&& account == GitHubUser { id: 5001, login: "acme" }
+			&& inst == 9001
+		expect Fetch.send called 3 times
+		expect Fetch.send called once with req.url == "https://api.github.com/orgs/acme/installation" && req.headers.get("authorization") == Some("Bearer jwt-SECRET")
+		expect Fetch.send called once with req.url == "https://api.github.com/app/installations/9001/access_tokens" && req.headers.get("authorization") == Some("Bearer jwt-SECRET") && req.body == Some("{\"permissions\":{\"members\":\"read\"}}")
+		// By the organisation's id, the person's login, and the installation's token.
+		expect Fetch.send called once with req.url == "https://api.github.com/organizations/5001/memberships/ann" && req.headers.get("authorization") == Some("Bearer ghs_SECRETTOKEN")
+	}
+
+	case "a member, a billing manager and a pending owner are not owners" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [installation(9001, 5001, "acme", "Organization", false), minted(), membership("member", "active", 5001, 7), installation(9001, 5001, "acme", "Organization", false), minted(), membership("billing_manager", "active", 5001, 7), installation(9001, 5001, "acme", "Organization", false), minted(), membership("admin", "pending", 5001, 7)]
+		let member <- GitHubApp.proveOrg("acme", ann())
+		let billing <- GitHubApp.proveOrg("acme", ann())
+		let pending <- GitHubApp.proveOrg("acme", ann())
+		expect member is NotAnOwner
+		expect billing is NotAnOwner
+		expect pending is NotAnOwner
+	}
+
+	case "no membership at all (a 404) is not an owner" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [installation(9001, 5001, "acme", "Organization", false), minted(), notFound()]
+		let proof <- GitHubApp.proveOrg("acme", ann())
+		expect proof is NotAnOwner
+	}
+
+	case "no installation, a suspended one, and one that vanished before its token are not installed" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [notFound(), installation(9001, 5001, "acme", "Organization", true), installation(9001, 5001, "acme", "Organization", false), notFound()]
+		let none <- GitHubApp.proveOrg("acme", ann())
+		expect none is AppNotInstalled
+		expect Fetch.send called once
+		let frozen <- GitHubApp.proveOrg("acme", ann())
+		expect frozen is AppNotInstalled
+		// A suspended installation is told before any token is asked for.
+		expect Fetch.send called 2 times
+		let gone <- GitHubApp.proveOrg("acme", ann())
+		expect gone is AppNotInstalled
+	}
+
+	case "an answer about another organisation or another person is never believed" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [installation(9001, 5001, "acme", "Organization", false), minted(), membership("admin", "active", 9999, 7), installation(9001, 5001, "acme", "Organization", false), minted(), membership("admin", "active", 5001, 8), installation(9001, 5001, "other", "Organization", false), installation(9001, 5001, "acme", "User", false)]
+		let orgMoved <- GitHubApp.proveOrg("acme", ann())
+		let userMoved <- GitHubApp.proveOrg("acme", ann())
+		let renamed <- GitHubApp.proveOrg("acme", ann())
+		let person <- GitHubApp.proveOrg("acme", ann())
+		expect orgMoved is AccountChanged
+		expect userMoved is AccountChanged
+		expect renamed is AccountChanged
+		expect person is AccountChanged
+	}
+
+	case "an installation whose login differs only by case is the organisation's" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [installation(9001, 5001, "Acme", "Organization", false), minted(), membership("admin", "active", 5001, 7)]
+		let proof <- GitHubApp.proveOrg("acme", ann())
+		expect proof is OrgProved(account, _) && account.login == "Acme"
+	}
+
+	case "GitHub failing, refusing or limiting at any request is a failure, never a refusal of the person" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		// The installation: 500, 403, 429, unreadable, unreachable.
+		stub Fetch.send(_) returns each [answer(500, "{}"), answer(403, "{\"message\":\"EVIL-REFLECTED ghs_SECRETTOKEN\"}"), answer(429, "{}"), answer(200, "not json ghs_SECRETTOKEN"), Err(Timeout), installation(9001, 5001, "acme", "Organization", false), answer(500, "boom"), installation(9001, 5001, "acme", "Organization", false), answer(403, "{\"message\":\"suspended\"}"), installation(9001, 5001, "acme", "Organization", false), answer(201, "not json"), installation(9001, 5001, "acme", "Organization", false), minted(), answer(500, "{}"), installation(9001, 5001, "acme", "Organization", false), minted(), answer(403, "{\"message\":\"Resource not accessible by integration\"}"), installation(9001, 5001, "acme", "Organization", false), minted(), answer(429, "{}"), installation(9001, 5001, "acme", "Organization", false), minted(), answer(200, "{\"role\":\"admin\"}"), installation(9001, 5001, "acme", "Organization", false), minted(), Err(Timeout), answer(200, "{\"id\":0,\"account\":{\"id\":5001,\"login\":\"acme\"},\"target_type\":\"Organization\",\"suspended_at\":null}")]
+		let a <- GitHubApp.proveOrg("acme", ann())
+		let b <- GitHubApp.proveOrg("acme", ann())
+		let c <- GitHubApp.proveOrg("acme", ann())
+		let d <- GitHubApp.proveOrg("acme", ann())
+		let e <- GitHubApp.proveOrg("acme", ann())
+		// The token: 500, 403 (suspended), unreadable.
+		let f <- GitHubApp.proveOrg("acme", ann())
+		let g <- GitHubApp.proveOrg("acme", ann())
+		let h <- GitHubApp.proveOrg("acme", ann())
+		// The membership: 500, 403, 429, unreadable, unreachable.
+		let i <- GitHubApp.proveOrg("acme", ann())
+		let j <- GitHubApp.proveOrg("acme", ann())
+		let k <- GitHubApp.proveOrg("acme", ann())
+		let l <- GitHubApp.proveOrg("acme", ann())
+		let m <- GitHubApp.proveOrg("acme", ann())
+		// An installation with no id.
+		let n <- GitHubApp.proveOrg("acme", ann())
+		expect a is AppFailed(w) && w == "GitHub couldn't look up the installation (500)"
+		expect b is AppFailed(w) && w == "GitHub couldn't look up the installation (403)"
+		expect c is AppFailed(w) && w == "GitHub couldn't look up the installation (429)"
+		expect d is AppFailed(w) && w == "GitHub's answer couldn't be read"
+		expect e is AppFailed(w) && w == "GitHub couldn't be reached"
+		expect f is AppFailed(w) && w == "GitHub wouldn't issue an installation token (500)"
+		expect g is AppFailed(w) && w == "GitHub wouldn't issue an installation token (403)"
+		expect h is AppFailed(w) && w == "GitHub's answer couldn't be read"
+		expect i is AppFailed(w) && w == "GitHub couldn't look up the membership (500)"
+		expect j is AppFailed(w) && w == "GitHub couldn't look up the membership (403)"
+		expect k is AppFailed(w) && w == "GitHub couldn't look up the membership (429)"
+		expect l is AppFailed(w) && w == "GitHub's answer couldn't be read"
+		expect m is AppFailed(w) && w == "GitHub couldn't be reached"
+		expect n is AppFailed(w) && w == "GitHub's answer couldn't be read"
+	}
+
+	case "an unsafe login is never put in a URL" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		let nameBad <- GitHubApp.proveOrg("a/b", ann())
+		let loginBad <- GitHubApp.proveOrg("acme", GitHubUser { id: 7, login: "ann/../x" })
+		let idBad <- GitHubApp.proveOrg("acme", GitHubUser { id: 0, login: "ann" })
+		expect nameBad is AppNotInstalled
+		expect loginBad is AppNotInstalled
+		expect idBad is AppNotInstalled
+		expect Fetch.send called 0 times
+	}
+
+	case "a person's own login is proved without the App, bound by their id" {
+		stub Secrets.get(_) returns None
+		stub Fetch.send(_) returns answer(200, "{\"id\":7,\"login\":\"Ann\"}")
+		let proof <- Proofs.prove("ann", ann())
+		expect proof is Proved(me, b)
+			&& me == GitHubUser { id: 7, login: "Ann" }
+			&& b.kind == User
+			&& b.id == 7
+			&& b.login == "Ann"
+			&& b.installationId == None
+			&& b.app == Installed
+			&& b.account == Present
+		expect Fetch.send called once
+	}
+
+	case "another name is proved as an organisation, bound by the organisation's id and installation" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [answer(200, "{\"id\":7,\"login\":\"ann\"}"), installation(9001, 5001, "acme", "Organization", false), minted(), membership("admin", "active", 5001, 7)]
+		advance Clock by 1.hour
+		let proof <- Proofs.prove("acme", ann())
+		expect proof is Proved(me, b)
+			&& me.login == "ann"
+			&& b.kind == Org
+			&& b.id == 5001
+			&& b.login == "acme"
+			&& b.installationId == Some(9001)
+			&& b.app == Installed
+			&& b.account == Present
+			&& b.verifiedAt > 0
+	}
+
+	case "the proof maps each failure to its refusal" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [answer(500, "{}"), answer(404, "{}"), answer(200, "{\"id\":7,\"login\":\"ann\"}"), notFound(), answer(200, "{\"id\":7,\"login\":\"ann\"}"), installation(9001, 5001, "acme", "Organization", false), minted(), notFound(), answer(200, "{\"id\":7,\"login\":\"ann\"}"), installation(9001, 5001, "acme", "Organization", false), minted(), membership("admin", "active", 9999, 7), answer(200, "{\"id\":7,\"login\":\"ann\"}"), answer(500, "{}")]
+		let down <- Proofs.prove("acme", ann())
+		let changed <- Proofs.prove("acme", ann())
+		let noApp <- Proofs.prove("acme", ann())
+		let notOwner <- Proofs.prove("acme", ann())
+		let moved <- Proofs.prove("acme", ann())
+		let apiDown <- Proofs.prove("acme", ann())
+		expect down is ProofRefused(RefusedDown(_))
+		expect changed is ProofRefused(RefusedChanged)
+		expect noApp is ProofRefused(RefusedNoApp)
+		expect notOwner is ProofRefused(RefusedNotOwner)
+		expect moved is ProofRefused(RefusedChanged)
+		expect apiDown is ProofRefused(RefusedDown(_))
+	}
+
+	case "an unusable App refuses an organisation, and still proves a person's own login" {
+		stub Secrets.get(_) returns None
+		stub Fetch.send(_) returns each [answer(200, "{\"id\":7,\"login\":\"ann\"}"), answer(200, "{\"id\":7,\"login\":\"ann\"}")]
+		let org <- Proofs.prove("acme", ann())
+		let own <- Proofs.prove("ann", ann())
+		expect org is ProofRefused(RefusedOff)
+		expect own is Proved(_, _)
+	}
+
+	case "a person has ten GitHub checks an hour, then is limited, and the shared budget is spent at 600" {
+		let at = 1_800_000_000_000
+		let first <- CheckLimit.allow(7, at)
+		expect first is CheckAllowed
+		let nine <- [1, 2, 3, 4, 5, 6, 7, 8, 9].traverse((n) => CheckLimit.allow(7, at + n))
+		expect nine.all((v) => v is CheckAllowed)
+		let eleventh <- CheckLimit.allow(7, at + 10)
+		expect eleventh is PersonLimited
+		// Someone else is unaffected.
+		let other <- CheckLimit.allow(8, at + 11)
+		expect other is CheckAllowed
+		// The window is an hour: the same person's next hour starts afresh.
+		let later <- CheckLimit.allow(7, at + 3_600_000)
+		expect later is CheckAllowed
+		let fresh <- GitHubChecks(7).take(at + 3_600_001, 10)
+		expect fresh
+	}
+
+	case "the hour's budget answers before GitHub's own limit would" {
+		let at = 1_900_000_000_000
+		let spent <- GitHubChecks(0).take(at, 1)
+		expect spent
+		let refused <- GitHubChecks(0).take(at + 1, 1)
+		expect refused == false
+		let over <- CheckLimit.allow(9, at + 2)
+		expect over is CheckAllowed || over is BudgetSpent
+	}
+
+	case "a counter that starts later than now starts afresh rather than locking the key out" {
+		let now = 1_800_000_000_000
+		let first <- GitHubChecks(11).take(now, 1)
+		expect first
+		let locked <- GitHubChecks(11).take(now + 1, 1)
+		expect locked == false
+		let backwards <- GitHubChecks(11).take(now - 1_000, 1)
+		expect backwards
+	}
+
+	case "the install link is the App's page when the slug is one, and a pointer otherwise" {
+		expect installLink(
+			"bynk-registry"
+		) == " at https://github.com/apps/bynk-registry/installations/new"
+		expect installLink("") == " (find it by the registry's GitHub App name)"
+		expect installLink("Bad Slug") == " (find it by the registry's GitHub App name)"
+		expect installLink("a/b") == " (find it by the registry's GitHub App name)"
+		expect installLink("x".repeat(41)) == " (find it by the registry's GitHub App name)"
+		expect isAppSlug("registry-2")
+		expect !isAppSlug("Registry")
+	}
+}

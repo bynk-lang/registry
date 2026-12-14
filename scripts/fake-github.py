@@ -28,14 +28,54 @@ JSON body naming the account's `id`:
   gone      `on`: answer 404, as for a deleted account
   mismatch  `as`: answer about that other id
 
-    fake-github.py <port-file>
+The GitHub App (organisation claims, design 2026-12-13, S2): with an App id and
+its public key (`fake-github.py <port-file> <app-id> <public-key.pem>`) the fake
+answers the three calls a claim makes, and refuses an unverifiable App JWT:
+
+  GET  /orgs/{login}/installation            App JWT: the installation of the
+                                             organisation with that login, or 404
+  POST /app/installations/{id}/access_tokens App JWT: a fresh installation token
+                                             (201), never the same twice
+  GET  /organizations/{org_id}/memberships/{login}
+                                             installation token of that
+                                             organisation: the person's role and
+                                             state, or 404
+
+The JWT must be RS256, signed by the key for the App id (`openssl dgst -verify`),
+with `iss` the id, and at most ten minutes between `iat` and `exp`, in the
+future. A script sets the world up through `POST /_fake/<what>`:
+
+  org       `id`, `login`, `installation` (an id, or null for no App), `suspended`:
+            an organisation, replacing one with that id
+  member    `org`, `user`, `role` (`admin`, `member`, `billing_manager`) and `state`
+            (`active`, `pending`); `remove: true` drops the membership
+  orgrename `id`, `login`: the organisation's login from then on (the old one is
+            a 404, as GitHub's is for a renamed account)
+  orgfault  `id`, `at` (`installation`, `token`, `membership`), `status` (and an
+            optional `body`): that call answers it, as GitHub does when it fails;
+            a `null` status lifts it
+  orgbend   `id`, and `membership_org` and/or `membership_user`: the membership
+            answer names that id instead, as if the login had changed hands
+  orgdrop   `id`: the organisation is deleted (its installation and the account
+            answer 404)
+
+`GET /_fake/seen` answers every installation token minted and every JWT that
+verified, for a script to look for in answers and logs, what each verified call
+was (`calls`), and every request to the three endpoints, verified or not
+(`hits`); `POST /_fake/seenreset` clears it. `GET /user/{id}` answers an organisation too, by id.
+
+    fake-github.py <port-file> [<app-id> <public-key.pem>]
 
 It listens on a free localhost port and writes it to <port-file>.
 """
 import base64
 import hashlib
 import json
+import os
+import subprocess
 import sys
+import tempfile
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -56,7 +96,18 @@ EXTRA = [
     {"id": 110, "login": "hal"},
     {"id": 111, "login": "ivy"},
     {"id": 112, "login": "jay"},
+    # Owners, members and strangers of the fake organisations (organisation claims).
+    {"id": 113, "login": "kim"},
+    {"id": 114, "login": "lee"},
+    {"id": 115, "login": "max"},
+    {"id": 116, "login": "ned"},
+    {"id": 117, "login": "oz"},
+    {"id": 118, "login": "pat"},
+    {"id": 119, "login": "quin"},
+    {"id": 120, "login": "ray"},
 ]
+# Spare accounts, `u200` to `u299`, for scripts that need a fresh person each time.
+EXTRA += [{"id": 200 + i, "login": f"u{200 + i}"} for i in range(100)]
 EVERYONE = USERS + EXTRA
 queued = []  # ids the next device authorisations sign in, first to last
 cycled = [0]  # device authorisations that took the next of USERS
@@ -67,6 +118,14 @@ REPOSITORIES = {
     "conformance-fixture/gadgets": 888,
 }
 faults = {}  # id -> {"outage": bool, "gone": bool, "as": int}
+# The GitHub App: its id and public key (from the command line; unset, no JWT
+# verifies), the organisations, their memberships and every call seen.
+APP_ID = sys.argv[2] if len(sys.argv) > 2 else None
+APP_KEY = sys.argv[3] if len(sys.argv) > 3 else None
+orgs = {}  # id -> {"id", "login", "installation", "suspended", "faults", "bend"}
+members = {}  # (org id, user id) -> {"role", "state"}
+tokens = {}  # installation token -> org id
+seen = {"tokens": [], "jwts": [], "calls": [], "hits": []}
 OUTAGE_USER = "outage"
 OUTAGE_REPOSITORY = "conformance-fixture/outage"
 
@@ -87,9 +146,154 @@ class Fake(BaseHTTPRequestHandler):
         length = int(self.headers.get("content-length") or 0)
         return {k: v[0] for k, v in parse_qs(self.rfile.read(length).decode()).items()}
 
+    def app_control(self, what, body):
+        org = orgs.get(body.get("id"))
+        if what == "org":
+            orgs[body["id"]] = {
+                "id": body["id"], "login": body["login"],
+                "installation": body.get("installation"),
+                "suspended": bool(body.get("suspended")),
+                "faults": {}, "bend": {},
+            }
+        elif what == "member":
+            key = (body["org"], body["user"])
+            if body.get("remove"):
+                members.pop(key, None)
+            else:
+                members[key] = {"role": body.get("role", "member"), "state": body.get("state", "active")}
+        elif org is None:
+            return self.answer(404, {"message": "no such fake organisation"})
+        elif what == "orgrename":
+            org["login"] = body["login"]
+        elif what == "orgfault":
+            if body.get("status") is None:
+                org["faults"].pop(body["at"], None)
+            else:
+                org["faults"][body["at"]] = {"status": body["status"], "body": body.get("body", {"message": "fault"})}
+        elif what == "orgbend":
+            org["bend"] = {k: body[k] for k in ("membership_org", "membership_user") if k in body}
+        elif what == "orgdrop":
+            del orgs[body["id"]]
+        else:
+            return self.answer(404, {"message": "no such control"})
+        self.answer(200, {"ok": True})
+
+    def verified_jwt(self):
+        """The App JWT in `Authorization`, if it verifies; else None (and why)."""
+        auth = self.headers.get("authorization") or ""
+        if not auth.startswith("Bearer ") or APP_ID is None or APP_KEY is None:
+            return None
+        jwt = auth.removeprefix("Bearer ")
+        parts = jwt.split(".")
+        if len(parts) != 3:
+            return None
+        def decode(x):
+            return base64.urlsafe_b64decode(x + "=" * (-len(x) % 4))
+        try:
+            header, claims = json.loads(decode(parts[0])), json.loads(decode(parts[1]))
+            signature = decode(parts[2])
+        except Exception:
+            return None
+        if header.get("alg") != "RS256" or str(claims.get("iss")) != APP_ID:
+            return None
+        now = time.time()
+        if not (claims["iat"] <= now + 5 and claims["exp"] > now and claims["exp"] - claims["iat"] <= 600):
+            return None
+        with tempfile.TemporaryDirectory() as d:
+            data, sig = os.path.join(d, "data"), os.path.join(d, "sig")
+            open(data, "wb").write((parts[0] + "." + parts[1]).encode())
+            open(sig, "wb").write(signature)
+            ok = subprocess.run(
+                ["openssl", "dgst", "-sha256", "-verify", APP_KEY, "-signature", sig, data],
+                capture_output=True,
+            ).returncode == 0
+        if ok:
+            seen["jwts"].append(jwt)
+        return jwt if ok else None
+
+    def app_get(self):
+        """GET /orgs/{login}/installation, GET /organizations/{id}/memberships/{login}."""
+        parts = self.path.split("/")
+        if len(parts) == 5 and parts[1] == "orgs" and parts[3] == "installation" and parts[4] == "":
+            parts = parts[:4]
+        if (len(parts) == 4 and parts[1] == "orgs" and parts[3] == "installation") or (
+                len(parts) == 5 and parts[1] == "organizations" and parts[3] == "memberships"):
+            seen["hits"].append(self.path)
+        if len(parts) == 4 and parts[1] == "orgs" and parts[3] == "installation":
+            if self.verified_jwt() is None:
+                return self.answer(401, {"message": "A JSON web token could not be decoded"})
+            org = next((o for o in orgs.values() if o["login"] == parts[2]), None)
+            seen["calls"].append(["installation", parts[2]])
+            if org is not None and "installation" in org["faults"]:
+                f = org["faults"]["installation"]
+                return self.answer(f["status"], f["body"])
+            if org is None or org["installation"] is None:
+                return self.answer(404, {"message": "Not Found"})
+            return self.answer(200, {
+                "id": org["installation"],
+                "account": {"id": org["id"], "login": org["login"], "type": "Organization"},
+                "target_type": "Organization",
+                "repository_selection": "selected",
+                "suspended_at": "2026-12-14T09:00:00Z" if org["suspended"] else None,
+            })
+        if len(parts) == 5 and parts[1] == "organizations" and parts[3] == "memberships":
+            token = (self.headers.get("authorization") or "").removeprefix("Bearer ")
+            org_id = tokens.get(token)
+            if org_id is None:
+                return self.answer(401, {"message": "Bad credentials"})
+            seen["calls"].append(["membership", parts[2], parts[4]])
+            org = orgs.get(org_id)
+            if str(org_id) != parts[2] or org is None:
+                return self.answer(404, {"message": "Not Found"})
+            if "membership" in org["faults"]:
+                f = org["faults"]["membership"]
+                return self.answer(f["status"], f["body"])
+            user = next((u for u in EVERYONE if u["login"].lower() == parts[4].lower()), None)
+            m = members.get((org_id, user["id"])) if user else None
+            if m is None:
+                return self.answer(404, {"message": "Not Found"})
+            return self.answer(200, {
+                "state": m["state"], "role": m["role"],
+                "organization": {"id": org["bend"].get("membership_org", org["id"]), "login": org["login"]},
+                "user": {"id": org["bend"].get("membership_user", user["id"]), "login": user["login"]},
+            })
+        return False
+
+    def app_post(self):
+        """POST /app/installations/{id}/access_tokens."""
+        parts = self.path.split("/")
+        if len(parts) == 5 and parts[1] == "app" and parts[2] == "installations" and parts[4] == "access_tokens":
+            seen["hits"].append(self.path)
+            length = int(self.headers.get("content-length") or 0)
+            self.rfile.read(length)
+            if self.verified_jwt() is None:
+                return self.answer(401, {"message": "A JSON web token could not be decoded"})
+            org = next((o for o in orgs.values() if str(o["installation"]) == parts[3]), None)
+            seen["calls"].append(["token", parts[3]])
+            if org is not None and "token" in org["faults"]:
+                f = org["faults"]["token"]
+                return self.answer(f["status"], f["body"])
+            if org is None:
+                return self.answer(404, {"message": "Not Found"})
+            if org["suspended"]:
+                return self.answer(403, {"message": "This installation has been suspended"})
+            token = f"ghs_fake{len(seen['tokens'])}x{org['id']}"
+            tokens[token] = org["id"]
+            seen["tokens"].append(token)
+            return self.answer(201, {
+                "token": token, "expires_at": "2099-01-01T00:00:00Z",
+                "permissions": {"members": "read"},
+            })
+        return False
+
     def control(self, what):
         length = int(self.headers.get("content-length") or 0)
         body = json.loads(self.rfile.read(length) or b"{}")
+        if what == "seenreset":
+            seen.update({"tokens": [], "jwts": [], "calls": [], "hits": []})
+            return self.answer(200, {"ok": True})
+        if what in ("org", "member", "orgrename", "orgfault", "orgbend", "orgdrop"):
+            return self.app_control(what, body)
         user = next((u for u in EVERYONE if u["id"] == body.get("id")), None)
         if user is None:
             return self.answer(404, {"message": "no such fake user"})
@@ -108,6 +312,8 @@ class Fake(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path.startswith("/_fake/"):
             return self.control(self.path.removeprefix("/_fake/"))
+        if self.path.startswith("/app/") and self.app_post() is not False:
+            return
         form = self.form()
         if self.path == "/login/device/code":
             if not form.get("client_id"):
@@ -153,6 +359,10 @@ class Fake(BaseHTTPRequestHandler):
         self.answer(404, {"message": "Not Found"})
 
     def do_GET(self):
+        if self.path == "/_fake/seen":
+            return self.answer(200, seen)
+        if self.path.startswith(("/orgs/", "/organizations/")) and self.app_get() is not False:
+            return
         if self.path.startswith("/login/oauth/authorize"):
             query = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
             if (not query.get("client_id") or not query.get("state")
@@ -181,6 +391,9 @@ class Fake(BaseHTTPRequestHandler):
             wanted = self.path.removeprefix("/user/")
             user = next((u for u in EVERYONE if str(u["id"]) == wanted), None)
             if user is None:
+                org = orgs.get(int(wanted)) if wanted.isdigit() else None
+                if org is not None:
+                    return self.answer(200, {"id": org["id"], "login": org["login"], "type": "Organization"})
                 return self.answer(404, {"message": "Not Found"})
             fault = faults.get(user["id"], {})
             if fault.get("outage"):
@@ -201,8 +414,8 @@ class Fake(BaseHTTPRequestHandler):
             login = self.path.removeprefix("/users/")
             if login == OUTAGE_USER:
                 return self.answer(500, {"message": "Server Error"})
-            for user in USERS:
-                if user["login"] == login:
+            for user in EVERYONE:
+                if user["login"].lower() == login.lower():
                     return self.answer(200, user)
         self.answer(404, {"message": "Not Found"})
 

@@ -2,6 +2,16 @@ suite registry.store {
 	consumes bynk { Response, Secret, Secrets, Fetch, Random, Clock, Cookie }
 	consumes bynk.crypto { Crypto, Digest }
 
+	fn errorOf(body: Bytes) -> String {
+		match body.decodeUtf8() {
+			Some(text) => match Json.decode[Problem](text) {
+				Ok(p) => p.error,
+				Err(_) => "",
+			},
+			None => "",
+		}
+	}
+
 	// The web sign-in (#35, slice 2): the keys, the two login routes, the cookie
 	// reads, renew and sign-out, with GitHub stubbed. A case below the `system`
 	// tier skips the cookie seam (this service's `system` tier doesn't build at
@@ -804,7 +814,7 @@ suite registry.store {
 		}
 	}
 
-	case "a cookie claims the person's own login, and a claim of any other name stays claims_closed" {
+	case "a cookie claims the person's own login, and a claim of another name needs the App" {
 		stub Secrets.get(_) returns None
 		stub Fetch.send(_) returns Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":7,\"login\":\"ann\"}" })
 		let t0 <- Clock.now()
@@ -818,7 +828,7 @@ suite registry.store {
 			},
 			RequestHeaders.empty()
 		) by Web("7")
-		expect other is RawError(403, body, _) && body == claimsClosed("acme")
+		expect other is RawError(503, body, _) && errorOf(body) == "github_app_unavailable"
 		let unseen <- Organisation("acme").view(Operator)
 		expect unseen is None
 		// Naming an owner is an operator's act: a cookie never is one.
@@ -831,7 +841,7 @@ suite registry.store {
 			},
 			RequestHeaders.empty()
 		) by Web("7")
-		expect named is RawError(403, body, _) && body == claimsClosed("ann")
+		expect named is RawError(403, body, _) && body == operatorsOnly()
 		let mine <- account.POST(
 			"/_/account/orgs/:org",
 			"ann",
@@ -842,6 +852,60 @@ suite registry.store {
 			RequestHeaders.empty()
 		) by Web("7")
 		expect mine is Created(c) && c.org == "ann" && c.owner == "ann"
+	}
+
+	case "a cookie claims and binds an organisation its person owns, through the App; a bearer decides, and an invalid one is 401" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":7,\"login\":\"ann\"}" }), Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":9001,\"account\":{\"id\":5001,\"login\":\"acme\"},\"target_type\":\"Organization\",\"suspended_at\":null}" }), Ok(Response { status: 201, headers: Map.empty(), body: "{\"token\":\"ghs_x\"}" }), Ok(Response { status: 200, headers: Map.empty(), body: "{\"state\":\"active\",\"role\":\"admin\",\"organization\":{\"id\":5001},\"user\":{\"id\":7}}" }), Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":7,\"login\":\"ann\"}" }), Ok(Response { status: 200, headers: Map.empty(), body: "{\"id\":9002,\"account\":{\"id\":5002,\"login\":\"legacy\"},\"target_type\":\"Organization\",\"suspended_at\":null}" }), Ok(Response { status: 201, headers: Map.empty(), body: "{\"token\":\"ghs_y\"}" }), Ok(Response { status: 200, headers: Map.empty(), body: "{\"state\":\"active\",\"role\":\"admin\",\"organization\":{\"id\":5002},\"user\":{\"id\":7}}" })]
+		let t0 <- Clock.now()
+		let _ <- WebAccount(7).signIn("ann", t0)
+		// Bob's bearer beside Ann's cookie: Bob acts, and Bob owns nothing there.
+		let bobIn <- Accounts.signIn(GitHubUser { id: 8, login: "bob" })
+		let bob = RequestHeaders.of(["Authorization: Bearer ".concat(bobIn.token)])
+		let bogus = RequestHeaders.of(["Authorization: Bearer bynka_00ff"])
+		let bad <- account.POST(
+			"/_/account/orgs/:org",
+			"acme",
+			ClaimRequest {
+				block: false,
+				owner: None,
+			},
+			bogus
+		) by Web("7")
+		expect bad is RawError(401, _, _)
+		let badBind <- account.POST("/_/account/orgs/:org/bind", "acme", bogus) by Web("7")
+		expect badBind is RawError(401, _, _)
+		let none <- account.POST(
+			"/_/account/orgs/:org/bind",
+			"acme",
+			RequestHeaders.empty()
+		) by Visitor
+		expect none is RawError(401, _, _)
+		expect Fetch.send called 0 times
+		let mine <- account.POST(
+			"/_/account/orgs/:org",
+			"acme",
+			ClaimRequest {
+				block: false,
+				owner: None,
+			},
+			RequestHeaders.empty()
+		) by Web("7")
+		expect mine is Created(c)
+			&& c.org == "acme"
+			&& c.owner == "ann"
+			&& c.github.map((g) => g.kind) == Some("org")
+		// An organisation an operator claimed for her, bound by her cookie.
+		let _ <- Organisation("legacy").claim(ownerAnn(), false, None)
+		let asBob <- account.POST("/_/account/orgs/:org/bind", "legacy", bob) by Web("7")
+		expect asBob is RawError(403, _, _)
+		let bound <- account.POST(
+			"/_/account/orgs/:org/bind",
+			"legacy",
+			RequestHeaders.empty()
+		) by Web("7")
+		expect bound is Ok(c) && c.github.map((g) => g.id) == Some(5002)
 	}
 
 	case "a cookie blocks, adds and removes members, mints and revokes tokens, and registers and removes a trusted publisher, as its person" {
