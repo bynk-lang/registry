@@ -770,6 +770,11 @@ suite registry.store {
 		expect lapsed == false
 		let index <- Memberships(9).list()
 		expect index.length() == 20
+		expect index.any((n) => n == "acme") == false
+		let reservation <- GitHubBindings(9).held()
+		expect reservation == None
+		let reserved <- GitHubBindings(5001).held()
+		expect reserved == Some("acme")
 		let owned <- ClaimBudget.owned(9)
 		expect owned == 20
 		let _ <- ClaimLimits(9).set(21)
