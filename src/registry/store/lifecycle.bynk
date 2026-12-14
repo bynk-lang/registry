@@ -164,7 +164,11 @@ capability TrustedSweep {
 	account `accountId`, each repository asked by its id (`404` counts as gone); an
 	error when GitHub couldn't say for any one, so nothing is removed on a guess.
 	---
-	fn outsiders(org: String, accountId: Int) -> Effect[Result[List[TrustedPublisher], String]]
+	fn outsiders(
+		org: String,
+		accountId: Int,
+		now: Int
+	) -> Effect[Result[List[TrustedPublisher], String]]
 	---
 	Remove trusted publishers: un-indexed by repository, then dropped from the
 	organisation. Idempotent.
@@ -172,10 +176,24 @@ capability TrustedSweep {
 	fn drop(org: String, gone: List[TrustedPublisher]) -> Effect[()]
 }
 
-provides TrustedSweep = AgentTrustedSweep given GitHub {
-	fn outsiders(org: String, accountId: Int) -> Effect[Result[List[TrustedPublisher], String]] {
+provides TrustedSweep = AgentTrustedSweep given GitHub, CheckLimit {
+	fn outsiders(
+		org: String,
+		accountId: Int,
+		now: Int
+	) -> Effect[Result[List[TrustedPublisher], String]] {
 		let listed <- Organisation(org).trustedPublishers()
-		let judged <- listed.traverseAll((p) => outsider(p, accountId))
+		let judged <- listed.traverseAll(
+			(p) => {
+				let allowed <- CheckLimit.allowShared(now)
+				if allowed {
+					outsider(p, accountId)
+				} else {
+					let busy: Result[Option[TrustedPublisher], String] = Err("the registry's GitHub checks are busy; try again later")
+					Effect.pure(busy)
+				}
+			}
+		)
 		let failure = judged.filterMap((r) => match r {
 			Err(why) => Some(why),
 			Ok(_) => {
@@ -243,7 +261,7 @@ capability Settling {
 	couldn't say about a publisher's repository (nothing changed), or the name
 	can't go to `to` (a personal name goes only to its own account).
 	---
-	fn transfer(org: String, to: GitHubUser) -> Effect[Result[Transferred, String]]
+	fn transfer(org: String, to: GitHubUser, now: Int) -> Effect[Result[Transferred, String]]
 }
 
 provides Settling = AgentSettling given TrustedSweep {
@@ -284,7 +302,7 @@ provides Settling = AgentSettling given TrustedSweep {
 		found: BindingCheck,
 		now: Int
 	) -> Effect[Verified] {
-		let outs <- TrustedSweep.outsiders(org, b.id)
+		let outs <- TrustedSweep.outsiders(org, b.id, now)
 		match outs {
 			Err(why) => Effect.pure(VerifyDown(why)),
 			Ok(gone) => {
@@ -320,10 +338,10 @@ provides Settling = AgentSettling given TrustedSweep {
 		Effect.pure(VerifiedAs(stateName(b, lapsed), adopted, review))
 	}
 
-	fn transfer(org: String, to: GitHubUser) -> Effect[Result[Transferred, String]] {
+	fn transfer(org: String, to: GitHubUser, now: Int) -> Effect[Result[Transferred, String]] {
 		let at <- Organisation(org).binding()
 		let outs <- match at {
-			Some(b) => TrustedSweep.outsiders(org, b.id),
+			Some(b) => TrustedSweep.outsiders(org, b.id, now),
 			None => {
 				let unchecked: Result[List[TrustedPublisher], String] = Ok([])
 				Effect.pure(unchecked)

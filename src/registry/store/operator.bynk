@@ -993,7 +993,7 @@ service operator from http {
 							"application/json"
 						),
 						Ok(Some(user)) => {
-							let moved <- Settling.transfer(org, user)
+							let moved <- Settling.transfer(org, user, now.toEpochMillis())
 							match moved {
 								Err(why) => githubUnavailable[OperatorTransferred](why),
 								Ok(TransferredNow(_, members)) => Ok(OperatorTransferred {

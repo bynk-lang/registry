@@ -1984,4 +1984,161 @@ suite registry.store {
 		expect operator is RawError(401, _, _)
 		expect Fetch.send called 5 times
 	}
+
+	case "at adoption only a 404 for a publisher's repository is gone, and the owner id decides" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [who(5001, "acme"), who(7, "ann"), who(9, "zed"), installed(9001, 5001, "acme", false), minted(), gone(), member("admin", "active", 5001, 9), repo(777, 5001), gone()]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let ma <- Accounts.mint(Person(ann()), "acme", ["publish"], 30.days, "ann's", None)
+		let mb <- Accounts.mint(Person(bob()), "acme", ["publish"], 30.days, "bob's", None)
+		let ta = match ma {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let tb = match mb {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let pubIn = TrustedPublisher {
+			id: "p1",
+			repository: "acme/widgets",
+			repositoryId: "777",
+			workflow: ".github/workflows/release.yml",
+			environment: None,
+			can: ["publish"],
+		}
+		let pubOut = TrustedPublisher {
+			id: "p2",
+			repository: "mallory/gadgets",
+			repositoryId: "888",
+			workflow: ".github/workflows/release.yml",
+			environment: None,
+			can: ["publish"],
+		}
+		let _ <- Organisation("acme").addTrusted(Person(ann()), pubIn)
+		let _ <- Organisation("acme").addTrusted(Person(ann()), pubOut)
+		let _ <- TrustedRepository("777").add(TrustedEntry {
+			org: "acme",
+			publisherId: "p1",
+			workflow: ".github/workflows/release.yml",
+			environment: None,
+			can: ["publish"],
+		})
+		let _ <- TrustedRepository("888").add(TrustedEntry {
+			org: "acme",
+			publisherId: "p2",
+			workflow: ".github/workflows/release.yml",
+			environment: None,
+			can: ["publish"],
+		})
+		advance Clock by 25.hours
+		let adopted <- account.POST("/_/account/orgs/:org/verify", "acme", zedH) by Visitor
+		expect adopted is Ok(r) && r.adopted
+		let listed <- Organisation("acme").listedTrusted()
+		expect listed == ["p1"]
+		expect Fetch.send called 9 times
+	}
+
+	case "adoption's repository lookups spend the shared budget, and a spent budget leaves adoption and the publishers as they were" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [who(5001, "acme"), who(7, "ann"), who(9, "zed"), installed(9001, 5001, "acme", false), minted(), gone(), member("admin", "active", 5001, 9), repo(777, 5001)]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let ma <- Accounts.mint(Person(ann()), "acme", ["publish"], 30.days, "ann's", None)
+		let mb <- Accounts.mint(Person(bob()), "acme", ["publish"], 30.days, "bob's", None)
+		let ta = match ma {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let tb = match mb {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let pubIn = TrustedPublisher {
+			id: "p1",
+			repository: "acme/widgets",
+			repositoryId: "777",
+			workflow: ".github/workflows/release.yml",
+			environment: None,
+			can: ["publish"],
+		}
+		let pubOut = TrustedPublisher {
+			id: "p2",
+			repository: "mallory/gadgets",
+			repositoryId: "888",
+			workflow: ".github/workflows/release.yml",
+			environment: None,
+			can: ["publish"],
+		}
+		let _ <- Organisation("acme").addTrusted(Person(ann()), pubIn)
+		let _ <- Organisation("acme").addTrusted(Person(ann()), pubOut)
+		let _ <- TrustedRepository("777").add(TrustedEntry {
+			org: "acme",
+			publisherId: "p1",
+			workflow: ".github/workflows/release.yml",
+			environment: None,
+			can: ["publish"],
+		})
+		let _ <- TrustedRepository("888").add(TrustedEntry {
+			org: "acme",
+			publisherId: "p2",
+			workflow: ".github/workflows/release.yml",
+			environment: None,
+			can: ["publish"],
+		})
+		advance Clock by 25.hours
+		let at <- Clock.now()
+		let spent <- "x".repeat(598).chars().traverse((c) => GitHubChecks(0).take(
+			at.toEpochMillis(),
+			600
+		))
+		expect spent.all((v) => v)
+		let before <- Organisation("acme").binding()
+		let busy <- account.POST("/_/account/orgs/:org/verify", "acme", zedH) by Visitor
+		expect busy is RawError(502, body, _) && errorOf(body) == "github"
+		expect Fetch.send called 8 times
+		let listed <- Organisation("acme").listedTrusted()
+		expect listed.length() == 2
+		let after <- Organisation("acme").binding()
+		expect after == before
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.owner == ann()
+		let annTok <- Organisation("acme").status(Some(ta))
+		expect annTok.listed
+		let used <- GitHubChecks(0).take(at.toEpochMillis(), 600)
+		expect used == false
+	}
 }
