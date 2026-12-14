@@ -822,13 +822,26 @@ provides Teams = OrganisationTeams given GitHubTeams, CheckLimit {
 					let asked = batch.map((p) => TeamAsked { person: p.person, teams: [p.team] })
 					let answered <- GitHubTeams.ask(b, sources, asked)
 					let finished = covered >= people.length()
+					// In each failure below nothing is recorded, and the cursor moves past
+					// this batch, so an organisation GitHub always fails at (or has no App
+					// for) is passed over, not asked about again for ever; the pass goes on
+					// to the next. Only a spent budget (`TeamStepHeld`) holds the sweep.
 					match answered {
-						AskOff => Effect.pure(TeamStepFailed),
-						AskNoApp => Effect.pure(TeamStepFailed),
+						AskOff => {
+							let _ <- Organisation(org).teamProgress(
+								chosen.lastOrElse(last),
+								!finished || more
+							)
+							Effect.pure(TeamStepFailed)
+						},
+						AskNoApp => {
+							let _ <- Organisation(org).teamProgress(
+								chosen.lastOrElse(last),
+								!finished || more
+							)
+							Effect.pure(TeamStepFailed)
+						},
 						AskDown(_) => {
-							// Nothing is recorded, and the cursor moves past this batch,
-							// so an organisation GitHub always fails at is passed over, not
-							// asked about again for ever; the pass goes on to the next.
 							let _ <- Organisation(org).teamProgress(
 								chosen.lastOrElse(last),
 								!finished || more
