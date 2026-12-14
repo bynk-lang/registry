@@ -229,12 +229,14 @@ type RebuildRequest = {
 
 ---
 One batch of a rebuild: how many organisations it read, how many entries it
-wrote (an entry already there counts), whether that was the last batch
+wrote (an entry already there counts), how many owner entries it skipped because
+that person's owner index was full (`skipped`, #87), whether that was the last batch
 (`done`), and, if not, the `offset` to send next (`next`).
 ---
 type RebuildAnswer = {
 	organisations: Int,
 	entries: Int,
+	skipped: Int,
 	done: Bool,
 	next: Int,
 }
@@ -257,6 +259,7 @@ An organisation read for a rebuild: its name and the people to index.
 ---
 type Staged = {
 	name: String,
+	owner: Option[Int],
 	people: List[GitHubUser],
 }
 
@@ -764,8 +767,25 @@ service operator from http {
 							"application/json"
 						),
 						Reserved => {
-							let restored <- Organisation(org).restore(body)
-							if restored == OtherwiseClaimed {
+							// The owner index is written before the restore, as a claim
+							// does, and a restore that would take it past its bound is
+							// refused: the bound is what keeps every read of it small.
+							let room <- match body.owner {
+								Some(o) => Owned(o.id).add(org),
+								None => Effect.pure(true),
+							}
+							let restored <- if room {
+								Organisation(org).restore(body)
+							} else {
+								Effect.pure(OtherwiseClaimed)
+							}
+							if !room {
+								let _ <- match body.github {
+									Some(b) => NameBindings.releaseUnlessBound(b.id, org),
+									None => Effect.pure(()),
+								}
+								claimLimitReached[Acknowledged](ClaimLimitCeiling)
+							} else if restored == OtherwiseClaimed {
 								// Not this export's: the reservation goes back unless the
 								// name is bound to the account after all.
 								let _ <- match body.github {
@@ -1025,6 +1045,9 @@ service operator from http {
 										owner: user.login,
 										review: Review { members: members },
 									}),
+									Ok(TransferFull) => claimLimitReached[OperatorTransferred](
+										ClaimLimitCeiling
+									),
 									Ok(TransferNoOrg) => noSuchOrg[OperatorTransferred](org),
 									Ok(TransferPersonal) => personalNameElsewhere[OperatorTransferred](
 										org
@@ -1134,6 +1157,7 @@ service operator from http {
 					let state <- Organisation(n).snapshot()
 					Effect.pure(Staged {
 						name: n,
+						owner: state.owner.map((o) => o.id),
 						people: state.owner
 							.map((o) => [o])
 							.getOrElse([])
@@ -1145,9 +1169,16 @@ service operator from http {
 				let _ <- batch.traverse((o) => o.people.traverse((u) => Memberships(u.id).add(
 					o.name
 				)))
+				// The owner index too (#87): an owner past its bound is skipped, and
+				// counted, so the rebuild never writes what a claim would refuse.
+				let kept <- batch.traverse((o) => match o.owner {
+					Some(id) => Owned(id).add(o.name),
+					None => Effect.pure(true),
+				})
 				Ok(RebuildAnswer {
 					organisations: batch.length(),
 					entries: batch.sum((o) => o.people.length()),
+					skipped: kept.filter((k) => !k).length(),
 					done: afterBatch(body.offset, batch.length(), names.length()) == None,
 					next: body.offset + batch.length(),
 				})

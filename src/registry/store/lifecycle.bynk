@@ -320,15 +320,25 @@ provides Settling = AgentSettling given TrustedSweep {
 				}
 				let _ <- TrustedSweep.drop(org, gone)
 				let _ <- Memberships(adopter.id).add(org)
-				let adopted <- Organisation(org).adopt(adopter, checkedOwner)
-				match adopted {
-					NotAdoptable => Effect.pure(VerifyChanged),
-					AdoptedNow(ended, members) => {
-						let _ <- ended.traverse((id) => PublishToken(id).revoke())
-						let b <- Organisation(org).binding()
-						let lapsed <- Organisation(org).lapsed()
-						Effect.pure(VerifiedAs(stateName(b, lapsed), true, members))
-					},
+				let room <- Owned(adopter.id).add(org)
+				if !room {
+					Effect.pure(VerifyAtLimit(ClaimLimitCeiling))
+				} else {
+					let adopted <- Organisation(org).adopt(adopter, checkedOwner)
+					match adopted {
+						NotAdoptable => Effect.pure(VerifyChanged),
+						AdoptedNow(ended, members) => {
+							let _ <- if checkedOwner != adopter.id {
+								Owned(checkedOwner).remove(org)
+							} else {
+								Effect.pure(())
+							}
+							let _ <- ended.traverse((id) => PublishToken(id).revoke())
+							let b <- Organisation(org).binding()
+							let lapsed <- Organisation(org).lapsed()
+							Effect.pure(VerifiedAs(stateName(b, lapsed), true, members))
+						},
+					}
 				}
 			},
 		}
@@ -353,14 +363,28 @@ provides Settling = AgentSettling given TrustedSweep {
 			Err(why) => Effect.pure(Err(why)),
 			Ok(gone) => {
 				let _ <- TrustedSweep.drop(org, gone)
+				let previous <- Organisation(org).ownerId()
 				let _ <- Memberships(to.id).add(org)
-				let moved <- Organisation(org).transfer(to)
-				match moved {
-					TransferredNow(ended, members) => {
-						let _ <- ended.traverse((id) => PublishToken(id).revoke())
-						Effect.pure(Ok(moved))
-					},
-					other => Effect.pure(Ok(other)),
+				let room <- Owned(to.id).add(org)
+				if !room {
+					Effect.pure(Ok(TransferFull))
+				} else {
+					let moved <- Organisation(org).transfer(to)
+					match moved {
+						TransferredNow(ended, members) => {
+							let _ <- match previous {
+								Some(p) => if p != to.id {
+									Owned(p).remove(org)
+								} else {
+									Effect.pure(())
+								},
+								None => Effect.pure(()),
+							}
+							let _ <- ended.traverse((id) => PublishToken(id).revoke())
+							Effect.pure(Ok(moved))
+						},
+						other => Effect.pure(Ok(other)),
+					}
 				}
 			},
 		}

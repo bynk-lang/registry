@@ -707,8 +707,8 @@ to someone at their limit, and an operator's **claim for an owner**. An operator
 raises the person's limit first (below). Which names count: those the person is
 the registry owner of (a lapsed owner still is, and a blocked name counts); being a
 member of someone else's name doesn't. The count is made when asked, from the
-person's index (`Memberships`) and each organisation's own owner, and is never
-stored, so it can't drift from the names. Repeating a claim of a name one already
+person's owner index (`Owned`, below) and each organisation's own owner, and is
+never stored, so it can't drift from the names. Repeating a claim of a name one already
 owns is never refused for the limit: it isn't a further name. The only state is a
 limit an operator has set (`ClaimLimits`, keyed by GitHub id); none is the 20.
 
@@ -922,6 +922,34 @@ routes of "Signing in from the web UI", never by the publish API, the
 trusted-publishing exchange or the operator routes, which stay same-origin and
 take no cookie.
 
+**What a person's requests cost.** Owners add members without the member's
+consent, so the work a request does for a person must not grow with how many
+organisations added them (#87). Two things hold that:
+
+- **The owner index.** `Owned` (keyed by GitHub id) holds the names a person
+  *owns*, and only those; the claim limit reads that one agent, then asks each
+  name it holds who owns it. It is written like `Memberships`: an entry *before*
+  the ownership it announces (a claim, an adoption, an operator's claim or
+  transfer, a restore) and removed *after* the ownership it retracts (the previous
+  owner, on adoption or transfer), so a failure leaves an extra entry, never a
+  missing one, and an extra entry (a name never made, or one now someone else's)
+  counts for nothing because each is checked against its organisation. Reads never
+  prune it: that would race the write order. It never holds more than 1000 names
+  (`ClaimLimitCeiling`, the most a limit can be set to), which is what bounds every
+  read of it: a write that would take it past that is refused (`429 claim_limit`
+  for a claim, an adoption, a transfer or a restore) or, for the rebuild, skipped
+  and counted as `skipped`. When a person has fewer entries than their limit, no
+  organisation is asked at all. It is derived, so it isn't exported, and a
+  restore and the rebuild below fill it.
+- **A bounded list.** `GET /_/account/orgs` reads at most the first 101 entries
+  of the person's `Memberships` index (in the order they were added), asks those
+  organisations, and shows what is theirs by name, at most 100. `truncated` is
+  `true` whenever the index held more than 100 entries. So a person added to
+  thousands of organisations still gets an answer, but may be under-listed (an
+  entry in the window that no longer shows can hide a later real one); the list
+  says so and never prunes. A cap on how many organisations one person can belong to
+  would be a different rule, and is not made here.
+
 **A person's organisations.** `GET /_/account/orgs` reads a per-person index (the
 `Memberships` agent, keyed by GitHub id), because agents can't be listed. It is
 derived from the organisations, so it isn't exported; a restore rebuilds the
@@ -931,7 +959,7 @@ retracts (a removed member), and an added member is indexed again once added,
 so a failure part-way, or a removal racing the add, leaves an extra entry, never
 a missing one. The list asks each organisation for the person's role, so an
 extra entry shows nothing: a removed member, or a name the person never held,
-isn't listed. The list is **cut at 100** (`OrgListCap`), by name, so the same request always gives the same list, and `truncated` is `true` when there were more. A **blocked** organisation is listed, flagged `"blocked": true`,
+isn't listed. The list is **cut at 100** (`OrgListCap`), by name, so the same request always gives the same list, and `truncated` is `true` when there were more (and, when the index is longer than the 101 entries read, whenever it is: see "What a person's requests cost"). A **blocked** organisation is listed, flagged `"blocked": true`,
 to its members only, the rule `GET /_/account/orgs/<org>` follows. Only the
 owner's request indexes a member, and a claim of a name someone else holds
 indexes nothing.
@@ -946,8 +974,15 @@ of its own and a run can't stick at it:
 # Start at offset 0, then send each answer's `next` until `done` is true.
 curl -X POST https://<registry>/_/operator/memberships/rebuild -H "authorization: Bearer $OPERATE" \
   -H 'content-type: application/json' -d '{"offset":0}'
-#   200 — {"organisations": 20, "entries": 41, "done": false, "next": 20}
+#   200 — {"organisations": 20, "entries": 41, "skipped": 0, "done": false, "next": 20}
 ```
+
+The rebuild fills the owner index (`Owned`) as well. **After a deploy that adds it,
+run the rebuild once**: an organisation claimed before then isn't in anyone's
+owner index until it runs, so its owner's claim limit doesn't count it (there is no
+fallback scan, which would bring the unbounded work back). Production has no
+claimed organisations, so that gap is empty there today. `skipped` is how many
+owner entries it left out because that person already held 1000.
 
 Every write only adds an entry, so a repeat of any batch, or of the whole run,
 changes nothing already right, and a call that failed is finished by sending
@@ -955,7 +990,7 @@ the same offset again. The directory only grows, so an offset stays where it
 was, and an organisation claimed meanwhile indexes itself. A member removed
 between a batch's read and its write can be left with an extra entry, which the
 list filters. `scripts/check-upgrade.sh` proves that an upgrade from a tree
-without the index starts empty and that the rebuild fills it.
+without the index starts empty and that the rebuild fills it, the owner index included.
 
 **Names.** An organisation follows the manifest rule. A person's own claim is
 their lower-cased GitHub login (above). A short list is reserved
@@ -1096,7 +1131,8 @@ Cloudflare location and approximately:
 | 600 an hour | the whole registry | the same, shared (`GitHubBudget`): `429 busy`, before GitHub's own limit would turn every claim into a `502` |
 | 20 names | person (their GitHub id), raised by an operator | **owned names** (`ClaimLimit`): a claim, an adoption, a transfer or an operator's claim past it is `429 claim_limit`, refused before GitHub is asked (see "The claim limit") |
 | 3 teams | organisation | the teams it may name (`TeamLimit`): `409 teams_full` |
-| 100 organisations | a call | `GET /_/account/orgs` lists at most 100, by name, and says `truncated` |
+| 100 organisations | a call | `GET /_/account/orgs` lists at most 100, by name, and says `truncated`; it reads at most 101 index entries |
+| 1000 names | person | the owner index (`Owned`), the most a claim limit can be: a write past it is `429 claim_limit` (the rebuild skips it) |
 | 5 people a tick | organisation, in the daily sweep | the people who minted through a team asked about per tick (`TeamMinterBatch`); each, and the opening of GitHub, spends the shared budget |
 | 10 organisations a tick | the daily sweep | a bounded batch (`SweepBatch`), one tick an hour; each check spends the shared budget, and a tick that finds it spent defers the rest |
 

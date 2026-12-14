@@ -1431,6 +1431,28 @@ type = "String"
 path = "trusted#1.workflow"
 type = "String"
 
+[agents."registry.store.Owned"]
+version = 1
+floor = 1
+
+[[agents."registry.store.Owned".shapes]]
+version = 1
+additive = false
+
+[[agents."registry.store.Owned".shapes.fields]]
+name = "names"
+kind = "Cell"
+type = "List[String]"
+refinement = "List[String]"
+
+[[agents."registry.store.Owned".shapes.fields.paths]]
+path = "names"
+type = "List"
+
+[[agents."registry.store.Owned".shapes.fields.paths]]
+path = "names[]"
+type = "String"
+
 [agents."registry.store.PackageIndex"]
 version = 2
 floor = 1

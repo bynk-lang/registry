@@ -572,12 +572,26 @@ service account from http {
 												// leaves an extra entry (filtered at read), never a
 												// missing one.
 												let _ <- Memberships(me.id).add(org)
-												let claimed <- Organisation(org).claim(
-													me,
-													body.block,
-													Some(bound)
-												)
+												let room <- Owned(me.id).add(org)
+												let claimed <- if room {
+													Organisation(org).claim(
+														me,
+														body.block,
+														Some(bound)
+													)
+												} else {
+													Effect.pure(ClaimFull)
+												}
 												match claimed {
+													ClaimFull => {
+														let _ <- NameBindings.releaseUnlessBound(
+															bound.id,
+															org
+														)
+														claimLimitReached[ClaimAnswer](
+															ClaimLimitCeiling
+														)
+													},
 													ClaimedNow => {
 														let _ <- Directory(DirectoryKey).add(org)
 														// A claim that blocks hides any packages already under the
@@ -668,7 +682,16 @@ service account from http {
 							} else {
 								Memberships(user.id).add(org)
 							}
-							let claimed <- Organisation(org).claim(user, body.block, None)
+							let room <- if held {
+								Effect.pure(true)
+							} else {
+								Owned(user.id).add(org)
+							}
+							let claimed <- if room {
+								Organisation(org).claim(user, body.block, None)
+							} else {
+								Effect.pure(ClaimFull)
+							}
 							// The export finds organisations through the directory (R5.2);
 							// a refused claim adds nothing.
 							match claimed {
@@ -698,6 +721,7 @@ service account from http {
 									})
 								},
 								Taken => takenRefusal[ClaimAnswer](org),
+								ClaimFull => claimLimitReached[ClaimAnswer](ClaimLimitCeiling),
 							}
 						}
 					},
@@ -896,10 +920,15 @@ service account from http {
 		}
 		let seen <- Accounts.sessionOrWeb(headers.bearer(), web)
 		let Some(s) = seen else { signInFirst[OrgList]() }
-		let names <- Memberships(s.user.id).list()
+		// At most OrgListCap + 1 entries are read, so the work doesn't grow with how
+		// many organisations added this person (#87). More than that in the index
+		// says `truncated`; a stale entry in the window may hide a later real one,
+		// which is why it says so rather than pruning (that would race the write
+		// order).
+		let names <- Memberships(s.user.id).window(OrgListCap + 1)
 		let roles <- names.traverse((n) => Organisation(n).roleOf(s.user.id))
 		let listed = roles.filterMap((r) => r).sortBy((o) => o.name)
-		Ok(OrgList { orgs: listed.take(OrgListCap), truncated: listed.length() > OrgListCap })
+		Ok(OrgList { orgs: listed.take(OrgListCap), truncated: names.length() > OrgListCap })
 	}
 
 	@rateLimit(AccountLimit, key: clientIp)

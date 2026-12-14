@@ -382,6 +382,20 @@ else
     fail "the index isn't empty after an upgrade from a tree without one: ann $anns, bob $bobs"
   indexed=empty
 fi
+# The owner index (#87) is the same kind of state: a tree without it has none, so
+# the names ann owns count for nothing until the rebuild, and the rebuild fills it.
+# `owned` in an operator's claim-limit answer is read from that index.
+ann_name="$(field "$(expect 200 GET $route/account/me "$ann")" login)"
+owned_count() { # owned_count: how many names ann owns, as the claim limit counts them
+  field "$(expect 200 PUT "$route/operator/accounts/$ann_name/claim-limit" "$operator" '{"limit":20}')" owned
+}
+if git -C "$work/old" grep -q 'agent Owned' -- src; then
+  [[ "$(owned_count)" == 3 ]] || fail "the base keeps the owner index, but it isn't there after the upgrade"
+  owned_index=kept
+else
+  [[ "$(owned_count)" == 0 ]] || fail "the owner index isn't empty after an upgrade from a tree without one"
+  owned_index=empty
+fi
 expect 401 POST "$rebuild_path" - '{"offset":0}' >/dev/null
 expect 401 POST "$rebuild_path" "$ann" '{"offset":0}' >/dev/null
 expect 400 POST "$rebuild_path" "$operator" '{"offset":-1}' >/dev/null
@@ -390,12 +404,14 @@ written="$(rebuild)"
 lists
 [[ "$anns" == "$borg:owner,$org:owner,$held_org:owner" && "$bobs" == "$org:member,$held_org:member" ]] ||
   fail "after the rebuild: ann $anns, bob $bobs"
+[[ "$(owned_count)" == 3 ]] || fail "after the rebuild ann owns $(owned_count) names by the owner index, not three"
 [[ "$(rebuild)" == 5 ]] || fail "a repeat of the rebuild wasn't the same"
+[[ "$(owned_count)" == 3 ]] || fail "a repeat of the rebuild changed the owner index: $(owned_count)"
 lists
 [[ "$anns" == "$borg:owner,$org:owner,$held_org:owner" && "$bobs" == "$org:member,$held_org:member" ]] ||
   fail "a repeat of the rebuild changed the lists: ann $anns, bob $bobs"
 unset CALL_IP
-echo "check-upgrade: the people's index was $indexed across the upgrade; the rebuild fills it, and repeating it changes nothing"
+echo "check-upgrade: the people's index was $indexed and the owner index $owned_index across the upgrade; the rebuild fills both, and repeating it changes nothing"
 
 # 4b. Bound claims (S1). Every organisation the older tree made is unbound:
 # claimed or blocked, members and tokens kept, and it still publishes (the

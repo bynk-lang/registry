@@ -97,12 +97,15 @@ type Principal =
 	| Operator
 
 ---
-What a claim did.
+What a claim did. `ClaimFull` is never the organisation's answer: it is the
+caller's, when the person's owner index (`Owned`) had no room, so the claim
+wasn't made.
 ---
 type Claimed =
 	| ClaimedNow
 	| AlreadyYours(blocked: Bool)
 	| Taken
+	| ClaimFull
 
 ---
 What binding an organisation to its GitHub account did: bound it, found it
@@ -195,12 +198,15 @@ type Adopted =
 	| NotAdoptable
 
 ---
-What an operator's transfer of a name did.
+What an operator's transfer of a name did. `TransferFull` is the caller's, not
+the organisation's: the new owner's owner index (`Owned`) had no room, so
+nothing was moved.
 ---
 type Transferred =
 	| TransferredNow(ended: List[String], members: List[GitHubUser])
 	| TransferNoOrg
 	| TransferPersonal
+	| TransferFull
 
 ---
 Whether naming a team is possible for `who`, and for what (design 2026-12-13,
@@ -1191,6 +1197,17 @@ agent Organisation {
 		}
 	}
 
+	---
+	The owner's GitHub id, if the name is claimed: what an index entry that a
+	hand-over retracts is found by (#87).
+	---
+	on call ownerId() -> Effect[Option[Int]] {
+		match owner {
+			Some(o) => Effect.pure(Some(o.id)),
+			None => Effect.pure(None),
+		}
+	}
+
 	on call view(who: Principal) -> Effect[Option[OrgView]] {
 		let isMember <- match who {
 			Person(u) => members.contains(u.id),
@@ -1531,6 +1548,59 @@ agent Memberships {
 	on call list() -> Effect[List[String]] {
 		orgs
 	}
+
+	---
+	The first `limit` entries, in the order they were added: the window the list
+	route reads, so the work for a person never grows with how many organisations
+	added them (#87). Nothing is pruned here, so the write-order rule holds.
+	---
+	on call window(limit: Int) -> Effect[List[String]] {
+		let ns = orgs
+		ns.take(limit)
+	}
+}
+
+---
+The names a person owns, by GitHub id (#87): an index derived from the
+organisations, rebuilt by the operator's rebuild route, never exported. It holds
+owners only, so the claim limit reads one agent and not every organisation the
+person was added to. An entry is written before the ownership it announces and
+removed after the ownership it retracts, so a failure leaves an extra entry,
+never a missing one; `ClaimBudget` asks each organisation, so an extra entry
+counts for nothing. It never holds more than `ClaimLimitCeiling` names, which is
+what bounds every read of it: `add` refuses the one past that.
+---
+agent Owned {
+	key person: Int
+
+	store names: Cell[List[String]] = []
+
+	---
+	Whether the person now holds `org` in the index: `false`, and nothing written,
+	when it is new and the index is full.
+	---
+	on call add(org: String) -> Effect[Bool] {
+		let ns = names
+		if ns.any((n) => n == org) {
+			Effect.pure(true)
+		} else {
+			if ns.length() >= ClaimLimitCeiling {
+				Effect.pure(false)
+			} else {
+				let _ <- names.update((xs: List[String]) => xs.append(org))
+				Effect.pure(true)
+			}
+		}
+	}
+
+	on call remove(org: String) -> Effect[()] {
+		let _ <- names.update((xs: List[String]) => xs.filter((n) => n != org))
+		Effect.pure(())
+	}
+
+	on call list() -> Effect[List[String]] {
+		names
+	}
 }
 
 ---
@@ -1550,7 +1620,8 @@ A person's claim limit when an operator has set one (design 2026-12-13, S4):
 none stored means `ClaimLimit`. Only an operator's route writes it, so a person
 can't raise their own. Nothing else about the person is kept here, and the
 number of names they own is never stored: it is counted from their index and the
-organisations themselves (`ClaimBudget`), so it can't drift.
+organisations themselves (`ClaimBudget`, from the `Owned` index), so it can't
+drift.
 ---
 agent ClaimLimits {
 	key person: Int
@@ -1589,15 +1660,23 @@ capability ClaimBudget {
 
 provides ClaimBudget = OwnedNames {
 	fn reached(person: Int, org: String) -> Effect[Option[Int]] {
-		let names <- Memberships(person).list()
-		let roles <- names.filter((n) => n != org).traverse((n) => Organisation(n).roleOf(person))
-		let count = roles.filterMap((r) => r).filter((r) => r.role == "owner").length()
+		let entries <- Owned(person).list()
+		let others = entries.filter((n) => n != org)
 		let limit <- ClaimLimits(person).limit()
-		if count >= limit { Effect.pure(Some(limit)) } else { Effect.pure(None) }
+		// Fewer entries than the limit can't hold `limit` owned names, so no
+		// organisation is asked: an entry only ever adds to the count when it checks
+		// out, so the shortcut never undercounts.
+		if others.length() < limit {
+			Effect.pure(None)
+		} else {
+			let roles <- others.traverse((n) => Organisation(n).roleOf(person))
+			let count = roles.filterMap((r) => r).filter((r) => r.role == "owner").length()
+			if count >= limit { Effect.pure(Some(limit)) } else { Effect.pure(None) }
+		}
 	}
 
 	fn owned(person: Int) -> Effect[Int] {
-		let names <- Memberships(person).list()
+		let names <- Owned(person).list()
 		let roles <- names.traverse((n) => Organisation(n).roleOf(person))
 		Effect.pure(roles.filterMap((r) => r).filter((r) => r.role == "owner").length())
 	}
