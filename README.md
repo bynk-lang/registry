@@ -63,6 +63,7 @@ service is seen there before it is released.
 | `src/registry/store/account_tokens.bynk` | Account and publish tokens: the `Session` and `PublishToken` agents, and `Accounts`, which signs people in and mints and revokes publish tokens |
 | `src/registry/store/web_session.bynk` | The web sign-in's state (#35): the `WebAccount` agent (login, the absolute-cap clock and the renewal throttle), the key checks, and the return-path rules; its two cookie actors, `Web` and `LoginState`, are in `accounts.bynk` with the routes that issue them |
 | `src/registry/store/github.bynk` | GitHub: the device flow, the lookups of a user (by login, or by id), and of a repository, `Claimants`, and the GitHub App: the JWT (`AppJwt`, RS256), the installation token and membership check (`GitHubApp`), and `Proofs`, the one proof a claim and a bind share |
+| `src/registry/store/lifecycle.bynk` | The life of a GitHub binding (see "The life of a binding"): the freshness check before management, `verify` and adoption, the daily sweep (`BindingSweep`, the `sweepTick` cron) and the tokens a lapse ends |
 | `src/registry/store/problems.bynk` | The refusals every service shares: the protocol's `{"error", "message"}` body, and the answers for a refused token, a missing session or organisation, a refused change and GitHub failing |
 | `src/registry/store/operator.bynk` | The operator routes: the takedown, its `Takedowns` log, and restoring an organisation, the rebuild of the people's index (`/_/operator/memberships/rebuild`), and the catalogue's backfill (`/_/operator/catalogue/backfill`) |
 | `src/registry/store/catalogue.bynk` | The package catalogue (#30): a package's row, the document assembled from the rows, the `CatalogueWriter` and `Catalogue` agents, the minute tick and `GET /_/status/catalogue` (see "Catalogue") |
@@ -81,7 +82,7 @@ service is seen there before it is released.
 | `scripts/check-publish.sh` | The publish API end to end, as CI runs it |
 | `scripts/check-publication.sh` | The publication rule end to end, as CI runs it |
 | `scripts/check-accounts.sh` | Accounts end to end, against `scripts/fake-github.py`, as CI runs it |
-| `scripts/check-claims.sh` | Organisation claims through the GitHub App end to end, against `scripts/fake-github.py` acting as a GitHub App that verifies the RS256 JWT: every refusal, ids matching, concurrent claims, `bind`, the App's secrets failing closed (unset, empty, blank, unparseable), and that no key, token or JWT is in an answer or a log |
+| `scripts/check-claims.sh` | Organisation claims through the GitHub App end to end, against `scripts/fake-github.py` acting as a GitHub App that verifies the RS256 JWT: every refusal, ids matching, concurrent claims, `bind`, the lifecycle through the sweep's cron (an owner removed and a current owner adopting, an uninstalled and reinstalled App, a rename, a deleted account re-registered, GitHub failing, at most ten organisations a tick, a pass run twice, the operator's `bind` and `owner`), the App's secrets failing closed (unset, empty, blank, unparseable), and that no key, token or JWT is in an answer or a log |
 | `scripts/check-web-signin.sh` | The web sign-in end to end under `bynk dev`: the redirect flow and its refusals, the cookie seam with cookies the script signs, the Origin cases (on renew, sign-out and every state-changing person route), renew, sign-out and sign-out-everywhere, a key rotation, and each unusable key or missing client secret, as CI runs it |
 | `scripts/check-cookie-routes.sh`, `scripts/test-check-cookie-routes.sh` | The cookie guard (#35): lists, by route, the only routes that may take a web cookie, and fails CI if any other (the publish API, the trusted exchange, the operator routes, an unlisted account route) gains one; the test proves it catches each kind, as CI runs it |
 | `scripts/check-trusted.sh` | Trusted publishing end to end, against `scripts/fake-oidc.mjs`, as CI runs it |
@@ -546,7 +547,7 @@ here already lies (`design/2026-12-13-github-claims.md`):
   own through the App). It answers as a claim does, `409 already_bound` for a
   bound organisation (binding is one way) or an account that holds another name,
   `403 forbidden` for anyone but the registry's owner (an operator token too: an
-  operator binds, in a later slice, through the operator routes) and `403
+  operator binds through `POST /_/operator/orgs/<org>/bind`, below) and `403
   reserved` for a reserved name.
 - **An operator's claim is unbound**: `owner` names the GitHub login who
   becomes the owner, and proves nothing about GitHub. So are the organisations
@@ -554,7 +555,8 @@ here already lies (`design/2026-12-13-github-claims.md`):
   view says which: `GET /_/account/orgs/<org>` has a `github` field, which is
   `{"kind":"None"}` for an unbound organisation and `{"kind":"Some","value":
   {"kind":"user" | "org","id","login","verifiedAt","state"}}` for a bound one
-  (`state` is `current`; the toolchain writes every `Option` this way). A claim's
+  (`state` is `current`, `app_missing`, `owner_lapsed` or `gone`, as "The life of
+  a binding" below says; the toolchain writes every `Option` this way). A claim's
   `201` carries the same `github` (`kind`, `id`, `login`).
 - **Every refusal changes nothing**: no owner, no membership index entry, no
   directory entry, no reservation. A reservation of the account's one name
@@ -564,9 +566,92 @@ here already lies (`design/2026-12-13-github-claims.md`):
   the winner's reservation alone); a repeat of an interrupted claim finishes it.
 - **GitHub failing fails closed**, as everywhere (see "When GitHub fails").
 
-A binding is checked when it is made. Re-checking it later (an owner removed
-from GitHub, the App uninstalled, a renamed or deleted organisation) is not built
-yet.
+**The life of a binding** (`design/2026-12-13-github-claims.md`, D9). A binding
+is checked when it is made and again later, because GitHub changes: an owner
+leaves, the App is uninstalled, an organisation is renamed or deleted. Every
+check starts **from the binding's ids, never its name**: the account's current
+login by id (`GET /user/<id>`, which answers for organisations too), the
+installation by its id (`GET /app/installations/<id>`, App JWT) and the owners'
+memberships by the organisation's id, and an answer about another id is never
+believed. **Only GitHub's `404` is a finding** (the account is gone, the
+installation is gone, the person is no owner). Any other failure (a `5xx`, a
+`403`, a `429`, an unreadable answer, no answer) or an App that isn't set up is
+"GitHub is down": **it changes nothing**, never lapses an owner, marks an App
+missing or ends a token.
+
+| What GitHub shows | The registry's state | What it does |
+|---|---|---|
+| a rename | `current`, with the login refreshed | nothing breaks: the registry name is the package namespace in every lock and stays; the login is shown as GitHub has it, and the old login's new owner is `409 taken` |
+| the registry owner is no longer an active owner (a `404` membership, or `role` other than `admin`, or not `active`) | `owner_lapsed` | the owner's **management is refused** (`403 owner_lapsed`: block, members, tokens, trusted publishers) and the **tokens they minted end**, as a removed member's do; they still revoke what they minted; **members and publishing carry on**, and a current owner of the GitHub account may **adopt** the name (below) |
+| the App is uninstalled or suspended (the installation is a `404`, the account still answers) | `app_missing`, since the first check that found it so | **management is refused for everyone** (`409 app_not_installed`: block, members, tokens, trusted publishers; revoking stays allowed, as it only reduces access); publishing and the trusted exchange carry on. **After 7 days with the App still missing, the tokens the registry owner minted end**, because membership can't be read to tell whether they left; other members' tokens stay. A reinstall (it has a new installation id, found through the organisation's login and accepted only if it is the bound account's) and `verify` restore management, not the ended tokens |
+| the account is deleted (`GET /user/<id>` is a `404`) | `gone` | **nothing is refused**: packages, members, tokens and the owner's management carry on, so existing locks keep resolving; checking ends, no new person can adopt it, and a GitHub organisation registered again under the old name has a new id and inherits nothing (`409 taken`; its owners' `verify` is `409 account_gone`). An operator may bind the name again (below) |
+
+**When it is checked.**
+
+- **Lazily, before management.** Adding or removing a member, blocking or
+  unblocking, minting a token, and registering or removing a trusted publisher
+  first re-check a binding **verified more than 24 hours ago**, for a person who
+  is a member (a stranger asks GitHub nothing). It costs one of the person's
+  hourly GitHub checks (see "Limits"): `429` if spent. A check GitHub can't
+  answer is **`502 github` and the action isn't done**; it isn't asked again for
+  five minutes. An operator's request, an unbound organisation, a deleted
+  account and a binding verified today ask nothing. **Publishing, the trusted
+  exchange and reading never wait on GitHub.** With the App's id or key unset
+  there is nothing to ask, and management goes on as it did.
+- **Daily, by a sweep.** A cron (`47 * * * *`, `src/registry/store/lifecycle.bynk`)
+  checks **at most ten organisations a tick** (`BindingSweep` keeps the cursor);
+  a pass starts a day after the last began and visits every organisation in the
+  directory, so a lapsed owner's tokens end even when no one touches the
+  organisation. It spends the registry's shared hour of GitHub checks (600, see
+  "Limits"), so a flood can't starve people's claims and a tick that finds the
+  budget spent defers its organisations to the next. A tick with no pass due, or a
+  pass run again, changes nothing more. It needs no new Cloudflare resource: it is a
+  third cron beside the export's and the catalogue's, in no `bynk.toml` or
+  `bynk.deploy.lock` setting.
+
+**`POST /_/account/orgs/<org>/verify`.** The registry's owner, or any current
+owner of the bound GitHub account, signed in as themselves (account token or web
+session; an operator is `403`), re-runs the check: it refreshes the login and the
+verification, clears `app_missing` after a reinstall, and answers `{"state",
+"adopted", "review": {"members"}}`. When the registry's owner has lapsed and the
+caller is a current owner of the account, it **adopts** the name:
+
+- the caller becomes the registry's owner and a member, and `owner_lapsed` clears;
+- the tokens the lapsed owner minted end (the sweep may have ended them already);
+- **every trusted publisher whose repository isn't under the bound GitHub
+  account is removed** (each repository asked of GitHub by its id, because a
+  lapsed owner could have pointed one at their own repository; if GitHub can't
+  say, nothing changes and the answer is `502`). The new owner registers again what
+  they want;
+- **members stay**, the lapsed owner's own membership included, since who added
+  whom isn't stored; `review.members` lists them for the adopter to look at. Until
+  someone adopts, a lapsed owner's members and trusted publishers still work: that
+  residual is the design's (D10).
+
+Refused before GitHub is asked: `401`, `403 forbidden` (an operator), `404`, `409
+not_bound` (bind it first), `409 account_gone`, `429`. After it: `403 not_owner`
+(the caller isn't a current owner of the account, or is the lapsed owner), `409
+app_not_installed`, `409 github_changed`, `502 github`, `503
+github_app_unavailable`. **Every refusal changes nothing**: only the registry's
+owner's `verify`, or a current owner's, records what GitHub said.
+
+**The operator's routes** (`operate`, bearer only: a cookie, a person's token or
+no credential is `401`, and the cookie guard keeps them off its list):
+
+```bash
+# Bind an unbound organisation to a GitHub account on an operator's word. GitHub is asked for
+# the account by its id; an organisation needs the App installed on it. A name whose account is
+# gone is bound again, the one binding that moves.
+curl -X POST https://<registry>/_/operator/orgs/acme/bind -H "authorization: Bearer $OPERATOR" -H 'content-type: application/json' \
+  -d '{"kind":"org","id":5001}'        # or {"kind":"user","id":…}
+#   200 — {"org", "github": {"kind", "id", "login"}}; 404 no such name or GitHub account; 409 already_bound,
+#   app_not_installed, personal_name; 429 busy; 502 github
+# Transfer a name to another owner (the dispute route; there is no automatic transfer).
+curl -X POST https://<registry>/_/operator/orgs/acme/owner -H "authorization: Bearer $OPERATOR" -H 'content-type: application/json' \
+  -d '{"owner":"<github-login>"}'
+#   200 — {"org", "owner", "review": {"members"}}: the new owner, the previous owner's tokens ended, members kept,
+#   a bound organisation's trusted publishers outside the account removed; a personal name goes only to its own account
+```
 
 An unauthenticated request is still `401`. The names no login maps to, the
 reserved ones and disputes are the registry's operators': ask them.
@@ -584,6 +669,10 @@ curl -X POST https://<registry>/_/account/login/poll -H 'content-type: applicati
 curl -X POST https://<registry>/_/account/orgs/<your-github-login-or-organisation-in-lower-case> -H "authorization: Bearer $ACCOUNT" -H 'content-type: application/json' -d '{"block":false}'
 # The registry owner of an unbound organisation binds it, by the same proof.
 curl -X POST https://<registry>/_/account/orgs/acme/bind -H "authorization: Bearer $ACCOUNT"
+# Re-check a bound organisation (its owner, or a current owner of its GitHub account); a current owner
+# adopts the name when its registry owner has lapsed (see "The life of a binding").
+curl -X POST https://<registry>/_/account/orgs/acme/verify -H "authorization: Bearer $ACCOUNT"
+#   200 — {"state": "current", "adopted": false, "review": {"members": []}}
 # An operator claims a name no login maps to, or a reserved one, for its owner (unbound);
 # the owner then adds a member and mints a publish token.
 curl -X POST https://<registry>/_/account/orgs/acme -H "authorization: Bearer $OPERATOR" -H 'content-type: application/json' -d '{"block":false,"owner":"<github-login>"}'
@@ -603,9 +692,11 @@ curl -X POST https://<registry>/_/account/orgs/acme/tokens -H "authorization: Be
 | `GET /_/account/me` | the session | who is signed in: `{"id", "login", "expiresAt"}` (`expiresAt` in epoch milliseconds, as at sign-in; for a web session it is the end of the 30-day cap, the latest it can last). `401` for no credential, a malformed or unknown token, a lapsed or signed-out session and an operator token: it is about people, and doesn't say what kind of credential it was given. Never echoes either; `no-store` |
 | `POST /_/account/orgs/<org>` `{"block", "owner"?}` | a person (an account token or a web session), for their own GitHub login's name or an organisation they own; an operator, for someone (`owner`) | claim a free name; `block: true` holds it without publishing. A person's claim is bound to their GitHub account (see above): `201` with `github`, or `400 unmappable`, `403 reserved`, `403 forbidden` (naming an owner), `403 not_owner`, `409 taken`, `409 already_bound`, `409 app_not_installed`, `409 github_changed`, `429 rate_limited`, `429 busy`, `502 github`, `503 github_app_unavailable`. An operator's is unbound |
 | `POST /_/account/orgs/<org>/bind` | the registry owner of an unbound organisation, signed in as themselves (account token or web session) | bind it to its GitHub account by the same proof as a claim: `200` with `github`; the refusals of a claim, `409 already_bound` once bound, `403 forbidden` for anyone else (an operator token too), `404` for a name they can't see |
+| `POST /_/account/orgs/<org>/verify` | the registry owner, or a current owner of the bound GitHub account (account token or web session) | re-run the check of a bound organisation, and adopt the name if its owner has lapsed: `200 {"state", "adopted", "review"}` (see "The life of a binding") |
+| `POST /_/operator/orgs/<org>/bind`, `POST /_/operator/orgs/<org>/owner` | an operator (`operate`); bearer only | bind an unbound name to a GitHub account by id, and transfer a name (see "The life of a binding") |
 | `GET /_/account/orgs` | the session | the organisations the person owns or belongs to: `[{"name", "role": "owner" \| "member", "blocked"}]`, by name. An operator token, as no credential, is `401`; `no-store` |
 | `GET /_/account/orgs/<org>` | members (token or web session) | the owner, members, whether it is blocked, its tokens (never the tokens themselves), its trusted publishers, and `github`: what the name is bound to, if anything; `no-store` |
-| `PUT /_/account/orgs/<org>/blocked` `{"blocked"}` | the owner (token or web session) | block or unblock; the catalogue's document follows on the next read (see "Catalogue") |
+| `PUT /_/account/orgs/<org>/blocked` `{"blocked"}` | the owner (token or web session) | block or unblock; the catalogue's document follows on the next read (see "Catalogue"). This and the members, tokens and trusted-publisher routes below re-check a stale binding first and are refused when the owner has lapsed or the App is missing (see "The life of a binding") |
 | `PUT /_/account/orgs/<org>/members/<login>` | the owner (token or web session) | add a member (stored by GitHub's numeric id) |
 | `DELETE /_/account/orgs/<org>/members/<id>` | the owner (token or web session) | remove a member (the owner stays) |
 | `POST /_/account/orgs/<org>/tokens` `{"can", "days", "note"}` | members (token or web session) | mint a publish token for 1 to 365 days |
@@ -663,7 +754,7 @@ its 30-day `bynka_…` token are unchanged for the CLI.
   `GET /_/account/orgs`, `GET /_/account/orgs/<org>`, `POST
   /_/account/session/renew`, `DELETE /_/account/session` and `DELETE
   /_/account/sessions` read it, and so do the
-  routes where a person changes something: claim, `bind`, `blocked`, members,
+  routes where a person changes something: claim, `bind`, `verify`, `blocked`, members,
   publish tokens, and trusted publishers (register and delete). On those, a
   cookie acts as its person exactly as that person's account token would: a
   person's claim is the same whatever the credential (their own login's name, or
@@ -705,6 +796,19 @@ of it, `403 not_owner`). If GitHub can't be reached, answers any other status (a
 `GITHUB_API_TOKEN`) or answers something unreadable, the request is `502 github`,
 as a sign-in GitHub fails is, and never repeats what GitHub said. Nothing is
 added, claimed, bound or registered, so it is safe to retry.
+
+**The lifecycle fails the same way, and never on a guess.** The freshness check
+before management, `verify` and an operator's `bind` or `owner` are `502 github`
+when GitHub can't be asked or answers anything but `200` or `404`, and nothing
+changes: a `403`, a `429`, a `5xx`, an unreadable answer or no answer never lapses an
+owner, marks the App missing, marks an account gone or ends a token. A failed
+freshness check isn't repeated for five minutes. **The daily sweep is the same:
+a tick in which GitHub fails leaves every organisation as it was** (its
+organisations are tried again on the next pass), and a sweep with the App's id or
+key unset changes nothing and asks nothing of GitHub for an organisation. Only a
+`404` is a finding: for the account (`gone`), for the installation (`app_missing`)
+and for the membership (`owner_lapsed`). Publishing, the trusted exchange and
+reading never call GitHub.
 
 **From a browser (CORS, #29).** The account API and the trusted-publishing
 routes answer a browser only from the registry web UI's origins, with
@@ -819,7 +923,12 @@ maintainer under the organisation that runs the registry:
   the App id, ten minutes at most), asks GitHub for the organisation's
   installation, mints an installation token for it, reads the person's
   membership, and drops the token: nothing GitHub-shaped is stored or logged.
-  The key never leaves the signing step as text.
+  The key never leaves the signing step as text. A re-check (the freshness
+  check, `verify` and the sweep) asks by id instead: the account's login
+  (`GET /user/<id>`), the installation (`GET /app/installations/<id>`, and, if
+  that is a `404`, `GET /orgs/<login>/installation` for a reinstall), an
+  installation token, and the registry owner's membership by organisation id (and
+  a person's who runs `verify`), at most seven requests.
   `scripts/check-claims.sh` runs it all against a fake App that verifies the
   signature with `openssl`.
 
@@ -891,6 +1000,7 @@ Cloudflare location and approximately:
 | 10 a minute | repository (the token's `repository_id`) | the trusted-publishing exchange |
 | 10 an hour | signed-in person (their GitHub id) | **GitHub checks**: a claim or a bind that reaches GitHub (`GitHubCheckLimit`): `429 rate_limited` |
 | 600 an hour | the whole registry | the same, shared (`GitHubBudget`): `429 busy`, before GitHub's own limit would turn every claim into a `502` |
+| 10 organisations a tick | the daily sweep | a bounded batch (`SweepBatch`), one tick an hour; each check spends the shared budget, and a tick that finds it spent defers the rest |
 
 The two GitHub-check limits are **exact counters in an agent** (`GitHubChecks`:
 a window of one hour, per person, and one shared key), not Cloudflare limiters,
@@ -899,7 +1009,10 @@ which count over 10 or 60 seconds only and each need a namespace id in
 refusals that need no GitHub answer (a name held, reserved or unmappable, a
 bind of someone else's organisation), whether GitHub then answers or not; the
 person's limit is asked first, so one person can't spend the registry's budget
-beyond their ten. A refused check asks GitHub nothing.
+beyond their ten. A refused check asks GitHub nothing. So does `verify`, and so
+does the lazy re-check before management of a binding older than a day (the
+person's own); the sweep and an operator's `bind` or `owner` spend the shared
+budget alone, since no person asked.
 
 Past one of the others, a request is `429 rate_limited`. The account and operator limit is
 the router's (`@rateLimit(AccountLimit, key: clientIp)`): it is asked before the

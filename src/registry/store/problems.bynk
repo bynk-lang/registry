@@ -141,6 +141,17 @@ fn operatorsBindElsewhere() -> Bytes {
 }
 
 ---
+`verify` signed in as an operator: it asks whether a person is an owner of the
+GitHub account, so it is a person's. An operator's routes are `bind` and `owner`.
+---
+fn operatorsVerifyElsewhere() -> Bytes {
+	problem(
+		"forbidden",
+		"verify asks whether a person owns the GitHub account: an organisation's owner runs it, signed in as themselves"
+	)
+}
+
+---
 The hour's GitHub checks of one person are spent (`GitHubCheckLimit`): `429`,
 nothing was asked of GitHub.
 ---
@@ -297,6 +308,24 @@ fn refusedChange[T](c: Changed, org: String) -> HttpResult[T] {
 			problem("owner_stays", "the owner can't be removed from `\(org)`"),
 			"application/json"
 		),
+		OwnerLapsed => RawError(
+			Forbidden,
+			problem(
+				"owner_lapsed",
+				"the owner of `\(org)` is no longer an owner of its GitHub account: a current owner of it runs `verify` to adopt the name"
+			),
+			"application/json"
+		),
+		AppRemoved => RawError(
+			Conflict,
+			problem(
+				"app_not_installed",
+				"the registry's GitHub App was removed from `\(org)`'s GitHub account: an owner reinstalls it"
+					.concat(installLink(GitHubAppSlug))
+					.concat(", then runs `verify`")
+			),
+			"application/json"
+		),
 		_ => noSuchOrg[T](org),
 	}
 }
@@ -306,4 +335,32 @@ fn changedAnswer(c: Changed, org: String) -> HttpResult[Acknowledged] {
 		Done => Ok(Acknowledged { ok: true }),
 		_ => refusedChange[Acknowledged](c, org),
 	}
+}
+
+---
+Why management stopped at the freshness check (design D9): GitHub couldn't be
+asked (`502`, nothing done), or the hour's checks are spent (`429`).
+---
+fn freshRefusal[T](f: Freshness) -> HttpResult[T] {
+	match f {
+		FreshFailed(why) => githubUnavailable[T](why),
+		FreshLimited => checkLimited[T](),
+		FreshBusy => githubBusy[T](),
+		FreshOk => problemAt500[T]("the freshness check went wrong"),
+	}
+}
+
+---
+A personal name belongs to its own GitHub account: it can't be bound to, or
+transferred to, another.
+---
+fn personalNameElsewhere[T](org: String) -> HttpResult[T] {
+	RawError(
+		Conflict,
+		problem(
+			"personal_name",
+			"`\(org)` is a personal name: it belongs to its own GitHub account, and to no one else's"
+		),
+		"application/json"
+	)
 }

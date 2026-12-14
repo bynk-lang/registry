@@ -31,6 +31,18 @@
 #   7. Nothing GitHub-shaped leaks: the private key (in any form it was given),
 #      every installation token and every JWT the fake saw are in no answer
 #      and no log.
+#   8. The lifecycle (slice S3), through the daily sweep (`bynk dev`'s cron, a tick
+#      at a time): an owner removed from GitHub (their tokens end, their
+#      management is refused, members and publishing carry on, and a current owner
+#      adopts the name through `verify`, which removes a trusted publisher outside
+#      the account); an uninstalled App (management refused, tokens kept inside
+#      the grace, a reinstall under a new installation id and `verify` restore
+#      it); a rename (the login is refreshed by id, the name stays); a deleted
+#      account, and its name registered anew (nothing inherited); GitHub failing
+#      (nothing changes); a tick checks at most ten organisations, and a pass
+#      run twice changes nothing; the operator's `bind` and `owner` routes and
+#      their refusals. The 24-hour freshness and the seven-day grace need a
+#      clock, so tests/lifecycle.bynk proves those.
 #
 #   BYNK=<path to bynk> scripts/check-claims.sh
 #
@@ -114,7 +126,7 @@ serve() {
   logs=$((logs + 1))
   rm -f "$work/ready.json"
   setsid "$bynk" dev "$here" --ready-json "$work/ready.json" -- \
-    --persist-to "$persist" \
+    --persist-to "$persist" --test-scheduled \
     --var "REGISTRY_SIGNING_KEY:$(base64 -w0 <"$work/online.key")" \
     --var "REGISTRY_SIGNING_PUBLIC:$public" \
     --var "REGISTRY_TOKENS:$operator_table" \
@@ -477,10 +489,254 @@ expect 201 POST /_/account/orgs/legacy-new "$operator" "{\"block\":false,\"owner
 bind_refused 409 already_bound legacy-new "$legacy_owner"; unbound legacy-new "$legacy_owner"
 echo "check-claims: an owner binds an unbound organisation (or their own login's name) by the same proof as a claim; refusals leave it unbound; bound is one way, one name to an account"
 
-# 9. A claim by cookie is the web sign-in's, and `check-cookie-routes.sh` holds
+# 9. The lifecycle (slice S3), through the daily sweep. `bynk dev` serves each
+# cron at `/__scheduled?cron=<expression>`; one tick checks at most ten
+# organisations, a pass starts a day after the last, so GitHub is changed for
+# every scenario first and the pass is run once. The 24-hour freshness before
+# management and the seven-day grace for an uninstalled App need a clock:
+# tests/lifecycle.bynk proves those.
+tick() { curl -s -o /dev/null "$url/__scheduled?cron=47+*+*+*+*"; }
+mint() { # mint <org> <token>: a publish token, as `secret id`
+  python3 -c 'import json,sys; m=json.loads(sys.argv[1]); print(m["token"], m["info"]["id"])' "$(expect 201 POST "/_/account/orgs/$1/tokens" "$2" '{"can":["publish"],"days":30,"note":"e2e"}')"
+}
+publish_status() { # publish_status <org> <token>: the publish API's answer to a token that gets no further than its checks
+  curl -s -o /dev/null -w '%{http_code}' -X PUT -H "authorization: Bearer $2" -H 'content-type: application/vnd.bynk.tree-v1' \
+    -H "cf-connecting-ip: 10.7.$RANDOM.1" --data 'not a tree' "$url/_/api/$1/probe/1.0.0"
+}
+works() { [[ "$(publish_status "$1" "$2")" != 401 ]] || fail "$1: a token that should publish was refused"; }
+ended() { [[ "$(publish_status "$1" "$2")" == 401 ]] || fail "$1: a token that should have ended still publishes"; }
+gh_view() { # gh_view <org> <token>: `state login id verifiedAt` of the binding
+  python3 -c 'import json,sys; g=json.loads(sys.argv[1])["github"]["value"]; print(g["state"], g["login"], g["id"], g["verifiedAt"])' "$(expect 200 GET "/_/account/orgs/$1" "$2")"
+}
+gh_state() { read -r s _ <<<"$(gh_view "$@")"; echo "$s"; }
+gh_login() { read -r _ l _ <<<"$(gh_view "$@")"; echo "$l"; }
+code_of() { field "$1" error; }
+repo_ids() { python3 -c 'import json,sys; print(",".join(sorted(p["repository"] for p in json.loads(sys.argv[1])["trusted"])))' "$(expect 200 GET "/_/account/orgs/$1" "$2")"; }
+hits_now() { seen_count calls; }
+
+# The scenarios, each bound through the App, each with an owner's token.
+# lapse-a: the owner leaves GitHub; a member, a trusted publisher inside the
+# account and one outside it, and a second current owner who adopts.
+fake repo '{"id":777,"owner":5901}'
+fake repo '{"id":888,"owner":9999}'
+case_org 5901 lapse-a 9901 admin
+a_owner="$P_TOKEN"; a_owner_id="$P_ID"
+expect 201 POST /_/account/orgs/lapse-a "$a_owner" '{"block":false}' >/dev/null
+person; a_member="$P_TOKEN"; a_member_login="$P_LOGIN"
+expect 200 PUT "/_/account/orgs/lapse-a/members/$a_member_login" "$a_owner" >/dev/null
+read -r a_owner_tok _ < <(mint lapse-a "$a_owner")
+read -r a_member_tok _ < <(mint lapse-a "$a_member")
+expect 201 POST /_/account/orgs/lapse-a/trusted "$a_owner" '{"repository":"conformance-fixture/widgets","workflow":".github/workflows/release.yml","can":["publish"]}' >/dev/null
+expect 201 POST /_/account/orgs/lapse-a/trusted "$a_owner" '{"repository":"conformance-fixture/gadgets","workflow":".github/workflows/release.yml","can":["publish"]}' >/dev/null
+[[ "$(repo_ids lapse-a "$a_owner")" == "conformance-fixture/gadgets,conformance-fixture/widgets" ]] || fail "lapse-a's trusted publishers aren't both listed"
+person; a_adopter="$P_TOKEN"; a_adopter_id="$P_ID"; a_adopter_login="$P_LOGIN"; member 5901 "$a_adopter_id" admin
+# lapse-b: the App is uninstalled.
+case_org 5902 lapse-b 9902 admin; b_owner="$P_TOKEN"
+expect 201 POST /_/account/orgs/lapse-b "$b_owner" '{"block":false}' >/dev/null
+read -r b_tok _ < <(mint lapse-b "$b_owner")
+# lapse-c: renamed on GitHub.
+case_org 5903 lapse-c 9903 admin; c_owner="$P_TOKEN"
+expect 201 POST /_/account/orgs/lapse-c "$c_owner" '{"block":false}' >/dev/null
+# lapse-d: deleted on GitHub, and its name registered anew.
+case_org 5904 lapse-d 9904 admin; d_owner="$P_TOKEN"
+expect 201 POST /_/account/orgs/lapse-d "$d_owner" '{"block":false}' >/dev/null
+read -r d_tok _ < <(mint lapse-d "$d_owner")
+# lapse-e: GitHub fails at the membership while its owner has in fact left.
+case_org 5905 lapse-e 9905 admin; e_owner="$P_TOKEN"; e_id="$P_ID"
+expect 201 POST /_/account/orgs/lapse-e "$e_owner" '{"block":false}' >/dev/null
+read -r e_tok _ < <(mint lapse-e "$e_owner")
+# lapse-g: a personal name, its person renamed.
+person; g_token="$P_TOKEN"; g_id="$P_ID"; g_login="$P_LOGIN"
+expect 201 POST "/_/account/orgs/$g_login" "$g_token" '{"block":false}' >/dev/null
+# lapse-f: untouched, the last in the directory.
+case_org 5906 lapse-f 9906 admin; f_owner="$P_TOKEN"
+expect 201 POST /_/account/orgs/lapse-f "$f_owner" '{"block":false}' >/dev/null
+read -r f_tok _ < <(mint lapse-f "$f_owner")
+read -r f_state f_login f_id f_verified <<<"$(gh_view lapse-f "$f_owner")"
+[[ "$f_state" == current ]] || fail "lapse-f starts as $f_state"
+works lapse-a "$a_owner_tok"; works lapse-a "$a_member_tok"; works lapse-b "$b_tok"; works lapse-d "$d_tok"; works lapse-e "$e_tok"
+
+# GitHub changes behind the registry's back.
+fake member "{\"org\":5901,\"user\":$a_owner_id,\"remove\":true}"
+org 5902 lapse-b null
+fake orgrename '{"id":5903,"login":"lapse-c-labs"}'
+fake orgdrop '{"id":5904}'
+fake member "{\"org\":5905,\"user\":$e_id,\"remove\":true}"
+fake orgfault '{"id":5905,"at":"membership","status":403,"body":{"message":"Resource not accessible by integration"}}'
+fake rename "{\"id\":$g_id,\"login\":\"renamed-$g_id\"}"
+fake seenreset '{}'
+sleep 1
+
+# One tick checks at most ten organisations: the last in the directory is not
+# yet checked, and no more than ten installations were asked about.
+tick
+asked="$(python3 -c 'import json,sys; print(sum(1 for c in json.loads(sys.argv[1])["calls"] if c[0] == "installation_by_id"))' "$(seen)")"
+(( asked >= 1 && asked <= 10 )) || fail "one sweep tick asked about $asked installations, not between one and ten"
+read -r _ _ _ f_after_one <<<"$(gh_view lapse-f "$f_owner")"
+[[ "$f_after_one" == "$f_verified" ]] || fail "one sweep tick reached the last organisation of many"
+for _ in 1 2 3 4 5 6 7 8; do tick; done
+read -r _ _ _ f_after <<<"$(gh_view lapse-f "$f_owner")"
+(( f_after > f_verified )) || fail "the sweep never reached lapse-f"
+python3 - "$(seen)" <<'PY' || fail "the sweep asked GitHub in a way it should not have: $(seen)"
+import json, sys
+s = json.loads(sys.argv[1])
+# By id, with an App JWT, and never a login-addressed lookup of an installation the id still finds.
+assert any(c[0] == "installation_by_id" for c in s["calls"]), s
+assert len(s["jwts"]) >= 1, s
+PY
+echo "check-claims: a sweep tick checks at most ten organisations, asks for each installation by its id, and a pass reaches every bound organisation"
+
+# Run twice, a pass changes nothing more: the views are as the pass left them.
+views() { for o in lapse-a:"$a_member" lapse-b:"$b_owner" lapse-c:"$c_owner" lapse-d:"$d_owner" lapse-e:"$e_owner" lapse-f:"$f_owner" "$g_login":"$g_token"; do gh_view "${o%%:*}" "${o#*:}"; done; }
+first_views="$(views)"
+for _ in 1 2 3; do tick; done
+[[ "$(views)" == "$first_views" ]] || fail "a second sweep changed what the first left: $(views) / $first_views"
+echo "check-claims: a sweep run again changes nothing more"
+
+# lapse-a: the owner has lapsed.
+[[ "$(gh_state lapse-a "$a_member")" == owner_lapsed ]] || fail "lapse-a is $(gh_state lapse-a "$a_member"), not owner_lapsed"
+body="$(expect 403 PUT /_/account/orgs/lapse-a/blocked "$a_owner" '{"blocked":true}')"
+[[ "$(code_of "$body")" == owner_lapsed ]] || fail "the lapsed owner's management wasn't owner_lapsed: $body"
+body="$(expect 403 PUT "/_/account/orgs/lapse-a/members/$a_member_login" "$a_owner")"
+[[ "$(code_of "$body")" == owner_lapsed ]] || fail "the lapsed owner could add a member: $body"
+ended lapse-a "$a_owner_tok"
+works lapse-a "$a_member_tok"
+read -r a_member_tok2 _ < <(mint lapse-a "$a_member")
+works lapse-a "$a_member_tok2"
+# A stranger is refused, and learns and changes nothing.
+person; stranger="$P_TOKEN"
+before="$(gh_view lapse-a "$a_member")"
+[[ "$(code_of "$(expect 403 POST /_/account/orgs/lapse-a/verify "$stranger")")" == not_owner ]] || fail "a stranger's verify wasn't not_owner"
+[[ "$(gh_view lapse-a "$a_member")" == "$before" ]] || fail "a refused verify changed lapse-a"
+# The lapsed owner can't verify themselves back.
+[[ "$(code_of "$(expect 403 POST /_/account/orgs/lapse-a/verify "$a_owner")")" == not_owner ]] || fail "a lapsed owner's verify wasn't not_owner"
+# GitHub failing when a current owner would adopt changes nothing.
+fake repofault '{"id":888,"status":500}'
+[[ "$(code_of "$(expect 502 POST /_/account/orgs/lapse-a/verify "$a_adopter")")" == github ]] || fail "an adoption with GitHub down wasn't 502 github"
+[[ "$(repo_ids lapse-a "$a_member")" == "conformance-fixture/gadgets,conformance-fixture/widgets" ]] || fail "a refused adoption removed a trusted publisher"
+[[ "$(gh_state lapse-a "$a_member")" == owner_lapsed ]] || fail "a refused adoption changed the state"
+fake repofault '{"id":888,"status":null}'
+# A current owner adopts: owner, members to review, the outside publisher gone.
+adopted="$(expect 200 POST /_/account/orgs/lapse-a/verify "$a_adopter")"
+python3 - "$adopted" "$a_member_login" <<'PY' || fail "the adoption answered wrongly: $adopted"
+import json, sys
+v = json.loads(sys.argv[1])
+assert v["state"] == "current" and v["adopted"] is True, v
+assert sys.argv[2] in [m["login"] for m in v["review"]["members"]], v
+PY
+view="$(expect 200 GET /_/account/orgs/lapse-a "$a_adopter")"
+python3 - "$view" "$a_adopter_login" <<'PY' || fail "lapse-a isn't the adopter's: $view"
+import json, sys
+v = json.loads(sys.argv[1])
+assert v["owner"]["login"] == sys.argv[2], v
+assert [p["repository"] for p in v["trusted"]] == ["conformance-fixture/widgets"], v
+PY
+[[ "$(code_of "$(expect 403 PUT /_/account/orgs/lapse-a/blocked "$a_owner" '{"blocked":false}')")" == forbidden ]] || fail "the old owner still manages lapse-a"
+expect 200 PUT /_/account/orgs/lapse-a/blocked "$a_adopter" '{"blocked":false}' >/dev/null
+works lapse-a "$a_member_tok"
+ended lapse-a "$a_owner_tok"
+echo "check-claims: a removed owner's tokens end and their management is refused, members and publishing carry on, a stranger and the lapsed owner can't verify, and a current owner adopts the name, removing the trusted publisher outside the account"
+
+# lapse-b: the App is gone.
+[[ "$(gh_state lapse-b "$b_owner")" == app_missing ]] || fail "lapse-b is $(gh_state lapse-b "$b_owner"), not app_missing"
+[[ "$(code_of "$(expect 409 PUT /_/account/orgs/lapse-b/blocked "$b_owner" '{"blocked":true}')")" == app_not_installed ]] || fail "management with the App gone wasn't app_not_installed"
+[[ "$(code_of "$(expect 409 POST /_/account/orgs/lapse-b/tokens "$b_owner" '{"can":["publish"],"days":1,"note":"x"}')")" == app_not_installed ]] || fail "minting with the App gone wasn't app_not_installed"
+works lapse-b "$b_tok"
+# Still gone: the owner's verify says so, and records nothing more than the sweep did.
+[[ "$(code_of "$(expect 409 POST /_/account/orgs/lapse-b/verify "$b_owner")")" == app_not_installed ]] || fail "verify with the App gone wasn't app_not_installed"
+# Reinstalled under a new installation id: found through the organisation's login.
+org 5902 lapse-b 9952
+fake seenreset '{}'
+python3 - "$(expect 200 POST /_/account/orgs/lapse-b/verify "$b_owner")" <<'PY' || fail "verify after a reinstall answered wrongly"
+import json, sys
+v = json.loads(sys.argv[1])
+assert v["state"] == "current" and v["adopted"] is False, v
+PY
+python3 - "$(seen)" <<'PY' || fail "a reinstall wasn't found through the organisation's login: $(seen)"
+import json, sys
+c = json.loads(sys.argv[1])["calls"]
+assert ["installation_by_id", "9902"] in c and ["installation", "lapse-b"] in c, c
+assert ["token", "9952"] in c, c
+PY
+expect 200 PUT /_/account/orgs/lapse-b/blocked "$b_owner" '{"blocked":false}' >/dev/null
+works lapse-b "$b_tok"
+echo "check-claims: an uninstalled App freezes management but not publishing, a reinstall under a new installation id is found through the login, and verify restores management"
+
+# lapse-c: a rename is refreshed by id; the registry name stays.
+[[ "$(gh_state lapse-c "$c_owner")" == current && "$(gh_login lapse-c "$c_owner")" == lapse-c-labs ]] || fail "lapse-c isn't current as lapse-c-labs: $(gh_view lapse-c "$c_owner")"
+org 6903 lapse-c 9963
+person; member 6903 "$P_ID" admin
+refused_before_github 409 taken lapse-c "$P_TOKEN"
+echo "check-claims: a renamed organisation keeps its registry name, shows its new login, and the old login's new owner gets taken"
+
+# lapse-d: deleted. Management and publishing carry on; nothing can adopt it, and a
+# new GitHub organisation by its old name inherits nothing.
+[[ "$(gh_state lapse-d "$d_owner")" == gone ]] || fail "lapse-d is $(gh_state lapse-d "$d_owner"), not gone"
+works lapse-d "$d_tok"
+expect 200 PUT /_/account/orgs/lapse-d/blocked "$d_owner" '{"blocked":false}' >/dev/null
+[[ "$(code_of "$(expect 409 POST /_/account/orgs/lapse-d/verify "$d_owner")")" == account_gone ]] || fail "verify of a deleted account wasn't account_gone"
+org 6904 lapse-d 9964
+person; member 6904 "$P_ID" admin; newcomer="$P_TOKEN"
+refused_before_github 409 taken lapse-d "$newcomer"
+before="$(hits_now)"
+[[ "$(code_of "$(expect 409 POST /_/account/orgs/lapse-d/verify "$newcomer")")" == account_gone ]] || fail "the new owner of a re-registered name could verify"
+[[ "$before" == "$(hits_now)" ]] || fail "verify of a deleted account asked GitHub"
+[[ "$(gh_state lapse-d "$d_owner")" == gone ]] || fail "lapse-d is no longer gone"
+echo "check-claims: a deleted account is gone: management and publishing carry on, no one adopts it, and a re-registered name inherits nothing"
+
+# lapse-e: GitHub failed at the sweep, so nothing was found, though the owner has left.
+[[ "$(gh_state lapse-e "$e_owner")" == current ]] || fail "lapse-e changed while GitHub was failing: $(gh_state lapse-e "$e_owner")"
+works lapse-e "$e_tok"
+expect 200 PUT /_/account/orgs/lapse-e/blocked "$e_owner" '{"blocked":false}' >/dev/null
+echo "check-claims: a sweep in which GitHub fails changes nothing: no lapse, no ended token"
+
+# lapse-f untouched, lapse-g's personal login refreshed.
+[[ "$(gh_state lapse-f "$f_owner")" == current ]]; works lapse-f "$f_tok"
+[[ "$(gh_login "$g_login" "$g_token")" == "renamed-$g_id" ]] || fail "a renamed person's name isn't refreshed: $(gh_view "$g_login" "$g_token")"
+echo "check-claims: an untouched organisation stays current, and a person's own name shows their login now"
+
+# The operator's routes: bearer only, an operator's act.
+person; ob_owner_login="$P_LOGIN"
+org 5950 op-bound 9950
+expect 201 POST /_/account/orgs/op-bound "$operator" "{\"block\":false,\"owner\":\"$ob_owner_login\"}" >/dev/null
+ob_owner="$P_TOKEN"
+bind_op() { call POST /_/operator/orgs/op-bound/bind "$1" '{"kind":"org","id":5950}'; }
+[[ "$(bind_op - | head -1)" == 401 ]] || fail "an operator bind with no credential wasn't 401"
+[[ "$(bind_op "$ob_owner" | head -1)" == 401 ]] || fail "an operator bind by a person wasn't 401"
+[[ "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'cookie: __Host-session=abc' -H 'content-type: application/json' -H "cf-connecting-ip: 10.6.$RANDOM.1" --data '{"kind":"org","id":5950}' "$url/_/operator/orgs/op-bound/bind")" == 401 ]] || fail "a cookie reached an operator bind"
+[[ "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'cookie: __Host-session=abc' -H "authorization: Bearer $ob_owner" -H 'content-type: application/json' -H "cf-connecting-ip: 10.6.$RANDOM.2" --data '{"kind":"org","id":5950}' "$url/_/operator/orgs/op-bound/bind")" == 401 ]] || fail "a cookie beside a person's token reached an operator bind"
+unbound op-bound "$ob_owner"
+bound="$(expect 200 POST /_/operator/orgs/op-bound/bind "$operator" '{"kind":"org","id":5950}')"
+python3 - "$bound" <<'PY' || fail "the operator's bind answered wrongly: $bound"
+import json, sys
+v = json.loads(sys.argv[1])
+assert v["org"] == "op-bound" and v["github"] == {"kind": "org", "id": 5950, "login": "op-bound"}, v
+PY
+[[ "$(gh_state op-bound "$ob_owner")" == current ]] || fail "an operator-bound organisation isn't current"
+[[ "$(code_of "$(expect 409 POST /_/operator/orgs/op-bound/bind "$operator" '{"kind":"org","id":5950}')")" == already_bound ]] || fail "a second operator bind wasn't already_bound"
+# A transfer: the new owner, the old owner's tokens ended, the members kept.
+person; tr_owner="$P_TOKEN"; tr_login="$P_LOGIN"
+expect 201 POST /_/account/orgs/op-owner "$operator" "{\"block\":false,\"owner\":\"$ob_owner_login\"}" >/dev/null
+read -r tr_tok _ < <(mint op-owner "$ob_owner")
+works op-owner "$tr_tok"
+[[ "$(call POST /_/operator/orgs/op-owner/owner - "{\"owner\":\"$tr_login\"}" | head -1)" == 401 ]] || fail "a transfer with no credential wasn't 401"
+[[ "$(call POST /_/operator/orgs/op-owner/owner "$ob_owner" "{\"owner\":\"$tr_login\"}" | head -1)" == 401 ]] || fail "a transfer by a person wasn't 401"
+[[ "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'cookie: __Host-session=abc' -H 'content-type: application/json' -H "cf-connecting-ip: 10.6.$RANDOM.3" --data "{\"owner\":\"$tr_login\"}" "$url/_/operator/orgs/op-owner/owner")" == 401 ]] || fail "a cookie reached an operator transfer"
+moved="$(expect 200 POST /_/operator/orgs/op-owner/owner "$operator" "{\"owner\":\"$tr_login\"}")"
+[[ "$(field "$moved" owner)" == "$tr_login" ]] || fail "the transfer answered wrongly: $moved"
+python3 - "$(expect 200 GET /_/account/orgs/op-owner "$tr_owner")" "$tr_login" <<'PY' || fail "op-owner isn't the new owner's"
+import json, sys
+assert json.loads(sys.argv[1])["owner"]["login"] == sys.argv[2]
+PY
+ended op-owner "$tr_tok"
+expect 403 PUT /_/account/orgs/op-owner/blocked "$ob_owner" '{"blocked":true}' >/dev/null
+expect 404 POST /_/operator/orgs/no-such-org/owner "$operator" "{\"owner\":\"$tr_login\"}" >/dev/null
+echo "check-claims: the operator's bind and owner routes are bearer-only for an operator (no credential, a person's token and a cookie are 401), bind once, and transfer a name, ending the old owner's tokens"
+
+# 10. A claim by cookie is the web sign-in's, and `check-cookie-routes.sh` holds
 # the list of routes that take one; a bearer decides when one is sent (tests/web.bynk).
 
-# 10. The App's secrets fail closed: nothing is signed or sent, organisation
+# 11. The App's secrets fail closed: nothing is signed or sent, organisation
 # claims are 503, and a claim of one's own login still works.
 stop
 ed_key="$(openssl genpkey -algorithm ed25519 -outform DER 2>/dev/null | base64 -w0)"
@@ -520,7 +776,7 @@ variant "id with a space" "ID=12 34"
 [[ "$(seen_count jwts)" == 0 && "$(seen_count hits)" == 0 && "$(seen_count tokens)" == 0 ]] || fail "an unusable App sent something: $(seen)"
 echo "check-claims: with the App's id or key unset, empty, blank or unparseable, organisation claims are 503 github_app_unavailable, nothing is signed or sent to GitHub, and a claim of one's own login still works"
 
-# 11. Nothing GitHub-shaped leaked: the key (every form given), every
+# 12. Nothing GitHub-shaped leaked: the key (every form given), every
 # installation token and every JWT the fake saw are in no answer and no log.
 python3 - "$work" "$app_key" "$pem8_key" "$(cat "$work/app.pem")" "$main_seen" <<'PY' || fail "a secret reached an answer or a log"
 import glob, json, re, sys

@@ -95,6 +95,12 @@ limit would, so a flood can't starve other people's checks.
 ---
 capability CheckLimit {
 	fn allow(person: Int, now: Int) -> Effect[CheckVerdict]
+	---
+	One check against the shared `GitHubBudget` alone, for work no person asked
+	for (the daily sweep, an operator's bind): `false`, and nothing counted, once
+	the hour's budget is spent.
+	---
+	fn allowShared(now: Int) -> Effect[Bool]
 }
 
 provides CheckLimit = HourlyChecks {
@@ -106,6 +112,10 @@ provides CheckLimit = HourlyChecks {
 			let shared <- GitHubChecks(0).take(now, GitHubBudget)
 			Effect.pure(if shared { CheckAllowed } else { BudgetSpent })
 		}
+	}
+
+	fn allowShared(now: Int) -> Effect[Bool] {
+		GitHubChecks(0).take(now, GitHubBudget)
 	}
 }
 

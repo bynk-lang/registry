@@ -1,0 +1,2144 @@
+suite registry.store {
+	consumes bynk { Response, Secret, Secrets, Fetch, FetchError, Clock }
+	consumes bynk.crypto { Crypto }
+
+	// The life of a binding, slice S3 (design 2026-12-13-github-claims.md, D9):
+	// lazy freshness before management, `verify` and adoption, the App missing
+	// and its seven days, an owner who lapsed, an account gone, a rename, the
+	// daily sweep and the tokens it ends, and the operator's `bind` and `owner`.
+	// GitHub is stubbed, answer by answer in the order the check asks;
+	// scripts/check-claims.sh runs the same against a fake GitHub App. Every
+	// refusal asserts that nothing changed.
+
+	fn errorOf(body: Bytes) -> String {
+		match body.decodeUtf8() {
+			Some(text) => match Json.decode[Problem](text) {
+				Ok(p) => p.error,
+				Err(_) => "",
+			},
+			None => "",
+		}
+	}
+
+	fn answer(status: Int, body: String) -> Result[Response, FetchError] {
+		Ok(Response { status: status, headers: Map.empty(), body: body })
+	}
+
+	fn who(id: Int, login: String) -> Result[Response, FetchError] {
+		answer(
+			200,
+			"{\"id\":".concat(id.toString()).concat(",\"login\":\"").concat(login).concat("\"}")
+		)
+	}
+
+	fn installed(id: Int, accountId: Int, login: String, suspended: Bool)
+		-> Result[Response, FetchError]
+	{
+		answer(
+			200,
+			"{\"id\":"
+				.concat(id.toString())
+				.concat(",\"account\":{\"id\":")
+				.concat(accountId.toString())
+				.concat(",\"login\":\"")
+				.concat(login)
+				.concat("\"},\"target_type\":\"Organization\",\"suspended_at\":")
+				.concat(if suspended { "\"2026-12-14T09:00:00Z\"" } else { "null" })
+				.concat("}")
+		)
+	}
+
+	fn minted() -> Result[Response, FetchError] {
+		answer(201, "{\"token\":\"ghs_SECRETTOKEN\"}")
+	}
+
+	fn member(role: String, state: String, orgId: Int, userId: Int)
+		-> Result[Response, FetchError]
+	{
+		answer(
+			200,
+			"{\"state\":\""
+				.concat(state)
+				.concat("\",\"role\":\"")
+				.concat(role)
+				.concat("\",\"organization\":{\"id\":")
+				.concat(orgId.toString())
+				.concat("},\"user\":{\"id\":")
+				.concat(userId.toString())
+				.concat("}}")
+		)
+	}
+
+	fn gone() -> Result[Response, FetchError] {
+		answer(404, "{\"message\":\"Not Found\"}")
+	}
+
+	fn repo(id: Int, ownerId: Int) -> Result[Response, FetchError] {
+		answer(
+			200,
+			"{\"id\":"
+				.concat(id.toString())
+				.concat(",\"owner\":{\"id\":")
+				.concat(ownerId.toString())
+				.concat("}}")
+		)
+	}
+
+	fn bearerOf(token: String) -> RequestHeaders {
+		RequestHeaders.of(["Authorization: Bearer ".concat(token)])
+	}
+
+	fn bound(id: Int, login: String, installation: Int, at: Int) -> Binding {
+		Binding {
+			kind: Org,
+			id: id,
+			login: login,
+			installationId: Some(installation),
+			verifiedAt: at,
+			app: Installed,
+			account: Present,
+			appMissingSince: None,
+		}
+	}
+
+	fn personal(id: Int, login: String, at: Int) -> Binding {
+		Binding {
+			kind: User,
+			id: id,
+			login: login,
+			installationId: None,
+			verifiedAt: at,
+			app: Installed,
+			account: Present,
+			appMissingSince: None,
+		}
+	}
+
+	fn ann() -> GitHubUser {
+		GitHubUser {
+			id: 7,
+			login: "ann",
+		}
+	}
+
+	fn bob() -> GitHubUser {
+		GitHubUser {
+			id: 8,
+			login: "bob",
+		}
+	}
+
+	fn zed() -> GitHubUser {
+		GitHubUser {
+			id: 9,
+			login: "zed",
+		}
+	}
+
+	case "a binding verified within a day asks GitHub nothing before management, and the action goes ahead" {
+		stub Secrets.get(_) returns None
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let ma <- Accounts.mint(Person(ann()), "acme", ["publish"], 30.days, "ann's", None)
+		let mb <- Accounts.mint(Person(bob()), "acme", ["publish"], 30.days, "bob's", None)
+		let ta = match ma {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let tb = match mb {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		advance Clock by 23.hours
+		let blocked <- account.PUT(
+			"/_/account/orgs/:org/blocked",
+			"acme",
+			BlockRequest { blocked: true },
+			annH
+		) by Visitor
+		expect blocked is Ok(_)
+		expect Fetch.send called 0 times
+	}
+
+	case "a stale binding is re-checked by id before management: a rename is refreshed, the name stays" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [who(5001, "acme-labs"), who(7, "ann"), installed(9001, 5001, "acme-labs", false), minted(), member("admin", "active", 5001, 7)]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let ma <- Accounts.mint(Person(ann()), "acme", ["publish"], 30.days, "ann's", None)
+		let mb <- Accounts.mint(Person(bob()), "acme", ["publish"], 30.days, "bob's", None)
+		let ta = match ma {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let tb = match mb {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		advance Clock by 25.hours
+		let blocked <- account.PUT(
+			"/_/account/orgs/:org/blocked",
+			"acme",
+			BlockRequest { blocked: true },
+			annH
+		) by Visitor
+		expect blocked is Ok(_)
+		expect Fetch.send called 5 times
+		let now <- Clock.now()
+		let view <- account.GET("/_/account/orgs/:org", "acme", annH) by Visitor
+		expect view is Ok(v)
+			&& v.github.map((g) => g.login == "acme-labs"
+				&& g.state == "current"
+				&& g.id == 5001
+				&& g.verifiedAt == now.toEpochMillis()) == Some(true)
+		// The registry name is the namespace in every lock: it doesn't move, and a
+		// new owner of the old login, on a different id, gets `taken`.
+		let stolen <- account.POST(
+			"/_/account/orgs/:org",
+			"acme",
+			ClaimRequest {
+				block: false,
+				owner: None,
+			},
+			zedH
+		) by Visitor
+		expect stolen is RawError(409, body, _) && errorOf(body) == "taken"
+		let still <- Organisation("acme").boundTo(5001)
+		expect still
+		let held <- GitHubBindings(5001).held()
+		expect held == Some("acme")
+	}
+
+	case "an owner who is no longer a GitHub owner: management refused, their tokens end, members and publishing carry on" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [who(5001, "acme"), who(7, "ann"), installed(9001, 5001, "acme", false), minted(), gone(), who(9, "zed")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let ma <- Accounts.mint(Person(ann()), "acme", ["publish"], 30.days, "ann's", None)
+		let mb <- Accounts.mint(Person(bob()), "acme", ["publish"], 30.days, "bob's", None)
+		let ta = match ma {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let tb = match mb {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		advance Clock by 25.hours
+		// Ann's next management action finds the lapse (the membership is a 404).
+		let first <- account.PUT(
+			"/_/account/orgs/:org/blocked",
+			"acme",
+			BlockRequest { blocked: true },
+			annH
+		) by Visitor
+		expect first is RawError(403, body, _) && errorOf(body) == "owner_lapsed"
+		expect Fetch.send called 5 times
+		let flagged <- Organisation("acme").lapsed()
+		expect flagged
+		let isBlocked <- Organisation("acme").status(None)
+		expect isBlocked.blocked == false
+		// The tokens Ann minted end; Bob's don't.
+		let annTok <- Organisation("acme").status(Some(ta))
+		let bobTok <- Organisation("acme").status(Some(tb))
+		expect annTok.listed == false && bobTok.listed == true
+		let now <- Clock.now()
+		let annGrant <- PublishToken(ta).check("acme", "publish", now)
+		let bobGrant <- PublishToken(tb).check("acme", "publish", now)
+		expect annGrant == Revoked
+		expect bobGrant is Allowed(_)
+		// Her management stays refused, whatever it is; she revokes only what she minted.
+		let members <- account.PUT(
+			"/_/account/orgs/:org/members/:login",
+			"acme",
+			"zed",
+			annH
+		) by Visitor
+		expect members is RawError(403, body, _) && errorOf(body) == "owner_lapsed"
+		let theirs <- account.DELETE("/_/account/orgs/:org/tokens/:id", "acme", tb, annH) by Visitor
+		expect theirs is RawError(403, _, _)
+		let view <- account.GET("/_/account/orgs/:org", "acme", annH) by Visitor
+		expect view is Ok(v) && v.github.map((g) => g.state == "owner_lapsed") == Some(true)
+		// Publishing keeps working: Bob mints, the trusted exchange mints, and the
+		// organisation is claimed and not blocked.
+		let bobMints <- account.POST(
+			"/_/account/orgs/:org/tokens",
+			"acme",
+			TokenRequest {
+				can: ["publish"],
+				days: 1,
+				note: "after the lapse",
+			},
+			bobH
+		) by Visitor
+		expect bobMints is Created(_)
+		let exchanged <- Accounts.mint(
+			Operator,
+			"acme",
+			["publish"],
+			15.minutes,
+			"trusted",
+			Some("acme/widgets")
+		)
+		expect exchanged is Ok(_)
+		let status <- Organisation("acme").status(None)
+		expect status.claimed && status.blocked == false
+		// A stranger is told nothing of this: refused as ever.
+		let stranger <- account.PUT(
+			"/_/account/orgs/:org/blocked",
+			"acme",
+			BlockRequest { blocked: true },
+			zedH
+		) by Visitor
+		expect stranger is RawError(403, body, _) && errorOf(body) == "forbidden"
+	}
+
+	case "an uninstalled App is app = Missing with a seven-day grace: management refused, publishing works, the owner's tokens end only after the grace" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [who(5001, "acme"), who(7, "ann"), gone(), gone(), who(9, "zed"), who(5001, "acme"), who(7, "ann"), gone(), gone(), who(5001, "acme"), who(7, "ann"), gone(), gone(), who(5001, "acme"), who(7, "ann"), installed(9001, 5001, "acme", false), minted(), member("admin", "active", 5001, 7)]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let ma <- Accounts.mint(Person(ann()), "acme", ["publish"], 30.days, "ann's", None)
+		let mb <- Accounts.mint(Person(bob()), "acme", ["publish"], 30.days, "bob's", None)
+		let ta = match ma {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let tb = match mb {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		advance Clock by 25.hours
+		let since <- Clock.now()
+		// The first check to find it gone starts the grace; management is refused
+		// for everyone, the owner included.
+		let first <- account.PUT(
+			"/_/account/orgs/:org/blocked",
+			"acme",
+			BlockRequest { blocked: true },
+			annH
+		) by Visitor
+		expect first is RawError(409, body, _) && errorOf(body) == "app_not_installed"
+		expect Fetch.send called 4 times
+		let missing <- Organisation("acme").binding()
+		expect missing.map((b) => b.app == Missing
+			&& b.appMissingSince == Some(since.toEpochMillis())) == Some(true)
+		let members <- account.PUT(
+			"/_/account/orgs/:org/members/:login",
+			"acme",
+			"zed",
+			annH
+		) by Visitor
+		expect members is RawError(409, body, _) && errorOf(body) == "app_not_installed"
+		let bobMints <- account.POST(
+			"/_/account/orgs/:org/tokens",
+			"acme",
+			TokenRequest {
+				can: ["publish"],
+				days: 1,
+				note: "n",
+			},
+			bobH
+		) by Visitor
+		expect bobMints is RawError(409, body, _) && errorOf(body) == "app_not_installed"
+		let view <- account.GET("/_/account/orgs/:org", "acme", annH) by Visitor
+		expect view is Ok(v) && v.github.map((g) => g.state == "app_missing") == Some(true)
+		// Publishing is untouched: every token works, the trusted exchange mints,
+		// and the organisation isn't blocked.
+		let g1 <- PublishToken(ta).check("acme", "publish", since)
+		let g2 <- PublishToken(tb).check("acme", "publish", since)
+		expect g1 is Allowed(_) && g2 is Allowed(_)
+		let exchanged <- Accounts.mint(
+			Operator,
+			"acme",
+			["publish"],
+			15.minutes,
+			"trusted",
+			Some("acme/widgets")
+		)
+		expect exchanged is Ok(_)
+		let status <- Organisation("acme").status(Some(ta))
+		expect status.claimed && status.blocked == false && status.listed
+		// Six days on, the sweep still finds it gone, inside the grace: nothing ends.
+		advance Clock by 6.days
+		let at6 <- Clock.now()
+		let early <- Lifecycle.sweep(at6.toEpochMillis())
+		expect early.examined == 1 && early.checked == 1 && early.ended == 0
+		let stillTa <- Organisation("acme").status(Some(ta))
+		expect stillTa.listed
+		// Seven days and more since it was first found gone: the owner's tokens
+		// end, and Bob's stay.
+		advance Clock by 25.hours
+		let at7 <- Clock.now()
+		let late <- Lifecycle.sweep(at7.toEpochMillis())
+		expect late.examined == 1 && late.checked == 1 && late.ended == 1
+		let endedTa <- Organisation("acme").status(Some(ta))
+		let keptTb <- Organisation("acme").status(Some(tb))
+		expect endedTa.listed == false && keptTb.listed
+		let revoked <- PublishToken(ta).check("acme", "publish", at7)
+		expect revoked == Revoked
+		let kept <- PublishToken(tb).check("acme", "publish", at7)
+		expect kept is Allowed(_)
+		// The grace ran from the first finding, not the last.
+		let still <- Organisation("acme").binding()
+		expect still.map((b) => b.appMissingSince == Some(since.toEpochMillis())) == Some(true)
+		// A reinstall and `verify` restore management; the ended tokens stay ended.
+		let verified <- account.POST("/_/account/orgs/:org/verify", "acme", annH) by Visitor
+		expect verified is Ok(r) && r.state == "current" && r.adopted == false
+		let back <- Organisation("acme").binding()
+		expect back.map((b) => b.app == Installed && b.appMissingSince == None) == Some(true)
+		let again <- account.POST(
+			"/_/account/orgs/:org/tokens",
+			"acme",
+			TokenRequest {
+				can: ["publish"],
+				days: 1,
+				note: "n",
+			},
+			bobH
+		) by Visitor
+		expect again is Created(_)
+		let stillEnded <- Organisation("acme").status(Some(ta))
+		expect stillEnded.listed == false
+	}
+
+	case "an account GitHub no longer has is Gone: checking ends, packages, members, tokens and management carry on, and no new person can adopt" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [gone()]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let ma <- Accounts.mint(Person(ann()), "acme", ["publish"], 30.days, "ann's", None)
+		let mb <- Accounts.mint(Person(bob()), "acme", ["publish"], 30.days, "bob's", None)
+		let ta = match ma {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let tb = match mb {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		advance Clock by 25.hours
+		let first <- account.PUT(
+			"/_/account/orgs/:org/blocked",
+			"acme",
+			BlockRequest { blocked: true },
+			annH
+		) by Visitor
+		expect first is Ok(_)
+		expect Fetch.send called once
+		let b <- Organisation("acme").binding()
+		expect b.map((x) => x.account == Gone && x.id == 5001) == Some(true)
+		let view <- account.GET("/_/account/orgs/:org", "acme", annH) by Visitor
+		expect view is Ok(v) && v.github.map((g) => g.state == "gone") == Some(true)
+		// Nothing carries a refusal: tokens work, Ann mints and manages as before.
+		let now <- Clock.now()
+		let g1 <- PublishToken(ta).check("acme", "publish", now)
+		let g2 <- PublishToken(tb).check("acme", "publish", now)
+		expect g1 is Allowed(_) && g2 is Allowed(_)
+		let mints <- account.POST(
+			"/_/account/orgs/:org/tokens",
+			"acme",
+			TokenRequest {
+				can: ["publish"],
+				days: 1,
+				note: "n",
+			},
+			annH
+		) by Visitor
+		expect mints is Created(_)
+		let unblocked <- account.PUT(
+			"/_/account/orgs/:org/blocked",
+			"acme",
+			BlockRequest { blocked: false },
+			annH
+		) by Visitor
+		expect unblocked is Ok(_)
+		// The sweep has nothing to ask about it, and asks nothing.
+		let swept <- Lifecycle.sweep(now.toEpochMillis())
+		expect swept.examined == 1 && swept.checked == 0 && swept.failed == 0
+		expect Fetch.send called once
+		// The old name, registered anew on GitHub under another id, inherits nothing:
+		// its owner can neither claim the registry name nor verify and adopt it.
+		let claim <- account.POST(
+			"/_/account/orgs/:org",
+			"acme",
+			ClaimRequest {
+				block: false,
+				owner: None,
+			},
+			zedH
+		) by Visitor
+		expect claim is RawError(409, body, _) && errorOf(body) == "taken"
+		let verify <- account.POST("/_/account/orgs/:org/verify", "acme", zedH) by Visitor
+		expect verify is RawError(409, body, _) && errorOf(body) == "account_gone"
+		expect Fetch.send called once
+		let after <- Organisation("acme").binding()
+		expect after == b
+		let owner <- Organisation("acme").view(Person(ann()))
+		expect owner is Some(v) && v.owner == ann()
+	}
+
+	case "verify: the registry's owner and a current GitHub owner re-run the check; a stranger is refused and nothing changes" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [who(5001, "acme"), who(7, "ann"), who(9, "zed"), installed(9001, 5001, "acme-labs", false), minted(), member("admin", "active", 5001, 7), gone(), who(5001, "acme"), who(7, "ann"), who(8, "bob"), installed(9001, 5001, "acme-labs", false), minted(), member("admin", "active", 5001, 7), member("member", "active", 5001, 8), who(5001, "acme-labs"), who(7, "ann"), installed(9001, 5001, "acme-labs", false), minted(), member("admin", "active", 5001, 7), who(5001, "acme-labs"), who(7, "ann"), who(9, "zed"), installed(9001, 5001, "acme-labs", false), minted(), member("admin", "active", 5001, 7), member("admin", "active", 5001, 9)]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let ma <- Accounts.mint(Person(ann()), "acme", ["publish"], 30.days, "ann's", None)
+		let mb <- Accounts.mint(Person(bob()), "acme", ["publish"], 30.days, "bob's", None)
+		let ta = match ma {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let tb = match mb {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		advance Clock by 2.hours
+		let before <- Organisation("acme").binding()
+		// A stranger: not an owner on GitHub (a 404 membership), so refused, and the
+		// rename GitHub reported isn't recorded.
+		let stranger <- account.POST("/_/account/orgs/:org/verify", "acme", zedH) by Visitor
+		expect stranger is RawError(403, body, _) && errorOf(body) == "not_owner"
+		let same <- Organisation("acme").binding()
+		expect same == before
+		// A member who isn't an owner of the account: refused.
+		let memberOnly <- account.POST("/_/account/orgs/:org/verify", "acme", bobH) by Visitor
+		expect memberOnly is RawError(403, body, _) && errorOf(body) == "not_owner"
+		let same2 <- Organisation("acme").binding()
+		expect same2 == before
+		let now <- Clock.now()
+		// The registry's owner: the rename is recorded, `verify` answers current.
+		let mine <- account.POST("/_/account/orgs/:org/verify", "acme", annH) by Visitor
+		expect mine is Ok(r) && r.state == "current" && r.adopted == false && r.review.members == []
+		let after <- Organisation("acme").binding()
+		expect after.map(
+			(b) => b.login == "acme-labs" && b.verifiedAt == now.toEpochMillis()
+		) == Some(true)
+		// A current GitHub owner who isn't the registry's owner, while the owner is
+		// one still: nothing to adopt.
+		let other <- account.POST("/_/account/orgs/:org/verify", "acme", zedH) by Visitor
+		expect other is Ok(r)
+			&& r.state == "current"
+			&& r.adopted == false
+			&& r.review.members == []
+		let owner <- Organisation("acme").view(Person(ann()))
+		expect owner is Some(v) && v.owner == ann()
+		// Refused before GitHub is asked: no credential, an operator, no such organisation, an unbound one.
+		let none <- account.POST(
+			"/_/account/orgs/:org/verify",
+			"acme",
+			RequestHeaders.empty()
+		) by Visitor
+		expect none is RawError(401, _, _)
+		let nobody <- account.POST("/_/account/orgs/:org/verify", "no-such", annH) by Visitor
+		expect nobody is RawError(404, body, _) && errorOf(body) == "not_found"
+		let _ <- Organisation("legacy").claim(zed(), false, None)
+		let unbound <- account.POST("/_/account/orgs/:org/verify", "legacy", zedH) by Visitor
+		expect unbound is RawError(409, body, _) && errorOf(body) == "not_bound"
+		expect Fetch.send called 26 times
+	}
+
+	case "a current GitHub owner adopts a name whose owner has lapsed: trusted publishers outside the account go, the old owner's tokens end, members stay" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [who(5001, "acme"), who(7, "ann"), who(9, "zed"), installed(9001, 5001, "acme", false), minted(), gone(), member("admin", "active", 5001, 9), repo(777, 5001), repo(888, 9999)]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let ma <- Accounts.mint(Person(ann()), "acme", ["publish"], 30.days, "ann's", None)
+		let mb <- Accounts.mint(Person(bob()), "acme", ["publish"], 30.days, "bob's", None)
+		let ta = match ma {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let tb = match mb {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let pubIn = TrustedPublisher {
+			id: "p1",
+			repository: "acme/widgets",
+			repositoryId: "777",
+			workflow: ".github/workflows/release.yml",
+			environment: None,
+			can: ["publish"],
+		}
+		let pubOut = TrustedPublisher {
+			id: "p2",
+			repository: "mallory/gadgets",
+			repositoryId: "888",
+			workflow: ".github/workflows/release.yml",
+			environment: None,
+			can: ["publish"],
+		}
+		let _ <- Organisation("acme").addTrusted(Person(ann()), pubIn)
+		let _ <- Organisation("acme").addTrusted(Person(ann()), pubOut)
+		let _ <- TrustedRepository("777").add(TrustedEntry {
+			org: "acme",
+			publisherId: "p1",
+			workflow: ".github/workflows/release.yml",
+			environment: None,
+			can: ["publish"],
+		})
+		let _ <- TrustedRepository("888").add(TrustedEntry {
+			org: "acme",
+			publisherId: "p2",
+			workflow: ".github/workflows/release.yml",
+			environment: None,
+			can: ["publish"],
+		})
+		advance Clock by 25.hours
+		let adopted <- account.POST("/_/account/orgs/:org/verify", "acme", zedH) by Visitor
+		expect adopted is Ok(r)
+			&& r.state == "current"
+			&& r.adopted
+			&& r.review.members.map((m) => m.id).sortBy((i) => i) == [7, 8]
+		let view <- Organisation("acme").view(Person(zed()))
+		expect view is Some(v)
+			&& v.owner == zed()
+			&& v.members.map((m) => m.id).sortBy((i) => i) == [7, 8, 9]
+			&& v.github.map((g) => g.state == "current") == Some(true)
+		let lapsed <- Organisation("acme").lapsed()
+		expect lapsed == false
+		// Ann's tokens end, Bob's stay.
+		let annTok <- Organisation("acme").status(Some(ta))
+		let bobTok <- Organisation("acme").status(Some(tb))
+		expect annTok.listed == false && bobTok.listed
+		let now <- Clock.now()
+		let annGrant <- PublishToken(ta).check("acme", "publish", now)
+		expect annGrant == Revoked
+		// The publisher under the account stays; the one outside it goes, from the
+		// organisation and from its repository's index.
+		let listed <- Organisation("acme").listedTrusted()
+		expect listed == ["p1"]
+		let outside <- TrustedRepository("888").list()
+		let inside <- TrustedRepository("777").list()
+		expect outside == [] && inside.length() == 1
+		let index <- Memberships(9).list()
+		expect index == ["acme"]
+		// The new owner manages; the old one doesn't.
+		let zedBlocks <- account.PUT(
+			"/_/account/orgs/:org/blocked",
+			"acme",
+			BlockRequest { blocked: true },
+			zedH
+		) by Visitor
+		expect zedBlocks is Ok(_)
+		let annBlocks <- account.PUT(
+			"/_/account/orgs/:org/blocked",
+			"acme",
+			BlockRequest { blocked: false },
+			annH
+		) by Visitor
+		expect annBlocks is RawError(403, body, _) && errorOf(body) == "forbidden"
+	}
+
+	case "an adoption by someone who isn't a current owner, or when GitHub can't say, is refused and changes nothing" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [who(5001, "acme"), who(7, "ann"), who(9, "zed"), installed(9001, 5001, "acme", false), minted(), gone(), member("member", "active", 5001, 9), who(5001, "acme"), who(7, "ann"), who(9, "zed"), installed(9001, 5001, "acme", false), minted(), gone(), member("admin", "pending", 5001, 9), who(5001, "acme"), who(7, "ann"), who(9, "zed"), installed(9001, 5001, "acme", false), minted(), gone(), member("admin", "active", 5001, 9), answer(500, "{}"), repo(888, 9999)]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let ma <- Accounts.mint(Person(ann()), "acme", ["publish"], 30.days, "ann's", None)
+		let mb <- Accounts.mint(Person(bob()), "acme", ["publish"], 30.days, "bob's", None)
+		let ta = match ma {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let tb = match mb {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let pubIn = TrustedPublisher {
+			id: "p1",
+			repository: "acme/widgets",
+			repositoryId: "777",
+			workflow: ".github/workflows/release.yml",
+			environment: None,
+			can: ["publish"],
+		}
+		let pubOut = TrustedPublisher {
+			id: "p2",
+			repository: "mallory/gadgets",
+			repositoryId: "888",
+			workflow: ".github/workflows/release.yml",
+			environment: None,
+			can: ["publish"],
+		}
+		let _ <- Organisation("acme").addTrusted(Person(ann()), pubIn)
+		let _ <- Organisation("acme").addTrusted(Person(ann()), pubOut)
+		let _ <- TrustedRepository("777").add(TrustedEntry {
+			org: "acme",
+			publisherId: "p1",
+			workflow: ".github/workflows/release.yml",
+			environment: None,
+			can: ["publish"],
+		})
+		let _ <- TrustedRepository("888").add(TrustedEntry {
+			org: "acme",
+			publisherId: "p2",
+			workflow: ".github/workflows/release.yml",
+			environment: None,
+			can: ["publish"],
+		})
+		advance Clock by 25.hours
+		let before <- Organisation("acme").binding()
+		// A plain member of the GitHub organisation, then a pending owner.
+		let asMember <- account.POST("/_/account/orgs/:org/verify", "acme", zedH) by Visitor
+		expect asMember is RawError(403, body, _) && errorOf(body) == "not_owner"
+		let pending <- account.POST("/_/account/orgs/:org/verify", "acme", zedH) by Visitor
+		expect pending is RawError(403, body, _) && errorOf(body) == "not_owner"
+		// A current owner, but GitHub can't say whose repository a publisher's is.
+		let down <- account.POST("/_/account/orgs/:org/verify", "acme", zedH) by Visitor
+		expect down is RawError(502, body, _) && errorOf(body) == "github"
+		let after <- Organisation("acme").binding()
+		expect after == before
+		let lapsed <- Organisation("acme").lapsed()
+		expect lapsed == false
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.owner == ann() && v.members.length() == 2
+		let listed <- Organisation("acme").listedTrusted()
+		expect listed.length() == 2
+		let annTok <- Organisation("acme").status(Some(ta))
+		expect annTok.listed
+		let held <- Memberships(9).list()
+		expect held == []
+	}
+
+	case "a freshness check GitHub can't answer is 502, the action isn't done, and it isn't asked again for five minutes" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [answer(500, "{}"), who(5001, "acme"), who(7, "ann"), installed(9001, 5001, "acme", false), minted(), member("admin", "active", 5001, 7)]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let ma <- Accounts.mint(Person(ann()), "acme", ["publish"], 30.days, "ann's", None)
+		let mb <- Accounts.mint(Person(bob()), "acme", ["publish"], 30.days, "bob's", None)
+		let ta = match ma {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let tb = match mb {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		advance Clock by 25.hours
+		let before <- Organisation("acme").binding()
+		let down <- account.PUT(
+			"/_/account/orgs/:org/blocked",
+			"acme",
+			BlockRequest { blocked: true },
+			annH
+		) by Visitor
+		expect down is RawError(502, body, _) && errorOf(body) == "github"
+		let again <- account.PUT(
+			"/_/account/orgs/:org/blocked",
+			"acme",
+			BlockRequest { blocked: true },
+			annH
+		) by Visitor
+		expect again is RawError(502, body, _) && errorOf(body) == "github"
+		expect Fetch.send called once
+		let status <- Organisation("acme").status(None)
+		expect status.blocked == false
+		let same <- Organisation("acme").binding()
+		expect same == before
+		let lapsed <- Organisation("acme").lapsed()
+		expect lapsed == false
+		// Publishing and reading never wait on GitHub.
+		let now <- Clock.now()
+		let g <- PublishToken(ta).check("acme", "publish", now)
+		expect g is Allowed(_)
+		advance Clock by 6.minutes
+		let later <- account.PUT(
+			"/_/account/orgs/:org/blocked",
+			"acme",
+			BlockRequest { blocked: true },
+			annH
+		) by Visitor
+		expect later is Ok(_)
+		expect Fetch.send called 6 times
+	}
+
+	case "a person who has spent the hour's checks is 429 on a stale binding, and GitHub isn't asked" {
+		stub Secrets.get(_) returns None
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let ma <- Accounts.mint(Person(ann()), "acme", ["publish"], 30.days, "ann's", None)
+		let mb <- Accounts.mint(Person(bob()), "acme", ["publish"], 30.days, "bob's", None)
+		let ta = match ma {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let tb = match mb {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		advance Clock by 25.hours
+		let at <- Clock.now()
+		let spent <- "x".repeat(10).chars().traverse((c) => GitHubChecks(7).take(
+			at.toEpochMillis(),
+			10
+		))
+		expect spent.all((v) => v)
+		let before <- Organisation("acme").binding()
+		let limited <- account.PUT(
+			"/_/account/orgs/:org/blocked",
+			"acme",
+			BlockRequest { blocked: true },
+			annH
+		) by Visitor
+		expect limited is RawError(429, body, _) && errorOf(body) == "rate_limited"
+		expect Fetch.send called 0 times
+		let status <- Organisation("acme").status(None)
+		expect status.blocked == false
+		let same <- Organisation("acme").binding()
+		expect same == before
+	}
+
+	case "the sweep ends a lapsed owner's tokens and no one else's, skips what isn't bound, and a second tick, or a second pass, changes nothing more" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [who(5001, "acme"), who(7, "ann"), installed(9001, 5001, "acme", false), minted(), gone(), who(5002, "beta"), who(8, "bob"), installed(9002, 5002, "beta", false), minted(), member("admin", "active", 5002, 8), who(7, "ann"), who(5001, "acme"), who(7, "ann"), installed(9001, 5001, "acme", false), minted(), gone(), who(5002, "beta"), who(8, "bob"), installed(9002, 5002, "beta", false), minted(), member("admin", "active", 5002, 8), who(7, "ann")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let ma <- Accounts.mint(Person(ann()), "acme", ["publish"], 30.days, "ann's", None)
+		let mb <- Accounts.mint(Person(bob()), "acme", ["publish"], 30.days, "bob's", None)
+		let ta = match ma {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let tb = match mb {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		// beta: a healthy organisation owned by Bob; gamma: unbound; ann: Ann's own name.
+		let _ <- Organisation("beta").claim(
+			bob(),
+			false,
+			Some(bound(5002, "beta", 9002, t0.toEpochMillis()))
+		)
+		let mbeta <- Accounts.mint(Person(bob()), "beta", ["publish"], 30.days, "beta's", None)
+		let tbeta = match mbeta {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let _ <- Directory(DirectoryKey).add("beta")
+		let _ <- Organisation("gamma").claim(zed(), false, None)
+		let mgamma <- Accounts.mint(Person(zed()), "gamma", ["publish"], 30.days, "gamma's", None)
+		let tgamma = match mgamma {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let _ <- Directory(DirectoryKey).add("gamma")
+		let _ <- Organisation("ann").claim(
+			ann(),
+			false,
+			Some(personal(7, "ann", t0.toEpochMillis()))
+		)
+		let mann <- Accounts.mint(Person(ann()), "ann", ["publish"], 30.days, "ann's own", None)
+		let tann = match mann {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let _ <- Directory(DirectoryKey).add("ann")
+		advance Clock by 25.hours
+		let at1 <- Clock.now()
+		let first <- Lifecycle.sweep(at1.toEpochMillis())
+		expect first == Swept {
+			idle: false,
+			examined: 4,
+			checked: 3,
+			failed: 0,
+			deferred: 0,
+			ended: 1,
+		}
+		expect Fetch.send called 11 times
+		let lapsedAcme <- Organisation("acme").lapsed()
+		let lapsedBeta <- Organisation("beta").lapsed()
+		expect lapsedAcme && lapsedBeta == false
+		// Exactly the lapsed owner's tokens ended.
+		let a1 <- Organisation("acme").status(Some(ta))
+		let a2 <- Organisation("acme").status(Some(tb))
+		let b1 <- Organisation("beta").status(Some(tbeta))
+		let g1 <- Organisation("gamma").status(Some(tgamma))
+		let p1 <- Organisation("ann").status(Some(tann))
+		expect a1.listed == false && a2.listed && b1.listed && g1.listed && p1.listed
+		let gamma <- Organisation("gamma").binding()
+		expect gamma == None
+		let annB <- Organisation("ann").binding()
+		expect annB.map(
+			(b) => b.verifiedAt == at1.toEpochMillis() && b.account == Present
+		) == Some(true)
+		// A second tick at once has nothing due: nothing is asked or changed.
+		let acme1 <- Organisation("acme").binding()
+		let again <- Lifecycle.sweep(at1.toEpochMillis())
+		expect again.idle
+		expect Fetch.send called 11 times
+		let acme2 <- Organisation("acme").binding()
+		expect acme2 == acme1
+		// A day on, the next pass finds the same and ends nothing more.
+		advance Clock by 25.hours
+		let at2 <- Clock.now()
+		let second <- Lifecycle.sweep(at2.toEpochMillis())
+		expect second == Swept {
+			idle: false,
+			examined: 4,
+			checked: 3,
+			failed: 0,
+			deferred: 0,
+			ended: 0,
+		}
+		let acme3 <- Organisation("acme").binding()
+		expect acme3.map(
+			(b) => Binding { ...b, verifiedAt: 0 }
+		) == acme1.map((b) => Binding { ...b, verifiedAt: 0 })
+		let a3 <- Organisation("acme").status(Some(tb))
+		let b3 <- Organisation("beta").status(Some(tbeta))
+		expect a3.listed && b3.listed
+		let l3 <- Organisation("acme").lapsed()
+		expect l3
+	}
+
+	case "a sweep tick checks at most ten organisations, and a pass of twenty-five takes three ticks" {
+		stub Secrets.get(_) returns None
+		stub Fetch.send(_) returns who(7, "ann")
+		let t0 <- Clock.now()
+		let _ <- Organisation("p01").claim(
+			ann(),
+			false,
+			Some(personal(7, "ann", t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("p01")
+		let _ <- Organisation("p02").claim(
+			ann(),
+			false,
+			Some(personal(7, "ann", t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("p02")
+		let _ <- Organisation("p03").claim(
+			ann(),
+			false,
+			Some(personal(7, "ann", t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("p03")
+		let _ <- Organisation("p04").claim(
+			ann(),
+			false,
+			Some(personal(7, "ann", t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("p04")
+		let _ <- Organisation("p05").claim(
+			ann(),
+			false,
+			Some(personal(7, "ann", t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("p05")
+		let _ <- Organisation("p06").claim(
+			ann(),
+			false,
+			Some(personal(7, "ann", t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("p06")
+		let _ <- Organisation("p07").claim(
+			ann(),
+			false,
+			Some(personal(7, "ann", t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("p07")
+		let _ <- Organisation("p08").claim(
+			ann(),
+			false,
+			Some(personal(7, "ann", t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("p08")
+		let _ <- Organisation("p09").claim(
+			ann(),
+			false,
+			Some(personal(7, "ann", t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("p09")
+		let _ <- Organisation("p10").claim(
+			ann(),
+			false,
+			Some(personal(7, "ann", t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("p10")
+		let _ <- Organisation("p11").claim(
+			ann(),
+			false,
+			Some(personal(7, "ann", t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("p11")
+		let _ <- Organisation("p12").claim(
+			ann(),
+			false,
+			Some(personal(7, "ann", t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("p12")
+		let _ <- Organisation("p13").claim(
+			ann(),
+			false,
+			Some(personal(7, "ann", t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("p13")
+		let _ <- Organisation("p14").claim(
+			ann(),
+			false,
+			Some(personal(7, "ann", t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("p14")
+		let _ <- Organisation("p15").claim(
+			ann(),
+			false,
+			Some(personal(7, "ann", t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("p15")
+		let _ <- Organisation("p16").claim(
+			ann(),
+			false,
+			Some(personal(7, "ann", t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("p16")
+		let _ <- Organisation("p17").claim(
+			ann(),
+			false,
+			Some(personal(7, "ann", t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("p17")
+		let _ <- Organisation("p18").claim(
+			ann(),
+			false,
+			Some(personal(7, "ann", t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("p18")
+		let _ <- Organisation("p19").claim(
+			ann(),
+			false,
+			Some(personal(7, "ann", t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("p19")
+		let _ <- Organisation("p20").claim(
+			ann(),
+			false,
+			Some(personal(7, "ann", t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("p20")
+		let _ <- Organisation("p21").claim(
+			ann(),
+			false,
+			Some(personal(7, "ann", t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("p21")
+		let _ <- Organisation("p22").claim(
+			ann(),
+			false,
+			Some(personal(7, "ann", t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("p22")
+		let _ <- Organisation("p23").claim(
+			ann(),
+			false,
+			Some(personal(7, "ann", t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("p23")
+		let _ <- Organisation("p24").claim(
+			ann(),
+			false,
+			Some(personal(7, "ann", t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("p24")
+		let _ <- Organisation("p25").claim(
+			ann(),
+			false,
+			Some(personal(7, "ann", t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("p25")
+		let at <- Clock.now()
+		let t1 <- Lifecycle.sweep(at.toEpochMillis())
+		expect t1 == Swept {
+			idle: false,
+			examined: 10,
+			checked: 10,
+			failed: 0,
+			deferred: 0,
+			ended: 0,
+		}
+		expect Fetch.send called 10 times
+		let p1 <- BindingSweep(BindingSweepKey).position()
+		expect p1.running && p1.offset == 10
+		let t2 <- Lifecycle.sweep(at.toEpochMillis())
+		expect t2 == Swept {
+			idle: false,
+			examined: 10,
+			checked: 10,
+			failed: 0,
+			deferred: 0,
+			ended: 0,
+		}
+		expect Fetch.send called 20 times
+		let t3 <- Lifecycle.sweep(at.toEpochMillis())
+		expect t3 == Swept {
+			idle: false,
+			examined: 5,
+			checked: 5,
+			failed: 0,
+			deferred: 0,
+			ended: 0,
+		}
+		expect Fetch.send called 25 times
+		let p3 <- BindingSweep(BindingSweepKey).position()
+		expect p3.running == false && p3.offset == 0 && p3.finishedAt == Some(at.toEpochMillis())
+		// The pass is done: nothing is due until a day after it began.
+		let t4 <- Lifecycle.sweep(at.toEpochMillis())
+		expect t4.idle
+		expect Fetch.send called 25 times
+		advance Clock by 25.hours
+		let later <- Clock.now()
+		let t5 <- Lifecycle.sweep(later.toEpochMillis())
+		expect t5.examined == 10 && t5.checked == 10
+		expect Fetch.send called 35 times
+	}
+
+	case "a tick that finds the hour's GitHub budget spent defers its organisations, asks GitHub nothing, and goes on when it is back" {
+		stub Secrets.get(_) returns None
+		stub Fetch.send(_) returns who(7, "ann")
+		let t0 <- Clock.now()
+		let _ <- Organisation("p1").claim(
+			ann(),
+			false,
+			Some(personal(7, "ann", t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("p1")
+		let _ <- Organisation("p2").claim(
+			ann(),
+			false,
+			Some(personal(7, "ann", t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("p2")
+		let _ <- Organisation("p3").claim(
+			ann(),
+			false,
+			Some(personal(7, "ann", t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("p3")
+		let at <- Clock.now()
+		let spent <- "x".repeat(600).chars().traverse((c) => GitHubChecks(0).take(
+			at.toEpochMillis(),
+			600
+		))
+		expect spent.all((v) => v)
+		let first <- Lifecycle.sweep(at.toEpochMillis())
+		expect first == Swept {
+			idle: false,
+			examined: 3,
+			checked: 0,
+			failed: 0,
+			deferred: 3,
+			ended: 0,
+		}
+		expect Fetch.send called 0 times
+		let p1 <- BindingSweep(BindingSweepKey).position()
+		expect p1.running && p1.offset == 0
+		advance Clock by 61.minutes
+		let back <- Clock.now()
+		let second <- Lifecycle.sweep(back.toEpochMillis())
+		expect second == Swept {
+			idle: false,
+			examined: 3,
+			checked: 3,
+			failed: 0,
+			deferred: 0,
+			ended: 0,
+		}
+		expect Fetch.send called 3 times
+		let p2 <- BindingSweep(BindingSweepKey).position()
+		expect p2.running == false
+	}
+
+	case "a sweep tick in which GitHub fails, whatever the failure, changes nothing: no lapse, no missing App, no token ended" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [who(6001, "f1"), who(7, "ann"), answer(500, "{}"), who(6002, "f2"), who(7, "ann"), answer(403, "{\"message\":\"API rate limit exceeded\"}"), who(6003, "f3"), who(7, "ann"), answer(429, "{}"), who(6004, "f4"), who(7, "ann"), answer(200, "not json"), who(6005, "f5"), who(7, "ann"), installed(7005, 6005, "f5", false), answer(500, "{}"), who(6006, "f6"), who(7, "ann"), installed(7006, 6006, "f6", false), answer(403, "{\"message\":\"Resource not accessible by integration\"}"), who(6007, "f7"), who(7, "ann"), installed(7007, 6007, "f7", false), minted(), answer(403, "{\"message\":\"Resource not accessible by integration\"}"), who(6008, "f8"), who(7, "ann"), installed(7008, 6008, "f8", false), minted(), answer(502, "{}"), Err(Network), answer(500, "{}")]
+		let t0 <- Clock.now()
+		let _ <- Organisation("f1").claim(
+			ann(),
+			false,
+			Some(bound(6001, "f1", 7001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("f1")
+		let mf1 <- Accounts.mint(Person(ann()), "f1", ["publish"], 30.days, "n", None)
+		let _ <- Organisation("f2").claim(
+			ann(),
+			false,
+			Some(bound(6002, "f2", 7002, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("f2")
+		let mf2 <- Accounts.mint(Person(ann()), "f2", ["publish"], 30.days, "n", None)
+		let _ <- Organisation("f3").claim(
+			ann(),
+			false,
+			Some(bound(6003, "f3", 7003, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("f3")
+		let mf3 <- Accounts.mint(Person(ann()), "f3", ["publish"], 30.days, "n", None)
+		let _ <- Organisation("f4").claim(
+			ann(),
+			false,
+			Some(bound(6004, "f4", 7004, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("f4")
+		let mf4 <- Accounts.mint(Person(ann()), "f4", ["publish"], 30.days, "n", None)
+		let _ <- Organisation("f5").claim(
+			ann(),
+			false,
+			Some(bound(6005, "f5", 7005, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("f5")
+		let mf5 <- Accounts.mint(Person(ann()), "f5", ["publish"], 30.days, "n", None)
+		let _ <- Organisation("f6").claim(
+			ann(),
+			false,
+			Some(bound(6006, "f6", 7006, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("f6")
+		let mf6 <- Accounts.mint(Person(ann()), "f6", ["publish"], 30.days, "n", None)
+		let _ <- Organisation("f7").claim(
+			ann(),
+			false,
+			Some(bound(6007, "f7", 7007, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("f7")
+		let mf7 <- Accounts.mint(Person(ann()), "f7", ["publish"], 30.days, "n", None)
+		let _ <- Organisation("f8").claim(
+			ann(),
+			false,
+			Some(bound(6008, "f8", 7008, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("f8")
+		let mf8 <- Accounts.mint(Person(ann()), "f8", ["publish"], 30.days, "n", None)
+		let _ <- Organisation("f9").claim(
+			ann(),
+			false,
+			Some(bound(6009, "f9", 7009, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("f9")
+		let mf9 <- Accounts.mint(Person(ann()), "f9", ["publish"], 30.days, "n", None)
+		let _ <- Organisation("f10").claim(
+			ann(),
+			false,
+			Some(bound(6010, "f10", 7010, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("f10")
+		let mf10 <- Accounts.mint(Person(ann()), "f10", ["publish"], 30.days, "n", None)
+		let tf1 = match mf1 {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let tf2 = match mf2 {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let tf3 = match mf3 {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let tf4 = match mf4 {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let tf5 = match mf5 {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let tf6 = match mf6 {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let tf7 = match mf7 {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let tf8 = match mf8 {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let tf9 = match mf9 {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let tf10 = match mf10 {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		advance Clock by 25.hours
+		let at <- Clock.now()
+		let swept <- Lifecycle.sweep(at.toEpochMillis())
+		expect swept == Swept {
+			idle: false,
+			examined: 10,
+			checked: 0,
+			failed: 10,
+			deferred: 0,
+			ended: 0,
+		}
+		let sf1 <- Organisation("f1").status(Some(tf1))
+		let bf1 <- Organisation("f1").binding()
+		let lf1 <- Organisation("f1").lapsed()
+		expect sf1.listed
+			&& lf1 == false
+			&& bf1 == Some(bound(6001, "f1", 7001, t0.toEpochMillis()))
+		let sf2 <- Organisation("f2").status(Some(tf2))
+		let bf2 <- Organisation("f2").binding()
+		let lf2 <- Organisation("f2").lapsed()
+		expect sf2.listed
+			&& lf2 == false
+			&& bf2 == Some(bound(6002, "f2", 7002, t0.toEpochMillis()))
+		let sf3 <- Organisation("f3").status(Some(tf3))
+		let bf3 <- Organisation("f3").binding()
+		let lf3 <- Organisation("f3").lapsed()
+		expect sf3.listed
+			&& lf3 == false
+			&& bf3 == Some(bound(6003, "f3", 7003, t0.toEpochMillis()))
+		let sf4 <- Organisation("f4").status(Some(tf4))
+		let bf4 <- Organisation("f4").binding()
+		let lf4 <- Organisation("f4").lapsed()
+		expect sf4.listed
+			&& lf4 == false
+			&& bf4 == Some(bound(6004, "f4", 7004, t0.toEpochMillis()))
+		let sf5 <- Organisation("f5").status(Some(tf5))
+		let bf5 <- Organisation("f5").binding()
+		let lf5 <- Organisation("f5").lapsed()
+		expect sf5.listed
+			&& lf5 == false
+			&& bf5 == Some(bound(6005, "f5", 7005, t0.toEpochMillis()))
+		let sf6 <- Organisation("f6").status(Some(tf6))
+		let bf6 <- Organisation("f6").binding()
+		let lf6 <- Organisation("f6").lapsed()
+		expect sf6.listed
+			&& lf6 == false
+			&& bf6 == Some(bound(6006, "f6", 7006, t0.toEpochMillis()))
+		let sf7 <- Organisation("f7").status(Some(tf7))
+		let bf7 <- Organisation("f7").binding()
+		let lf7 <- Organisation("f7").lapsed()
+		expect sf7.listed
+			&& lf7 == false
+			&& bf7 == Some(bound(6007, "f7", 7007, t0.toEpochMillis()))
+		let sf8 <- Organisation("f8").status(Some(tf8))
+		let bf8 <- Organisation("f8").binding()
+		let lf8 <- Organisation("f8").lapsed()
+		expect sf8.listed
+			&& lf8 == false
+			&& bf8 == Some(bound(6008, "f8", 7008, t0.toEpochMillis()))
+		let sf9 <- Organisation("f9").status(Some(tf9))
+		let bf9 <- Organisation("f9").binding()
+		let lf9 <- Organisation("f9").lapsed()
+		expect sf9.listed
+			&& lf9 == false
+			&& bf9 == Some(bound(6009, "f9", 7009, t0.toEpochMillis()))
+		let sf10 <- Organisation("f10").status(Some(tf10))
+		let bf10 <- Organisation("f10").binding()
+		let lf10 <- Organisation("f10").lapsed()
+		expect sf10.listed
+			&& lf10 == false
+			&& bf10 == Some(bound(6010, "f10", 7010, t0.toEpochMillis()))
+	}
+
+	case "an App that isn't set up is no finding: the sweep changes nothing, and management of a stale binding goes on" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Err("the GitHub App isn't set up")
+		stub Fetch.send(_) returns each [who(5001, "acme"), who(7, "ann"), who(5001, "acme"), who(7, "ann")]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let ma <- Accounts.mint(Person(ann()), "acme", ["publish"], 30.days, "ann's", None)
+		let mb <- Accounts.mint(Person(bob()), "acme", ["publish"], 30.days, "bob's", None)
+		let ta = match ma {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let tb = match mb {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		advance Clock by 25.hours
+		let at <- Clock.now()
+		let before <- Organisation("acme").binding()
+		let swept <- Lifecycle.sweep(at.toEpochMillis())
+		expect swept == Swept {
+			idle: false,
+			examined: 1,
+			checked: 0,
+			failed: 1,
+			deferred: 0,
+			ended: 0,
+		}
+		let same <- Organisation("acme").binding()
+		expect same == before
+		let blocked <- account.PUT(
+			"/_/account/orgs/:org/blocked",
+			"acme",
+			BlockRequest { blocked: true },
+			annH
+		) by Visitor
+		expect blocked is Ok(_)
+		let after <- Organisation("acme").binding()
+		expect after == before
+		let a <- Organisation("acme").status(Some(ta))
+		expect a.listed
+	}
+
+	case "an operator binds an unbound name to a GitHub account by id, and refuses everything else, changing nothing" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"037aeaeaf4bbf26ddabe7256a8294dc52da48d575a1247b5c2598c47de7aebab\",\"organisations\":[],\"can\":[\"operate\"]}]"))
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [gone(), who(5001, "acme"), gone(), answer(500, "{}"), who(5005, "other"), installed(9005, 5005, "other", false), who(9, "zed"), who(5001, "acme"), installed(9001, 5001, "acme", false), who(5002, "bynk-lang"), installed(9002, 5002, "bynk-lang", false), who(7, "ann")]
+		let _ <- Organisation("acme").claim(ann(), false, None)
+		let _ <- Organisation("bynk-held").claim(ann(), false, None)
+		let _ <- Organisation("legacy").claim(ann(), false, None)
+		let _ <- Organisation("other").claim(zed(), false, Some(bound(5005, "other", 9005, 1)))
+		let _ <- NameBindings.reserve(5005, "other")
+		let _ <- Organisation("done").claim(ann(), false, Some(bound(5009, "done", 9009, 1)))
+		let annIn <- Accounts.signIn(ann())
+		let op = RequestHeaders.of(["Authorization: Bearer op"])
+		let req = OperatorBindRequest {
+			kind: "org",
+			id: 5001,
+		}
+		// No credential, a person's account token, a cookie beside it, an operator token that can't `operate`: refused first.
+		let none <- operator.POST(
+			"/_/operator/orgs/:org/bind",
+			"acme",
+			req,
+			RequestHeaders.empty()
+		) by Visitor
+		expect none is RawError(401, _, _)
+		let aPerson <- operator.POST(
+			"/_/operator/orgs/:org/bind",
+			"acme",
+			req,
+			bearerOf(annIn.token)
+		) by Visitor
+		expect aPerson is RawError(401, _, _)
+		let cookie <- operator.POST(
+			"/_/operator/orgs/:org/bind",
+			"acme",
+			req,
+			RequestHeaders.of(["Cookie: __Host-session=abc"])
+		) by Visitor
+		expect cookie is RawError(401, _, _)
+		let both <- operator.POST(
+			"/_/operator/orgs/:org/bind",
+			"acme",
+			req,
+			RequestHeaders.of([
+				"Cookie: __Host-session=abc",
+				"Authorization: Bearer ".concat(annIn.token),
+			])
+		) by Visitor
+		expect both is RawError(401, _, _)
+		expect Fetch.send called 0 times
+		let none1 <- Organisation("acme").binding()
+		expect none1 == None
+		// With the token, the request itself is judged.
+		let badKind <- operator.POST(
+			"/_/operator/orgs/:org/bind",
+			"acme",
+			OperatorBindRequest {
+				kind: "team",
+				id: 5001,
+			},
+			op
+		) by Visitor
+		expect badKind is RawError(400, _, _)
+		let badId <- operator.POST(
+			"/_/operator/orgs/:org/bind",
+			"acme",
+			OperatorBindRequest {
+				kind: "org",
+				id: 0,
+			},
+			op
+		) by Visitor
+		expect badId is RawError(400, _, _)
+		let noOrg <- operator.POST("/_/operator/orgs/:org/bind", "no-such", req, op) by Visitor
+		expect noOrg is RawError(404, body, _) && errorOf(body) == "not_found"
+		let doneAlready <- operator.POST("/_/operator/orgs/:org/bind", "done", req, op) by Visitor
+		expect doneAlready is RawError(409, body, _) && errorOf(body) == "already_bound"
+		expect Fetch.send called 0 times
+		// GitHub has no such account; the App isn't on the organisation; GitHub is down; the account holds another name; a personal name elsewhere.
+		let unknown <- operator.POST("/_/operator/orgs/:org/bind", "acme", req, op) by Visitor
+		expect unknown is RawError(404, body, _) && errorOf(body) == "not_found"
+		let noApp <- operator.POST("/_/operator/orgs/:org/bind", "acme", req, op) by Visitor
+		expect noApp is RawError(409, body, _) && errorOf(body) == "app_not_installed"
+		let down <- operator.POST("/_/operator/orgs/:org/bind", "acme", req, op) by Visitor
+		expect down is RawError(502, body, _) && errorOf(body) == "github"
+		let holdsOther <- operator.POST(
+			"/_/operator/orgs/:org/bind",
+			"acme",
+			OperatorBindRequest {
+				kind: "org",
+				id: 5005,
+			},
+			op
+		) by Visitor
+		expect holdsOther is RawError(409, body, _) && errorOf(body) == "already_bound"
+		let personalElsewhere <- operator.POST(
+			"/_/operator/orgs/:org/bind",
+			"acme",
+			OperatorBindRequest {
+				kind: "user",
+				id: 9,
+			},
+			op
+		) by Visitor
+		expect personalElsewhere is RawError(409, body, _) && errorOf(body) == "personal_name"
+		let acme1 <- Organisation("acme").binding()
+		let held1 <- GitHubBindings(5001).held()
+		let held9 <- GitHubBindings(9).held()
+		expect acme1 == None && held1 == None && held9 == None
+		// An operator binds a reserved name, and an ordinary one.
+		let ok <- operator.POST("/_/operator/orgs/:org/bind", "acme", req, op) by Visitor
+		expect ok is Ok(r)
+			&& r.org == "acme"
+			&& r.github == GitHubRef { kind: "org", id: 5001, login: "acme" }
+		let reserved <- operator.POST(
+			"/_/operator/orgs/:org/bind",
+			"bynk-held",
+			OperatorBindRequest {
+				kind: "org",
+				id: 5002,
+			},
+			op
+		) by Visitor
+		expect reserved is Ok(r) && r.github.id == 5002
+		let personalOk <- operator.POST(
+			"/_/operator/orgs/:org/bind",
+			"legacy",
+			OperatorBindRequest {
+				kind: "user",
+				id: 7,
+			},
+			op
+		) by Visitor
+		expect personalOk is Ok(r) && r.github == GitHubRef { kind: "user", id: 7, login: "ann" }
+		let acme2 <- Organisation("acme").binding()
+		expect acme2.map((b) => b.id == 5001
+			&& b.installationId == Some(9001)
+			&& b.app == Installed) == Some(true)
+		let held2 <- GitHubBindings(5001).held()
+		expect held2 == Some("acme")
+		// Once: it is one way.
+		let again <- operator.POST("/_/operator/orgs/:org/bind", "acme", req, op) by Visitor
+		expect again is RawError(409, body, _) && errorOf(body) == "already_bound"
+	}
+
+	case "an operator binds a name again only when its GitHub account is gone, and transfers a name to another owner, ending the old owner's tokens" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"037aeaeaf4bbf26ddabe7256a8294dc52da48d575a1247b5c2598c47de7aebab\",\"organisations\":[],\"can\":[\"operate\"]}]"))
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [gone(), answer(500, "{}"), who(9, "zed"), repo(777, 5001), answer(500, "{}"), who(9, "zed"), repo(777, 5001), repo(888, 9999), who(9, "zed"), who(6050, "old"), installed(9150, 6050, "old", false)]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let ma <- Accounts.mint(Person(ann()), "acme", ["publish"], 30.days, "ann's", None)
+		let mb <- Accounts.mint(Person(bob()), "acme", ["publish"], 30.days, "bob's", None)
+		let ta = match ma {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let tb = match mb {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let pubIn = TrustedPublisher {
+			id: "p1",
+			repository: "acme/widgets",
+			repositoryId: "777",
+			workflow: ".github/workflows/release.yml",
+			environment: None,
+			can: ["publish"],
+		}
+		let pubOut = TrustedPublisher {
+			id: "p2",
+			repository: "mallory/gadgets",
+			repositoryId: "888",
+			workflow: ".github/workflows/release.yml",
+			environment: None,
+			can: ["publish"],
+		}
+		let _ <- Organisation("acme").addTrusted(Person(ann()), pubIn)
+		let _ <- Organisation("acme").addTrusted(Person(ann()), pubOut)
+		let _ <- TrustedRepository("777").add(TrustedEntry {
+			org: "acme",
+			publisherId: "p1",
+			workflow: ".github/workflows/release.yml",
+			environment: None,
+			can: ["publish"],
+		})
+		let _ <- TrustedRepository("888").add(TrustedEntry {
+			org: "acme",
+			publisherId: "p2",
+			workflow: ".github/workflows/release.yml",
+			environment: None,
+			can: ["publish"],
+		})
+		let op = RequestHeaders.of(["Authorization: Bearer op"])
+		let annOnly <- account.POST(
+			"/_/account/orgs/:org/verify",
+			"acme",
+			RequestHeaders.empty()
+		) by Visitor
+		expect annOnly is RawError(401, _, _)
+		// Refused: no credential, a person's token, no such name, an unknown GitHub user, GitHub down. Nothing changes.
+		let none <- operator.POST(
+			"/_/operator/orgs/:org/owner",
+			"acme",
+			OperatorOwnerRequest { owner: "zed" },
+			RequestHeaders.empty()
+		) by Visitor
+		expect none is RawError(401, _, _)
+		let aPerson <- operator.POST(
+			"/_/operator/orgs/:org/owner",
+			"acme",
+			OperatorOwnerRequest { owner: "zed" },
+			annH
+		) by Visitor
+		expect aPerson is RawError(401, _, _)
+		let cookie <- operator.POST(
+			"/_/operator/orgs/:org/owner",
+			"acme",
+			OperatorOwnerRequest { owner: "zed" },
+			RequestHeaders.of(["Cookie: __Host-session=abc"])
+		) by Visitor
+		expect cookie is RawError(401, _, _)
+		expect Fetch.send called 0 times
+		let unknown <- operator.POST(
+			"/_/operator/orgs/:org/owner",
+			"acme",
+			OperatorOwnerRequest { owner: "nobody" },
+			op
+		) by Visitor
+		expect unknown is RawError(400, body, _) && errorOf(body) == "bad_request"
+		let down <- operator.POST(
+			"/_/operator/orgs/:org/owner",
+			"acme",
+			OperatorOwnerRequest { owner: "zed" },
+			op
+		) by Visitor
+		expect down is RawError(502, body, _) && errorOf(body) == "github"
+		// GitHub can't say whose a publisher's repository is: nothing changes.
+		let blind <- operator.POST(
+			"/_/operator/orgs/:org/owner",
+			"acme",
+			OperatorOwnerRequest { owner: "zed" },
+			op
+		) by Visitor
+		expect blind is RawError(502, body, _) && errorOf(body) == "github"
+		let still <- Organisation("acme").view(Person(ann()))
+		expect still is Some(v) && v.owner == ann() && v.trusted.length() == 2
+		let annTok <- Organisation("acme").status(Some(ta))
+		expect annTok.listed
+		let nobody <- operator.POST(
+			"/_/operator/orgs/:org/owner",
+			"no-such",
+			OperatorOwnerRequest { owner: "zed" },
+			op
+		) by Visitor
+		expect nobody is RawError(404, body, _) && errorOf(body) == "not_found"
+		// The transfer: Zed owns it, Ann's tokens end, Bob's stay, the publisher outside the account goes.
+		let moved <- operator.POST(
+			"/_/operator/orgs/:org/owner",
+			"acme",
+			OperatorOwnerRequest { owner: "zed" },
+			op
+		) by Visitor
+		expect moved is Ok(_)
+		expect moved is Ok(r) && r.owner == "zed"
+		expect moved is Ok(r) && r.review.members.map((m) => m.id).sortBy((i) => i) == [7, 8]
+		let view <- Organisation("acme").view(Person(zed()))
+		expect view is Some(v) && v.owner == zed() && v.trusted.map((p) => p.id) == ["p1"]
+		let a <- Organisation("acme").status(Some(ta))
+		let b <- Organisation("acme").status(Some(tb))
+		expect a.listed == false && b.listed
+		let zedIndex <- Memberships(9).list()
+		expect zedIndex == ["acme"]
+		// A personal name goes only to its own account.
+		let _ <- Organisation("ann").claim(ann(), false, Some(personal(7, "ann", 1)))
+		let personalName <- operator.POST(
+			"/_/operator/orgs/:org/owner",
+			"ann",
+			OperatorOwnerRequest { owner: "zed" },
+			op
+		) by Visitor
+		expect personalName is RawError(409, body, _) && errorOf(body) == "personal_name"
+		// An account that is gone is bound again, to the account that has the name now.
+		let _ <- Organisation("old").claim(
+			ann(),
+			false,
+			Some(Binding { ...bound(5050, "old", 9050, 1), account: Gone })
+		)
+		let rebound <- operator.POST(
+			"/_/operator/orgs/:org/bind",
+			"old",
+			OperatorBindRequest {
+				kind: "org",
+				id: 6050,
+			},
+			op
+		) by Visitor
+		expect rebound is Ok(r) && r.github.id == 6050
+		let nowBound <- Organisation("old").binding()
+		expect nowBound.map((b) => b.id == 6050
+			&& b.account == Present
+			&& b.installationId == Some(9150)) == Some(true)
+	}
+
+	case "what the checks found refuses management as the design says, for the right people only" {
+		let org = Some(ann())
+		let installedB = Some(bound(5001, "acme", 9001, 1))
+		let missing = Some(Binding {
+			...bound(5001, "acme", 9001, 1),
+			app: Missing,
+			appMissingSince: Some(5),
+		})
+		let goneB = Some(Binding {
+			...bound(5001, "acme", 9001, 1),
+			account: Gone,
+			app: Missing,
+			appMissingSince: Some(5),
+		})
+		let nothingBound: Option[Binding] = None
+		// Unbound: nothing but ownership decides.
+		expect managerCheck(org, nothingBound, false, Person(ann())) == Done
+		expect managerCheck(org, nothingBound, false, Person(bob())) == NotOwner
+		expect managerCheck(org, nothingBound, false, Operator) == Done
+		// Installed and not lapsed: the owner manages, a member doesn't.
+		expect managerCheck(org, installedB, false, Person(ann())) == Done
+		expect managerCheck(org, installedB, false, Person(bob())) == NotOwner
+		// The owner has lapsed: their management is refused, and only theirs; an
+		// operator's isn't, and a member still mints.
+		expect managerCheck(org, installedB, true, Person(ann())) == OwnerLapsed
+		expect managerCheck(org, installedB, true, Operator) == Done
+		expect frozenCheck(org, installedB, true, Person(bob())) == Done
+		// The App is missing: everyone's management is refused, an operator's isn't.
+		expect managerCheck(org, missing, false, Person(ann())) == AppRemoved
+		expect frozenCheck(org, missing, false, Person(bob())) == AppRemoved
+		expect managerCheck(org, missing, false, Operator) == Done
+		// A non-owner is told they aren't the owner, whatever the state: nothing leaks.
+		expect managerCheck(org, missing, true, Person(bob())) == NotOwner
+		// The GitHub account is gone: nothing is refused, whatever else is recorded.
+		expect managerCheck(org, goneB, true, Person(ann())) == Done
+		expect frozenCheck(org, goneB, false, Person(bob())) == Done
+	}
+
+	case "a cookie verifies a binding as its person, and a bearer decides over it" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [who(5001, "acme"), who(7, "ann"), installed(9001, 5001, "acme", false), minted(), member("admin", "active", 5001, 7)]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let ma <- Accounts.mint(Person(ann()), "acme", ["publish"], 30.days, "ann's", None)
+		let mb <- Accounts.mint(Person(bob()), "acme", ["publish"], 30.days, "bob's", None)
+		let ta = match ma {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let tb = match mb {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let _ <- WebAccount(7).signIn("ann", t0)
+		advance Clock by 25.hours
+		let bogus = RequestHeaders.of(["Authorization: Bearer bynka_00ff"])
+		let bad <- account.POST("/_/account/orgs/:org/verify", "acme", bogus) by Web("7")
+		expect bad is RawError(401, _, _)
+		expect Fetch.send called 0 times
+		let none <- account.POST(
+			"/_/account/orgs/:org/verify",
+			"acme",
+			RequestHeaders.empty()
+		) by Web("9")
+		expect none is RawError(401, _, _)
+		let mine <- account.POST(
+			"/_/account/orgs/:org/verify",
+			"acme",
+			RequestHeaders.empty()
+		) by Web("7")
+		expect mine is Ok(r) && r.state == "current" && r.adopted == false
+		expect Fetch.send called 5 times
+		// An operator token beside it is an operator, whom `verify` refuses.
+		let op = RequestHeaders.of(["Authorization: Bearer op"])
+		let operator <- account.POST("/_/account/orgs/:org/verify", "acme", op) by Web("7")
+		expect operator is RawError(401, _, _)
+		expect Fetch.send called 5 times
+	}
+
+	case "at adoption only a 404 for a publisher's repository is gone, and the owner id decides" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [who(5001, "acme"), who(7, "ann"), who(9, "zed"), installed(9001, 5001, "acme", false), minted(), gone(), member("admin", "active", 5001, 9), repo(777, 5001), gone()]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let ma <- Accounts.mint(Person(ann()), "acme", ["publish"], 30.days, "ann's", None)
+		let mb <- Accounts.mint(Person(bob()), "acme", ["publish"], 30.days, "bob's", None)
+		let ta = match ma {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let tb = match mb {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let pubIn = TrustedPublisher {
+			id: "p1",
+			repository: "acme/widgets",
+			repositoryId: "777",
+			workflow: ".github/workflows/release.yml",
+			environment: None,
+			can: ["publish"],
+		}
+		let pubOut = TrustedPublisher {
+			id: "p2",
+			repository: "mallory/gadgets",
+			repositoryId: "888",
+			workflow: ".github/workflows/release.yml",
+			environment: None,
+			can: ["publish"],
+		}
+		let _ <- Organisation("acme").addTrusted(Person(ann()), pubIn)
+		let _ <- Organisation("acme").addTrusted(Person(ann()), pubOut)
+		let _ <- TrustedRepository("777").add(TrustedEntry {
+			org: "acme",
+			publisherId: "p1",
+			workflow: ".github/workflows/release.yml",
+			environment: None,
+			can: ["publish"],
+		})
+		let _ <- TrustedRepository("888").add(TrustedEntry {
+			org: "acme",
+			publisherId: "p2",
+			workflow: ".github/workflows/release.yml",
+			environment: None,
+			can: ["publish"],
+		})
+		advance Clock by 25.hours
+		let adopted <- account.POST("/_/account/orgs/:org/verify", "acme", zedH) by Visitor
+		expect adopted is Ok(r) && r.adopted
+		let listed <- Organisation("acme").listedTrusted()
+		expect listed == ["p1"]
+		expect Fetch.send called 9 times
+	}
+
+	case "adoption's repository lookups spend the shared budget, and a spent budget leaves adoption and the publishers as they were" {
+		stub Secrets.get(_) returns None
+		stub AppJwt.token() returns Ok("jwt")
+		stub Fetch.send(_) returns each [who(5001, "acme"), who(7, "ann"), who(9, "zed"), installed(9001, 5001, "acme", false), minted(), gone(), member("admin", "active", 5001, 9), repo(777, 5001)]
+		let t0 <- Clock.now()
+		let _ <- NameBindings.reserve(5001, "acme")
+		let _ <- Organisation("acme").claim(
+			ann(),
+			false,
+			Some(bound(5001, "acme", 9001, t0.toEpochMillis()))
+		)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let _ <- Memberships(7).add("acme")
+		let _ <- Memberships(8).add("acme")
+		let _ <- Organisation("acme").addMember(Person(ann()), bob())
+		let ma <- Accounts.mint(Person(ann()), "acme", ["publish"], 30.days, "ann's", None)
+		let mb <- Accounts.mint(Person(bob()), "acme", ["publish"], 30.days, "bob's", None)
+		let ta = match ma {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let tb = match mb {
+			Ok(m) => m.info.id,
+			Err(_) => "",
+		}
+		let annIn <- Accounts.signIn(ann())
+		let bobIn <- Accounts.signIn(bob())
+		let zedIn <- Accounts.signIn(zed())
+		let annH = bearerOf(annIn.token)
+		let bobH = bearerOf(bobIn.token)
+		let zedH = bearerOf(zedIn.token)
+		let pubIn = TrustedPublisher {
+			id: "p1",
+			repository: "acme/widgets",
+			repositoryId: "777",
+			workflow: ".github/workflows/release.yml",
+			environment: None,
+			can: ["publish"],
+		}
+		let pubOut = TrustedPublisher {
+			id: "p2",
+			repository: "mallory/gadgets",
+			repositoryId: "888",
+			workflow: ".github/workflows/release.yml",
+			environment: None,
+			can: ["publish"],
+		}
+		let _ <- Organisation("acme").addTrusted(Person(ann()), pubIn)
+		let _ <- Organisation("acme").addTrusted(Person(ann()), pubOut)
+		let _ <- TrustedRepository("777").add(TrustedEntry {
+			org: "acme",
+			publisherId: "p1",
+			workflow: ".github/workflows/release.yml",
+			environment: None,
+			can: ["publish"],
+		})
+		let _ <- TrustedRepository("888").add(TrustedEntry {
+			org: "acme",
+			publisherId: "p2",
+			workflow: ".github/workflows/release.yml",
+			environment: None,
+			can: ["publish"],
+		})
+		advance Clock by 25.hours
+		let at <- Clock.now()
+		let spent <- "x".repeat(598).chars().traverse((c) => GitHubChecks(0).take(
+			at.toEpochMillis(),
+			600
+		))
+		expect spent.all((v) => v)
+		let before <- Organisation("acme").binding()
+		let busy <- account.POST("/_/account/orgs/:org/verify", "acme", zedH) by Visitor
+		expect busy is RawError(502, body, _) && errorOf(body) == "github"
+		expect Fetch.send called 8 times
+		let listed <- Organisation("acme").listedTrusted()
+		expect listed.length() == 2
+		let after <- Organisation("acme").binding()
+		expect after == before
+		let view <- Organisation("acme").view(Person(ann()))
+		expect view is Some(v) && v.owner == ann()
+		let annTok <- Organisation("acme").status(Some(ta))
+		expect annTok.listed
+		let used <- GitHubChecks(0).take(at.toEpochMillis(), 600)
+		expect used == false
+	}
+}

@@ -397,7 +397,7 @@ service trusted from http {
 	)
 		-> Effect[HttpResult[TrustedPublisher]]
 		by who: Web | Visitor
-		given Accounts, TrustedPublishing
+		given Accounts, TrustedPublishing, Lifecycle, Clock
 	{
 		let web: Option[Int] = match who {
 			Web(w) => Int.parse(w),
@@ -407,6 +407,11 @@ service trusted from http {
 		match caller {
 			None => signInFirst[TrustedPublisher](),
 			Some(p) => {
+				let now <- Clock.now()
+				let freshened <- Lifecycle.fresh(org, p, now.toEpochMillis())
+				let Freshness.FreshOk = freshened else match {
+					refused => freshRefusal[TrustedPublisher](refused),
+				}
 				let registered <- TrustedPublishing.register(p, org, body)
 				match registered {
 					Registered(publisher) => Created(publisher),
@@ -427,7 +432,7 @@ service trusted from http {
 	on DELETE("/_/account/orgs/:org/trusted/:id") (org: String, id: String, headers: RequestHeaders)
 		-> Effect[HttpResult[Acknowledged]]
 		by who: Web | Visitor
-		given Accounts, TrustedPublishing
+		given Accounts, TrustedPublishing, Lifecycle, Clock
 	{
 		let web: Option[Int] = match who {
 			Web(w) => Int.parse(w),
@@ -437,6 +442,11 @@ service trusted from http {
 		match caller {
 			None => signInFirst[Acknowledged](),
 			Some(p) => {
+				let now <- Clock.now()
+				let freshened <- Lifecycle.fresh(org, p, now.toEpochMillis())
+				let Freshness.FreshOk = freshened else match {
+					refused => freshRefusal[Acknowledged](refused),
+				}
 				let removed <- TrustedPublishing.remove(p, org, id)
 				match removed {
 					NoSuchToken => RawError(

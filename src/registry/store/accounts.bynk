@@ -741,6 +741,13 @@ service account from http {
 											Reserved => {
 												let bound_ <- Organisation(org).bindTo(me, bound)
 												match bound_ {
+													BindMismatch => {
+														let _ <- NameBindings.releaseUnlessBound(
+															bound.id,
+															org
+														)
+														refusedChange[ClaimAnswer](NotOwner, org)
+													},
 													BoundNow(blocked) => Ok(ClaimAnswer {
 														org: org,
 														owner: me.login,
@@ -769,6 +776,75 @@ service account from http {
 							},
 						}
 					}
+				}
+			},
+		}
+	}
+
+	---
+	Re-run the check of a bound organisation (design 2026-12-13, D9): the
+	registry's owner, or any current owner of the bound GitHub account, signed in
+	as themselves. It refreshes the login (a rename) and the verification, and a
+	reinstalled App is installed again; and when the registry's owner has lapsed
+	and the caller is a current owner it **adopts** the name: the caller becomes
+	its owner, the tokens the lapsed owner minted end, and every trusted publisher
+	whose repository isn't under the bound account is removed. Members stay, and
+	come back in `review` for the new owner to look at. Answers `{"state",
+	"adopted", "review": {"members"}}`. Refused before GitHub is asked: `401`, `403
+	forbidden` for an operator, `404` for no such organisation, `409 not_bound`,
+	`409 account_gone`, `429` (the person's or the registry's hour of checks). After
+	it: `403 not_owner` (the caller isn't a current owner of the account), `409
+	app_not_installed`, `409 github_changed`, `502 github`, `503
+	github_app_unavailable`. Every refusal changes nothing.
+	---
+	@rateLimit(AccountLimit, key: clientIp)
+	@cache(noStore: true)
+	on POST("/_/account/orgs/:org/verify") (org: String, headers: RequestHeaders)
+		-> Effect[HttpResult[VerifyAnswer]]
+		by who: Web | Visitor
+		given Accounts, Lifecycle, Clock
+	{
+		let web: Option[Int] = match who {
+			Web(w) => Int.parse(w),
+			Visitor => None,
+		}
+		let caller <- Accounts.principalOrWeb(headers.bearer(), web)
+		match caller {
+			None => signInFirst[VerifyAnswer](),
+			Some(Operator) => RawError(Forbidden, operatorsVerifyElsewhere(), "application/json"),
+			Some(Person(u)) => {
+				let now <- Clock.now()
+				let verified <- Lifecycle.verify(org, u, now.toEpochMillis())
+				match verified {
+					VerifiedAs(state, adopted, members) => Ok(VerifyAnswer {
+						state: state,
+						adopted: adopted,
+						review: Review { members: members },
+					}),
+					VerifyNoOrg => noSuchOrg[VerifyAnswer](org),
+					VerifyUnbound => RawError(
+						Conflict,
+						problem(
+							"not_bound",
+							"`\(org)` isn't bound to a GitHub account; its owner binds it first"
+						),
+						"application/json"
+					),
+					VerifyGone => RawError(
+						Conflict,
+						problem(
+							"account_gone",
+							"the GitHub account of `\(org)` no longer exists; there is nothing to check against"
+						),
+						"application/json"
+					),
+					VerifyNoApp => proofRefusal[VerifyAnswer](org, RefusedNoApp),
+					VerifyNotOwner => proofRefusal[VerifyAnswer](org, RefusedNotOwner),
+					VerifyChanged => proofRefusal[VerifyAnswer](org, RefusedChanged),
+					VerifyDown(why) => githubUnavailable[VerifyAnswer](why),
+					VerifyOff => proofRefusal[VerifyAnswer](org, RefusedOff),
+					VerifyLimited => checkLimited[VerifyAnswer](),
+					VerifyBusy => githubBusy[VerifyAnswer](),
 				}
 			},
 		}
@@ -826,7 +902,11 @@ service account from http {
 		org: String,
 		body: BlockRequest,
 		headers: RequestHeaders
-	) -> Effect[HttpResult[Acknowledged]] by who: Web | Visitor given Accounts, CatalogueSync {
+	)
+		-> Effect[HttpResult[Acknowledged]]
+		by who: Web | Visitor
+		given Accounts, CatalogueSync, Lifecycle, Clock
+	{
 		let web: Option[Int] = match who {
 			Web(w) => Int.parse(w),
 			Visitor => None,
@@ -835,6 +915,11 @@ service account from http {
 		match caller {
 			None => signInFirst[Acknowledged](),
 			Some(p) => {
+				let now <- Clock.now()
+				let freshened <- Lifecycle.fresh(org, p, now.toEpochMillis())
+				let Freshness.FreshOk = freshened else match {
+					refused => freshRefusal[Acknowledged](refused),
+				}
 				let changed <- Organisation(org).setBlocked(p, body.blocked)
 				match changed {
 					BlockRefused(why) => changedAnswer(why, org),
@@ -859,13 +944,22 @@ service account from http {
 		org: String,
 		login: String,
 		headers: RequestHeaders
-	) -> Effect[HttpResult[Acknowledged]] by who: Web | Visitor given Accounts, GitHub {
+	)
+		-> Effect[HttpResult[Acknowledged]]
+		by who: Web | Visitor
+		given Accounts, GitHub, Lifecycle, Clock
+	{
 		let web: Option[Int] = match who {
 			Web(w) => Int.parse(w),
 			Visitor => None,
 		}
 		let caller <- Accounts.principalOrWeb(headers.bearer(), web)
 		let Some(p) = caller else { signInFirst[Acknowledged]() }
+		let now <- Clock.now()
+		let freshened <- Lifecycle.fresh(org, p, now.toEpochMillis())
+		let Freshness.FreshOk = freshened else match {
+			refused => freshRefusal[Acknowledged](refused),
+		}
 		let found <- GitHub.lookup(login)
 		match found {
 			Err(why) => githubUnavailable[Acknowledged](why),
@@ -901,7 +995,7 @@ service account from http {
 	on DELETE("/_/account/orgs/:org/members/:id") (org: String, id: String, headers: RequestHeaders)
 		-> Effect[HttpResult[Acknowledged]]
 		by who: Web | Visitor
-		given Accounts
+		given Accounts, Lifecycle, Clock
 	{
 		let web: Option[Int] = match who {
 			Web(w) => Int.parse(w),
@@ -909,6 +1003,11 @@ service account from http {
 		}
 		let caller <- Accounts.principalOrWeb(headers.bearer(), web)
 		let Some(p) = caller else { signInFirst[Acknowledged]() }
+		let now <- Clock.now()
+		let freshened <- Lifecycle.fresh(org, p, now.toEpochMillis())
+		let Freshness.FreshOk = freshened else match {
+			refused => freshRefusal[Acknowledged](refused),
+		}
 		let Some(n) = Int.parse(id) else {
 			RawError(
 				NotFound,
@@ -932,7 +1031,7 @@ service account from http {
 		org: String,
 		body: TokenRequest,
 		headers: RequestHeaders
-	) -> Effect[HttpResult[Minted]] by who: Web | Visitor given Accounts {
+	) -> Effect[HttpResult[Minted]] by who: Web | Visitor given Accounts, Lifecycle, Clock {
 		let web: Option[Int] = match who {
 			Web(w) => Int.parse(w),
 			Visitor => None,
@@ -954,17 +1053,23 @@ service account from http {
 						"application/json"
 					)
 				} else {
-					let minted <- Accounts.mint(
-						p,
-						org,
-						body.can.distinct(),
-						Day * body.days,
-						body.note,
-						None
-					)
-					match minted {
-						Ok(m) => Created(m),
-						Err(c) => refusedChange[Minted](c, org),
+					let now <- Clock.now()
+					let fresh <- Lifecycle.fresh(org, p, now.toEpochMillis())
+					if fresh != Freshness.FreshOk {
+						freshRefusal[Minted](fresh)
+					} else {
+						let minted <- Accounts.mint(
+							p,
+							org,
+							body.can.distinct(),
+							Day * body.days,
+							body.note,
+							None
+						)
+						match minted {
+							Ok(m) => Created(m),
+							Err(c) => refusedChange[Minted](c, org),
+						}
 					}
 				}
 			},

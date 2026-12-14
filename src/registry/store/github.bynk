@@ -113,6 +113,15 @@ capability GitHub {
 	---
 	fn repository(fullName: String) -> Effect[Result[Option[RepositoryInfo], String]]
 	---
+	The GitHub account that owns the repository whose numeric id is `id`, by id
+	(`GET /repositories/{id}`): what decides whether a trusted publisher is still
+	under the account a name is bound to. `Ok(None)` only for a `404` (the
+	repository is gone); `Err` when GitHub couldn't be asked, wouldn't answer, or
+	answered about another repository, so a publisher is never removed, or kept, on
+	anything but GitHub's word about that repository.
+	---
+	fn repositoryOwner(id: String) -> Effect[Result[Option[Int], String]]
+	---
 	Begins a web sign-in: a fresh random `state` and PKCE verifier, and the
 	authorise URL carrying `state` and the verifier's S256 challenge (no scope:
 	the app asks for nothing beyond who the person is). `None` when
@@ -140,6 +149,11 @@ type RepositoryInfo = {
 type RepositoryAnswer = {
 	id: Int,
 	full_name: String,
+}
+
+type RepositoryOwnerAnswer = {
+	id: Int,
+	owner: IdAnswer,
 }
 
 provides GitHub = DeviceFlow given Secrets, Fetch, Random, Crypto {
@@ -349,6 +363,50 @@ provides GitHub = DeviceFlow given Secrets, Fetch, Random, Crypto {
 					})))
 				}
 			}
+		}
+	}
+
+	fn repositoryOwner(id: String) -> Effect[Result[Option[Int], String]] {
+		let api <- Secrets.get("GITHUB_API_BASE")
+		let token <- Secrets.get("GITHUB_API_TOKEN")
+		let wanted = Int.parse(id)
+		match wanted {
+			None => Effect.pure(Ok(None)),
+			Some(n) => if n < 1 || id.length() > 20 {
+				Effect.pure(Ok(None))
+			} else {
+				let sent <- Fetch.send(Request {
+					method: Get,
+					url: api
+						.map((a) => a.reveal())
+						.getOrElse("https://api.github.com")
+						.concat("/repositories/")
+						.concat(n.toString()),
+					contentType: None,
+					authorization: token.map((t) => t.bearer()),
+					headers: githubHeaders("application/vnd.github+json"),
+					body: None,
+				})
+				// Only a `404` is "no such repository"; any other failure is GitHub's.
+				let Ok(r) = sent else { Effect.pure(Err("GitHub couldn't be reached")) }
+				if r.status == 404 {
+					Effect.pure(Ok(None))
+				} else {
+					if r.status != 200 {
+						Effect.pure(Err("GitHub couldn't look up the repository (\(r.status))"))
+					} else {
+						let Ok(repo) = Json.decode[RepositoryOwnerAnswer](r.body) else {
+							Effect.pure(Err("GitHub's answer couldn't be read"))
+						}
+						// An answer about another repository is never taken for this one.
+						if repo.id != n || repo.owner.id < 1 {
+							Effect.pure(Err("GitHub's answer couldn't be read"))
+						} else {
+							Effect.pure(Ok(Some(repo.owner.id)))
+						}
+					}
+				}
+			},
 		}
 	}
 
@@ -699,7 +757,44 @@ capability GitHubApp {
 	between the requests is refused, not believed.
 	---
 	fn proveOrg(name: String, person: GitHubUser) -> Effect[OrgProof]
+	---
+	What the App sees of a bound organisation now, by ids (design 2026-12-13, D4
+	and D9): its installation (by the stored id, or, when that is gone, the one
+	the organisation's current login has, which must be of the bound account) and
+	which of `people`, each with their login as GitHub has it now, are active
+	owners of it. Only a `404` means the installation is gone
+	(`InstallationMissing`; so is a suspended one) or a person is no owner. Any
+	other failure, an answer about another account and an App that isn't set up
+	are each their own outcome, and none of them is a finding about the
+	organisation.
+	---
+	fn inspect(b: Binding, login: String, people: List[GitHubUser]) -> Effect[AppInspection]
+	---
+	The installation the organisation `login` has now, if it is the bound account
+	`accountId`'s: what an operator's bind and a reinstall find.
+	---
+	fn installationFor(accountId: Int, login: String) -> Effect[AppInstallation]
 }
+
+---
+What `inspect` found: the installation that is current and the ids, among the
+people asked about, that are active owners; or that the installation is gone;
+or why nothing can be said.
+---
+type AppInspection =
+	| Inspected(installationId: Int, admins: List[Int])
+	| InstallationMissing
+	| InspectOff
+	| InspectFailed(why: String)
+
+---
+What looking an organisation's installation up by its login found.
+---
+type AppInstallation =
+	| InstallationFound(id: Int)
+	| InstallationNone
+	| InstallationOff
+	| InstallationFailed(why: String)
 
 provides GitHubApp = InstallationFlow given AppJwt, Fetch, Secrets {
 	fn proveOrg(name: String, person: GitHubUser) -> Effect[OrgProof] {
@@ -753,6 +848,261 @@ provides GitHubApp = InstallationFlow given AppJwt, Fetch, Secrets {
 			}
 		}
 	}
+
+	fn inspect(b: Binding, login: String, people: List[GitHubUser]) -> Effect[AppInspection] {
+		let api <- Secrets.get("GITHUB_API_BASE")
+		let base = api.map((a) => a.reveal()).getOrElse("https://api.github.com")
+		let jwt <- AppJwt.token()
+		let Ok(appToken) = jwt else match {
+			Err(_) => Effect.pure(InspectOff),
+		}
+		let located <- installationOf(base, appToken, b, login)
+		match located {
+			Err(why) => Effect.pure(InspectFailed(why)),
+			Ok(None) => Effect.pure(InstallationMissing),
+			Ok(Some(iid)) => adminsThrough(base, appToken, iid, b.id, people),
+		}
+	}
+
+	fn installationFor(accountId: Int, login: String) -> Effect[AppInstallation] {
+		let api <- Secrets.get("GITHUB_API_BASE")
+		let base = api.map((a) => a.reveal()).getOrElse("https://api.github.com")
+		let jwt <- AppJwt.token()
+		let Ok(appToken) = jwt else match {
+			Err(_) => Effect.pure(InstallationOff),
+		}
+		let located <- installationByLogin(base, appToken, accountId, login)
+		Effect.pure(match located {
+			Err(why) => InstallationFailed(why),
+			Ok(None) => InstallationNone,
+			Ok(Some(iid)) => InstallationFound(iid),
+		})
+	}
+}
+
+---
+The installation of the account `accountId`, found through its login `login`
+(`GET /orgs/{login}/installation`, App JWT): `None` for a `404` and for a
+suspended installation (each is "not installed", D9), and an error for anything
+else, an answer about another account included.
+---
+fn installationByLogin(base: String, appToken: String, accountId: Int, login: String)
+	-> Effect[Result[Option[Int], String]]
+	given Fetch
+{
+	if !isGitHubLogin(login) {
+		Effect.pure(Err("GitHub's answer couldn't be read"))
+	} else {
+		let found <- Fetch.send(Request {
+			method: Get,
+			url: base.concat("/orgs/").concat(login).concat("/installation"),
+			contentType: None,
+			authorization: None,
+			headers: githubHeaders("application/vnd.github+json").insert(
+				"authorization",
+				"Bearer ".concat(appToken)
+			),
+			body: None,
+		})
+		let Ok(f) = found else { Effect.pure(Err("GitHub couldn't be reached")) }
+		if f.status == 404 {
+			Effect.pure(Ok(None))
+		} else {
+			if f.status != 200 {
+				Effect.pure(Err("GitHub couldn't look up the installation (\(f.status))"))
+			} else {
+				let Ok(inst) = Json.decode[InstallationAnswer](f.body) else {
+					Effect.pure(Err("GitHub's answer couldn't be read"))
+				}
+				if inst.id < 1
+					|| inst.account.id != accountId
+					|| inst.target_type != "Organization" {
+					Effect.pure(Err("GitHub's answer couldn't be read"))
+				} else {
+					Effect.pure(Ok(if inst.suspended_at.isSome() { None } else { Some(inst.id) }))
+				}
+			}
+		}
+	}
+}
+
+---
+The installation a binding names, by its id (`GET /app/installations/{id}`, App
+JWT), else the one the organisation's current login has. `None` when there is
+none or it is suspended; an error for anything but a `404` and a good answer.
+The installation's `account.id` must be the binding's, or the answer isn't read.
+---
+fn installationOf(base: String, appToken: String, b: Binding, login: String)
+	-> Effect[Result[Option[Int], String]]
+	given Fetch
+{
+	match b.installationId {
+		None => installationByLogin(base, appToken, b.id, login),
+		Some(iid) => {
+			let found <- Fetch.send(Request {
+				method: Get,
+				url: base.concat("/app/installations/").concat(iid.toString()),
+				contentType: None,
+				authorization: None,
+				headers: githubHeaders("application/vnd.github+json").insert(
+					"authorization",
+					"Bearer ".concat(appToken)
+				),
+				body: None,
+			})
+			let Ok(f) = found else { Effect.pure(Err("GitHub couldn't be reached")) }
+			if f.status == 404 {
+				// Removed, and maybe reinstalled: a new installation has a new id.
+				installationByLogin(base, appToken, b.id, login)
+			} else {
+				if f.status != 200 {
+					Effect.pure(Err("GitHub couldn't look up the installation (\(f.status))"))
+				} else {
+					let Ok(inst) = Json.decode[InstallationAnswer](f.body) else {
+						Effect.pure(Err("GitHub's answer couldn't be read"))
+					}
+					if inst.id != iid
+						|| inst.account.id != b.id
+						|| inst.target_type != "Organization" {
+						Effect.pure(Err("GitHub's answer couldn't be read"))
+					} else {
+						Effect.pure(Ok(if inst.suspended_at.isSome() { None } else { Some(iid) }))
+					}
+				}
+			}
+		},
+	}
+}
+
+---
+Whether `person` is an active owner of the organisation `orgId`, by the
+installation token `token` (`GET /organizations/{orgId}/memberships/{login}`):
+`Some(person's id)` for `admin` and `active`, `None` for a `404` and for any
+other role or state, an error for anything else. The membership's two ids must be
+the ones asked about, or the answer isn't read.
+---
+fn ownerOfOrg(base: String, token: String, orgId: Int, person: GitHubUser)
+	-> Effect[Result[Option[Int], String]]
+	given Fetch
+{
+	if !isGitHubLogin(person.login) {
+		Effect.pure(Err("GitHub's answer couldn't be read"))
+	} else {
+		let seen <- Fetch.send(Request {
+			method: Get,
+			url: base
+				.concat("/organizations/")
+				.concat(orgId.toString())
+				.concat("/memberships/")
+				.concat(person.login),
+			contentType: None,
+			authorization: None,
+			headers: githubHeaders("application/vnd.github+json").insert(
+				"authorization",
+				"Bearer ".concat(token)
+			),
+			body: None,
+		})
+		let Ok(s) = seen else { Effect.pure(Err("GitHub couldn't be reached")) }
+		if s.status == 404 {
+			Effect.pure(Ok(None))
+		} else {
+			if s.status != 200 {
+				Effect.pure(Err("GitHub couldn't look up the membership (\(s.status))"))
+			} else {
+				let Ok(ms) = Json.decode[MembershipAnswer](s.body) else {
+					Effect.pure(Err("GitHub's answer couldn't be read"))
+				}
+				if ms.organization.id != orgId || ms.user.id != person.id {
+					Effect.pure(Err("GitHub's answers don't agree"))
+				} else {
+					Effect.pure(Ok(if ms.role == "admin" && ms.state == "active" {
+						Some(person.id)
+					} else {
+						None
+					}))
+				}
+			}
+		}
+	}
+}
+
+---
+The installation token for `installationId`, minted with the least the
+membership reads need, then the owners among `people`. `None` for an
+installation that is gone (`404`); an error otherwise.
+---
+fn adminsThrough(
+	base: String,
+	appToken: String,
+	installationId: Int,
+	orgId: Int,
+	people: List[GitHubUser]
+) -> Effect[AppInspection] given Fetch {
+	if people == [] {
+		Effect.pure(Inspected(installationId, []))
+	} else {
+		let minted <- Fetch.send(Request {
+			method: Post,
+			url: base
+				.concat("/app/installations/")
+				.concat(installationId.toString())
+				.concat("/access_tokens"),
+			contentType: Some("application/json"),
+			authorization: None,
+			headers: githubHeaders("application/vnd.github+json").insert(
+				"authorization",
+				"Bearer ".concat(appToken)
+			),
+			body: Some("{\"permissions\":{\"members\":\"read\"}}"),
+		})
+		let Ok(m) = minted else { Effect.pure(InspectFailed("GitHub couldn't be reached")) }
+		if m.status == 404 {
+			Effect.pure(InstallationMissing)
+		} else {
+			if m.status != 201 {
+				Effect.pure(InspectFailed(
+					"GitHub wouldn't issue an installation token (\(m.status))"
+				))
+			} else {
+				let Ok(issued) = Json.decode[InstallationToken](m.body) else {
+					Effect.pure(InspectFailed("GitHub's answer couldn't be read"))
+				}
+				let seen <- people.traverseAll((p) => ownerOfOrg(base, issued.token, orgId, p))
+				match firstFailure(seen) {
+					Some(why) => Effect.pure(InspectFailed(why)),
+					None => Effect.pure(Inspected(installationId, ownersAmong(seen))),
+				}
+			}
+		}
+	}
+}
+
+---
+The first reason a membership lookup failed, if one did.
+---
+fn firstFailure(seen: List[Result[Option[Int], String]]) -> Option[String] {
+	seen.filterMap((r) => match r {
+		Err(why) => Some(why),
+		Ok(_) => {
+			let none: Option[String] = None
+			none
+		},
+	}).first()
+}
+
+---
+The ids a membership lookup found to be active owners; a failed lookup adds
+none (the caller has looked for failures first).
+---
+fn ownersAmong(seen: List[Result[Option[Int], String]]) -> List[Int] {
+	seen.filterMap((r) => match r {
+		Ok(id) => id,
+		Err(_) => {
+			let none: Option[Int] = None
+			none
+		},
+	})
 }
 
 ---
@@ -912,5 +1262,171 @@ provides Proofs = GitHubProofs given GitHub, GitHubApp, Clock {
 				}
 			},
 		}
+	}
+}
+
+---
+What re-checking a binding found (design 2026-12-13, D4 and D9), by ids. A
+finding about the organisation is only ever made on GitHub's `404` (the account
+is gone, the installation is gone, the owner is no owner) or on a good answer;
+`BindingFailed` (GitHub down, a `403`, `429`, `5xx`, a bad body, answers that
+don't agree) and `BindingOff` (the App isn't set up) are never findings, and
+change nothing.
+---
+type BindingCheck =
+	| BindingCurrent(login: String, installationId: Option[Int], ownerIsAdmin: Bool, candidateIsAdmin: Bool)
+	| BindingAppMissing(login: String)
+	| BindingAccountGone
+	| BindingOff
+	| BindingFailed(why: String)
+
+---
+What GitHub says of an account an operator binds a name to.
+---
+type Described =
+	| DescribedAs(binding: Binding)
+	| DescribedNone
+	| DescribedNoApp
+	| DescribedOff
+	| DescribedFailed(why: String)
+
+---
+Asking GitHub again about a bound name: the lazy freshness check, the daily
+sweep, `verify`, and an operator's bind all go through it, so one rule decides
+what GitHub's answers mean.
+---
+capability BindingChecks {
+	---
+	Re-check the binding `b` of an organisation whose registry owner is `owner`,
+	and, when `candidate` is someone else (a person running `verify`), whether
+	they are an active owner of the account. Starts from the account's id (its
+	login now, by `GET /user/{id}`; `404` is `BindingAccountGone`), then, for an
+	organisation, the installation and the owners' memberships by id, each person
+	with the login GitHub has for them now. A personal binding needs no App: it
+	is current while its account exists, and its owner is its account.
+	---
+	fn check(b: Binding, owner: GitHubUser, candidate: Option[GitHubUser]) -> Effect[BindingCheck]
+	---
+	The binding an operator's `bind` would make: the account `id` as GitHub has it
+	(its login now) and, for an organisation, the installation the App has on it.
+	---
+	fn describe(kind: GitHubKind, id: Int, now: Int) -> Effect[Described]
+}
+
+provides BindingChecks = GitHubBindingChecks given GitHub, GitHubApp {
+	fn check(b: Binding, owner: GitHubUser, candidate: Option[GitHubUser]) -> Effect[BindingCheck] {
+		let account <- GitHub.userById(b.id)
+		match account {
+			Err(why) => Effect.pure(BindingFailed(why)),
+			Ok(None) => Effect.pure(BindingAccountGone),
+			Ok(Some(a)) => match b.kind {
+				User => Effect.pure(BindingCurrent(
+					a.login,
+					None,
+					true,
+					candidate.map((c) => c.id == b.id).getOrElse(false)
+				)),
+				Org => {
+					let ownerNow <- GitHub.userById(owner.id)
+					let candidateNow <- currentOf(otherThan(owner, candidate))
+					match ownerNow {
+						Err(why) => Effect.pure(BindingFailed(why)),
+						Ok(ownerFound) => match candidateNow {
+							Err(why) => Effect.pure(BindingFailed(why)),
+							Ok(candidateFound) => {
+								// A person GitHub has no account for any more is no owner, and
+								// is not asked about.
+								let people = [ownerFound, candidateFound].filterMap((p) => p)
+								let seen <- GitHubApp.inspect(b, a.login, people)
+								Effect.pure(match seen {
+									Inspected(iid, admins) => BindingCurrent(
+										a.login,
+										Some(iid),
+										admins.any((i) => i == owner.id),
+										candidate
+											.map((c) => admins.any((i) => i == c.id))
+											.getOrElse(false)
+									),
+									InstallationMissing => BindingAppMissing(a.login),
+									InspectOff => BindingOff,
+									InspectFailed(why) => BindingFailed(why),
+								})
+							},
+						},
+					}
+				},
+			},
+		}
+	}
+
+	fn describe(kind: GitHubKind, id: Int, now: Int) -> Effect[Described] {
+		let account <- GitHub.userById(id)
+		match account {
+			Err(why) => Effect.pure(DescribedFailed(why)),
+			Ok(None) => Effect.pure(DescribedNone),
+			Ok(Some(a)) => match kind {
+				User => Effect.pure(DescribedAs(Binding {
+					kind: User,
+					id: a.id,
+					login: a.login,
+					installationId: None,
+					verifiedAt: now,
+					app: Installed,
+					account: Present,
+					appMissingSince: None,
+				})),
+				Org => {
+					let installed <- GitHubApp.installationFor(a.id, a.login)
+					Effect.pure(match installed {
+						InstallationFound(iid) => DescribedAs(Binding {
+							kind: Org,
+							id: a.id,
+							login: a.login,
+							installationId: Some(iid),
+							verifiedAt: now,
+							app: Installed,
+							account: Present,
+							appMissingSince: None,
+						}),
+						InstallationNone => DescribedNoApp,
+						InstallationOff => DescribedOff,
+						InstallationFailed(why) => DescribedFailed(why),
+					})
+				},
+			},
+		}
+	}
+}
+
+---
+The person asked about when `candidate` is someone other than the registry's
+owner (who is asked about anyway), else nobody.
+---
+fn otherThan(owner: GitHubUser, candidate: Option[GitHubUser]) -> Option[GitHubUser] {
+	match candidate {
+		Some(c) => if c.id == owner.id {
+			let none: Option[GitHubUser] = None
+			none
+		} else {
+			Some(c)
+		},
+		None => candidate,
+	}
+}
+
+---
+A person as GitHub has them now, by id: `Ok(None)` for none asked about, and
+for an account GitHub has no record of (a `404`).
+---
+fn currentOf(person: Option[GitHubUser])
+	-> Effect[Result[Option[GitHubUser], String]]
+	given GitHub
+{
+	match person {
+		Some(c) => GitHub.userById(c.id),
+		None => {
+			let nobody: Result[Option[GitHubUser], String] = Ok(person)
+			Effect.pure(nobody)
+		},
 	}
 }

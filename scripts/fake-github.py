@@ -59,6 +59,23 @@ future. A script sets the world up through `POST /_fake/<what>`:
   orgdrop   `id`: the organisation is deleted (its installation and the account
             answer 404)
 
+The lifecycle's calls (design 2026-12-13, S3):
+
+  GET  /app/installations/{id}               App JWT: the installation with that id,
+                                             as `GET /orgs/{login}/installation`
+                                             answers it, or 404 (so an uninstalled App,
+                                             a reinstall under a new id and a deleted
+                                             organisation are all a 404 here)
+  GET  /repositories/{id}                    the repository with that numeric id and
+                                             the id of the account that owns it, or 404
+
+and two more controls:
+
+  repo      `id`, `owner` (an account id): a repository, owned by that account;
+            `remove: true` makes it a 404
+  repofault `id`, `status`: `GET /repositories/{id}` answers that status (a `null`
+            status lifts it)
+
 `GET /_fake/seen` answers every installation token minted and every JWT that
 verified, for a script to look for in answers and logs, what each verified call
 was (`calls`), and every request to the three endpoints, verified or not
@@ -106,8 +123,8 @@ EXTRA = [
     {"id": 119, "login": "quin"},
     {"id": 120, "login": "ray"},
 ]
-# Spare accounts, `u200` to `u299`, for scripts that need a fresh person each time.
-EXTRA += [{"id": 200 + i, "login": f"u{200 + i}"} for i in range(100)]
+# Spare accounts, `u200` to `u499`, for scripts that need a fresh person each time.
+EXTRA += [{"id": 200 + i, "login": f"u{200 + i}"} for i in range(300)]
 EVERYONE = USERS + EXTRA
 queued = []  # ids the next device authorisations sign in, first to last
 cycled = [0]  # device authorisations that took the next of USERS
@@ -126,6 +143,8 @@ orgs = {}  # id -> {"id", "login", "installation", "suspended", "faults", "bend"
 members = {}  # (org id, user id) -> {"role", "state"}
 tokens = {}  # installation token -> org id
 seen = {"tokens": [], "jwts": [], "calls": [], "hits": []}
+repos = {}  # repository id -> owner account id (organisations and people alike)
+repo_faults = {}  # repository id -> status
 OUTAGE_USER = "outage"
 OUTAGE_REPOSITORY = "conformance-fixture/outage"
 
@@ -148,6 +167,18 @@ class Fake(BaseHTTPRequestHandler):
 
     def app_control(self, what, body):
         org = orgs.get(body.get("id"))
+        if what == "repo":
+            if body.get("remove"):
+                repos.pop(body["id"], None)
+            else:
+                repos[body["id"]] = body["owner"]
+            return self.answer(200, {"ok": True})
+        if what == "repofault":
+            if body.get("status") is None:
+                repo_faults.pop(body["id"], None)
+            else:
+                repo_faults[body["id"]] = body["status"]
+            return self.answer(200, {"ok": True})
         if what == "org":
             orgs[body["id"]] = {
                 "id": body["id"], "login": body["login"],
@@ -259,6 +290,42 @@ class Fake(BaseHTTPRequestHandler):
             })
         return False
 
+    def installation_by_id(self):
+        """GET /app/installations/{id}: App JWT; the installation with that id, or 404."""
+        parts = self.path.split("/")
+        if not (len(parts) == 4 and parts[1] == "app" and parts[2] == "installations"):
+            return False
+        seen["hits"].append(self.path)
+        if self.verified_jwt() is None:
+            return self.answer(401, {"message": "A JSON web token could not be decoded"})
+        org = next((o for o in orgs.values() if str(o["installation"]) == parts[3]), None)
+        seen["calls"].append(["installation_by_id", parts[3]])
+        if org is not None and "installation" in org["faults"]:
+            f = org["faults"]["installation"]
+            return self.answer(f["status"], f["body"])
+        if org is None:
+            return self.answer(404, {"message": "Not Found"})
+        return self.answer(200, {
+            "id": org["installation"],
+            "account": {"id": org["id"], "login": org["login"], "type": "Organization"},
+            "target_type": "Organization",
+            "repository_selection": "selected",
+            "suspended_at": "2026-12-14T09:00:00Z" if org["suspended"] else None,
+        })
+
+    def repository_by_id(self):
+        """GET /repositories/{id}: the repository and the id of its owner."""
+        parts = self.path.split("/")
+        if not (len(parts) == 3 and parts[1] == "repositories" and parts[2].isdigit()):
+            return False
+        rid = int(parts[2])
+        seen["calls"].append(["repository", str(rid)])
+        if rid in repo_faults:
+            return self.answer(repo_faults[rid], {"message": "fault"})
+        if rid not in repos:
+            return self.answer(404, {"message": "Not Found"})
+        return self.answer(200, {"id": rid, "owner": {"id": repos[rid]}})
+
     def app_post(self):
         """POST /app/installations/{id}/access_tokens."""
         parts = self.path.split("/")
@@ -292,7 +359,7 @@ class Fake(BaseHTTPRequestHandler):
         if what == "seenreset":
             seen.update({"tokens": [], "jwts": [], "calls": [], "hits": []})
             return self.answer(200, {"ok": True})
-        if what in ("org", "member", "orgrename", "orgfault", "orgbend", "orgdrop"):
+        if what in ("org", "member", "orgrename", "orgfault", "orgbend", "orgdrop", "repo", "repofault"):
             return self.app_control(what, body)
         user = next((u for u in EVERYONE if u["id"] == body.get("id")), None)
         if user is None:
@@ -362,6 +429,10 @@ class Fake(BaseHTTPRequestHandler):
         if self.path == "/_fake/seen":
             return self.answer(200, seen)
         if self.path.startswith(("/orgs/", "/organizations/")) and self.app_get() is not False:
+            return
+        if self.path.startswith("/app/") and self.installation_by_id() is not False:
+            return
+        if self.path.startswith("/repositories/") and self.repository_by_id() is not False:
             return
         if self.path.startswith("/login/oauth/authorize"):
             query = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}

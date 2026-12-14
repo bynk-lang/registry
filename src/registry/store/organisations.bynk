@@ -61,8 +61,10 @@ type GitHubRef = {
 
 ---
 The binding as `GET /_/account/orgs/<org>` shows it: `state` is `current`,
-`app_missing` (the App was removed) or `gone` (the GitHub account was
-deleted). The view's `null` is an unbound organisation.
+`app_missing` (the App was removed), `owner_lapsed` (the registry's owner is no
+longer an owner of the GitHub account, and a current owner may adopt the name) or
+`gone` (the GitHub account was deleted). The view's `null` is an unbound
+organisation.
 ---
 type GitHubView = {
 	kind: String,
@@ -95,6 +97,7 @@ bound already (to anyone), or was refused.
 type BindSet =
 	| BoundNow(blocked: Bool)
 	| AlreadyBound
+	| BindMismatch
 	| BindRefused(why: Changed)
 
 ---
@@ -110,7 +113,73 @@ type BlockSet =
 ---
 What a change to an organisation did, or why it was refused.
 ---
-type Changed = enum { Done, NoSuchOrg, NotOwner, NotMember, NoSuchMember, NoSuchToken, OwnerStays }
+type Changed = enum {
+	Done,
+	NoSuchOrg,
+	NotOwner,
+	NotMember,
+	NoSuchMember,
+	NoSuchToken,
+	OwnerStays,
+	OwnerLapsed,
+	AppRemoved,
+}
+
+---
+How long a verification stays fresh: management of a bound organisation is
+refused until it is checked again once it is older (design 2026-12-13, D9).
+---
+const CheckEvery: Duration = 1.day
+
+---
+How long a failed freshness check isn't repeated, so an outage isn't asked
+about by every request.
+---
+const CheckBackoff: Duration = 5.minutes
+
+---
+How long an uninstalled App may stay missing before the tokens the registry's
+owner minted end (design 2026-12-13, D9 and Q8: seven days).
+---
+const AppGrace: Duration = 7.days
+
+---
+Whether a bound organisation is due a check at a moment: nothing to ask (unbound,
+unclaimed, or its GitHub account is gone: that ends all checking), still fresh,
+a check failed lately, or due now, with what to check and for whom.
+---
+type Due =
+	| DueNone
+	| DueFresh
+	| DueBackoff
+	| DueNow(binding: Binding, owner: GitHubUser)
+
+---
+Where an organisation stands for a check: see `Organisation.standing`.
+---
+type Standing =
+	| StandingNoOrg
+	| StandingUnbound
+	| StandingGone
+	| StandingBound(binding: Binding, owner: GitHubUser)
+
+---
+What adopting a name did: the adopter is its owner now, with the tokens the
+previous owner minted ended and the members that stay, for the adopter to
+review; or the name wasn't adoptable (the owner changed meanwhile, or hadn't
+lapsed).
+---
+type Adopted =
+	| AdoptedNow(ended: List[String], members: List[GitHubUser])
+	| NotAdoptable
+
+---
+What an operator's transfer of a name did.
+---
+type Transferred =
+	| TransferredNow(ended: List[String], members: List[GitHubUser])
+	| TransferNoOrg
+	| TransferPersonal
 
 ---
 An organisation as its members see it.
@@ -176,6 +245,17 @@ agent Organisation {
 	store tokens: Map[String, TokenInfo] @indexed(by: mintedBy)
 	store trusted: Map[String, TrustedPublisher]
 	store github: Cell[Option[Binding]] = None
+	---
+	The registry's owner is no longer an active owner of the bound GitHub
+	organisation (design 2026-12-13, D9): their management is refused and the
+	tokens they minted are ended, until a current owner adopts the name.
+	---
+	store ownerLapsed: Cell[Bool] = false
+	---
+	When a freshness check last failed (epoch milliseconds; none for never, or since
+	one succeeded): a failed check isn't repeated for `CheckBackoff`.
+	---
+	store failedAt: Cell[Option[Int]] = None
 
 	---
 	Version 2 kept each collection as one list in one record; each is now a
@@ -273,6 +353,282 @@ agent Organisation {
 	}
 
 	---
+	Bind an organisation to `bound` on an operator's word (design 2026-12-13, D7):
+	nothing about GitHub is proved here, the operator has verified the account, and
+	the caller has asked GitHub that it exists. An unbound name is bound; a name
+	bound to an account that no longer exists (`Gone`) is bound again, the one case
+	a binding moves (D4); any other binding stays, as `bindTo` leaves it. A
+	personal name binds only to its owner's account.
+	---
+	on call bindByOperator(bound: Binding) -> Effect[BindSet] {
+		let movable = match github {
+			Some(b) => b.account == Gone,
+			None => true,
+		}
+		match owner {
+			None => BindRefused(NoSuchOrg),
+			Some(o) => if !movable {
+				AlreadyBound
+			} else {
+				if bound.kind == User && bound.id != o.id {
+					BindMismatch
+				} else {
+					github := Some(bound)
+					ownerLapsed := false
+					failedAt := None
+					BoundNow(blocked)
+				}
+			},
+		}
+	}
+
+	---
+	Whether a check is due at `now` (epoch milliseconds), for a person who may
+	manage or use the organisation: a stranger asks nothing of GitHub. A binding
+	older than `CheckEvery` is due, unless a check failed within `CheckBackoff`.
+	---
+	on call checkDue(now: Int, who: Principal) -> Effect[Due] {
+		let isMember <- match who {
+			Person(u) => members.contains(u.id),
+			Operator => Effect.pure(true),
+		}
+		let current = owner
+		match github {
+			None => DueNone,
+			Some(b) => match current {
+				None => DueNone,
+				Some(o) => if b.account == Gone || !isMember || who == Operator {
+					DueNone
+				} else {
+					let lastFailure = failedAt
+					let failed = lastFailure.getOrElse(0 - 1)
+					if now >= b.verifiedAt && now - b.verifiedAt < CheckEvery.toMillis() {
+						DueFresh
+					} else {
+						if failed >= 0 && now >= failed && now - failed < CheckBackoff.toMillis() {
+							DueBackoff
+						} else {
+							DueNow(b, o)
+						}
+					}
+				},
+			},
+		}
+	}
+
+	---
+	Where the organisation stands for a check or `verify`: not claimed, not bound,
+	bound to an account GitHub no longer has (a deleted account ends all checking),
+	or bound with its binding and registry owner.
+	---
+	on call standing() -> Effect[Standing] {
+		let current = owner
+		match current {
+			None => StandingNoOrg,
+			Some(o) => match github {
+				None => StandingUnbound,
+				Some(b) => if b.account == Gone { StandingGone } else { StandingBound(b, o) },
+			},
+		}
+	}
+
+	---
+	A check found the account and, for an organisation, the App: record the
+	login GitHub has for the account now (a rename), the installation, when it was
+	verified, and whether the registry's owner is still an owner of it. A
+	reinstalled App is installed again. The owner's standing is recorded only if
+	the owner is still the one that was checked, so a check that ran while
+	ownership moved can't lapse the new owner.
+	---
+	on call recordCurrent(
+		checkedOwner: Int,
+		login: String,
+		installationId: Option[Int],
+		ownerIsAdmin: Bool,
+		now: Int
+	) -> Effect[()] {
+		match github {
+			None => Effect.pure(()),
+			Some(b) => {
+				github := Some(Binding {
+					...b,
+					login: login,
+					installationId: match installationId {
+						Some(i) => Some(i),
+						None => b.installationId,
+					},
+					verifiedAt: now,
+					app: Installed,
+					account: Present,
+					appMissingSince: None,
+				})
+				failedAt := None
+				let current = owner
+				if current.map((o) => o.id == checkedOwner).getOrElse(false) {
+					ownerLapsed := !ownerIsAdmin
+					Effect.pure(())
+				} else {
+					Effect.pure(())
+				}
+			},
+		}
+	}
+
+	---
+	A check found the account but not the App (removed, or suspended): the App
+	is missing since the first check that found it so (kept from then on, so the
+	grace runs from the first), and the login is refreshed.
+	---
+	on call recordAppMissing(login: String, now: Int) -> Effect[()] {
+		match github {
+			None => Effect.pure(()),
+			Some(b) => {
+				github := Some(Binding {
+					...b,
+					login: login,
+					verifiedAt: now,
+					app: Missing,
+					appMissingSince: match b.appMissingSince {
+						Some(t) => Some(t),
+						None => Some(now),
+					},
+				})
+				failedAt := None
+				Effect.pure(())
+			},
+		}
+	}
+
+	---
+	GitHub has no account with the bound id (a `404`): the account is gone. Ends
+	all checking and every refusal that came from checks, and adopts by no one;
+	packages, members, tokens and the owner's management carry on.
+	---
+	on call recordGone(now: Int) -> Effect[()] {
+		match github {
+			None => Effect.pure(()),
+			Some(b) => {
+				github := Some(Binding { ...b, verifiedAt: now, account: Gone })
+				failedAt := None
+				Effect.pure(())
+			},
+		}
+	}
+
+	---
+	A freshness check failed (GitHub's fault, not a finding): nothing about the
+	organisation changes but that one isn't repeated for `CheckBackoff`.
+	---
+	on call noteFailure(now: Int) -> Effect[()] {
+		failedAt := Some(now)
+		Effect.pure(())
+	}
+
+	---
+	End the tokens the registry's owner minted, if the checks say they must end
+	(design 2026-12-13, D9): the owner has lapsed, or the App has been missing for
+	`AppGrace`. Unlisted as `removeMember` unlists a removed member's, which is
+	what ends them; the ids come back for their grants to be revoked. Only the
+	owner's tokens, and only on those two findings; any other state ends none.
+	Repeating it ends nothing more.
+	---
+	on call endLapsedTokens(now: Int) -> Effect[List[String]] {
+		let lapsed = ownerLapsed
+		let missingFor = match github {
+			Some(b) => match b.appMissingSince {
+				Some(t) => b.app == Missing
+					&& b.account == Present
+					&& now >= t
+					&& now - t >= AppGrace.toMillis(),
+				None => false,
+			},
+			None => false,
+		}
+		match owner {
+			None => [],
+			Some(o) => if !(lapsed || missingFor) {
+				[]
+			} else {
+				let theirs <- tokens.filter((t) => t.mintedBy == o.id).collect()
+				let _ <- theirs.traverse((t) => tokens.remove(t.id))
+				theirs.map((t) => t.id)
+			},
+		}
+	}
+
+	---
+	Adopt the name for `adopter`, a current owner of the GitHub account (the
+	caller has proved it): only while the owner that was checked, `checkedOwner`,
+	is still the owner and has lapsed. The adopter becomes the owner and a member,
+	`ownerLapsed` clears, and the tokens the previous owner minted end. Members the
+	previous owner added stay, and come back for review.
+	---
+	on call adopt(adopter: GitHubUser, checkedOwner: Int) -> Effect[Adopted] {
+		let lapsed = ownerLapsed
+		match owner {
+			None => NotAdoptable,
+			Some(o) => if o.id != checkedOwner || !lapsed {
+				NotAdoptable
+			} else {
+				owner := Some(adopter)
+				ownerLapsed := false
+				let _ <- members.put(adopter.id, adopter)
+				let theirs <- tokens.filter((t) => t.mintedBy == o.id).collect()
+				let _ <- theirs.traverse((t) => tokens.remove(t.id))
+				let ms <- members.values.collect()
+				AdoptedNow(theirs.map((t) => t.id), ms.filter((m) => m.id != adopter.id))
+			},
+		}
+	}
+
+	---
+	An operator's transfer of the name to `to` (design 2026-12-13, D7): the new
+	owner and a member, `ownerLapsed` cleared, the tokens the previous owner minted
+	ended, the members kept. A personal name goes only to its own account.
+	---
+	on call transfer(to: GitHubUser) -> Effect[Transferred] {
+		let personalElsewhere = match github {
+			Some(b) => b.kind == User && b.id != to.id,
+			None => false,
+		}
+		match owner {
+			None => TransferNoOrg,
+			Some(o) => if personalElsewhere {
+				TransferPersonal
+			} else {
+				owner := Some(to)
+				ownerLapsed := false
+				let _ <- members.put(to.id, to)
+				let theirs <- tokens.filter((t) => t.mintedBy == o.id && o.id != to.id).collect()
+				let _ <- theirs.traverse((t) => tokens.remove(t.id))
+				let ms <- members.values.collect()
+				TransferredNow(theirs.map((t) => t.id), ms.filter((m) => m.id != to.id))
+			},
+		}
+	}
+
+	---
+	The trusted publishers listed, for adoption to check each one's repository.
+	---
+	on call trustedPublishers() -> Effect[List[TrustedPublisher]] {
+		trusted.values.collect()
+	}
+
+	---
+	Whether the owner has lapsed: what a test and the view read.
+	---
+	on call lapsed() -> Effect[Bool] {
+		ownerLapsed
+	}
+
+	---
+	The binding as stored: what a test or an operator's check reads back.
+	---
+	on call binding() -> Effect[Option[Binding]] {
+		github
+	}
+
+	---
 	Restore the organisation from its export (R5a.2): its owner, members, block
 	and trusted publishers. Only an unclaimed name is restored, so a restore
 	never overwrites; a repeat of the very state is `AlreadyRestored`, so an
@@ -328,7 +684,7 @@ agent Organisation {
 	left behind; only a flip changes the catalogue, so only a flip is purged.
 	---
 	on call setBlocked(who: Principal, block: Bool) -> Effect[BlockSet] given BlockMarkers {
-		let Changed.Done = ownerCheck(owner, who) else match {
+		let Changed.Done = managerCheck(owner, github, ownerLapsed, who) else match {
 			refused => BlockRefused(refused),
 		}
 		let was = blocked
@@ -343,11 +699,11 @@ agent Organisation {
 	refused `addMember` plants nothing in anyone's list.
 	---
 	on call mayManage(who: Principal) -> Effect[Changed] {
-		ownerCheck(owner, who)
+		managerCheck(owner, github, ownerLapsed, who)
 	}
 
 	on call addMember(who: Principal, member: GitHubUser) -> Effect[Changed] {
-		let Changed.Done = ownerCheck(owner, who) else match {
+		let Changed.Done = managerCheck(owner, github, ownerLapsed, who) else match {
 			refused => refused,
 		}
 		let _ <- members.put(member.id, member)
@@ -356,7 +712,7 @@ agent Organisation {
 
 	on call removeMember(who: Principal, id: Int) -> Effect[Changed] {
 		let current = owner
-		let Changed.Done = ownerCheck(current, who) else match {
+		let Changed.Done = managerCheck(current, github, ownerLapsed, who) else match {
 			refused => refused,
 		}
 		let present <- members.contains(id)
@@ -388,6 +744,9 @@ agent Organisation {
 		let Changed.Done = memberCheck(owner, isMember, who) else match {
 			refused => refused,
 		}
+		let Changed.Done = frozenCheck(owner, github, ownerLapsed, who) else match {
+			refused => refused,
+		}
 		// #2381 (R4): lapsed tokens are dropped as new ones are listed, so
 		// short-lived trusted-publishing tokens don't accumulate.
 		let lapsed <- tokens.values.filter((t) => t.expiresAt <= now).collect()
@@ -398,7 +757,9 @@ agent Organisation {
 
 	---
 	Whether `who` may revoke the token `id`: an owner may revoke any, a member
-	the ones they minted. Checked before the grant is revoked.
+	the ones they minted. A lapsed owner no longer speaks for the organisation:
+	they revoke only what they minted themselves, as any member does. Checked
+	before the grant is revoked.
 	---
 	on call mayRevoke(who: Principal, id: String) -> Effect[Changed] {
 		let current = owner
@@ -411,10 +772,11 @@ agent Organisation {
 		}
 		let listed <- tokens.get(id)
 		let Some(t) = listed else { NoSuchToken }
+		let lapsed = ownerLapsed
 		match who {
 			Operator => Done,
 			Person(u) => if t.mintedBy == u.id
-				|| current.map((o) => o.id == u.id).getOrElse(false) {
+				|| (!lapsed && current.map((o) => o.id == u.id).getOrElse(false)) {
 				Done
 			} else {
 				NotOwner
@@ -435,7 +797,7 @@ agent Organisation {
 	is indexed by repository, so a half-done registration mints nothing.
 	---
 	on call addTrusted(who: Principal, publisher: TrustedPublisher) -> Effect[Changed] {
-		let Changed.Done = ownerCheck(owner, who) else match {
+		let Changed.Done = managerCheck(owner, github, ownerLapsed, who) else match {
 			refused => refused,
 		}
 		let _ <- trusted.put(publisher.id, publisher)
@@ -447,7 +809,7 @@ agent Organisation {
 	repository first, then dropped here with `forgetTrusted`.
 	---
 	on call findTrusted(who: Principal, id: String) -> Effect[Result[TrustedPublisher, Changed]] {
-		let Changed.Done = ownerCheck(owner, who) else match {
+		let Changed.Done = managerCheck(owner, github, ownerLapsed, who) else match {
 			refused => Err(refused),
 		}
 		let found <- trusted.get(id)
@@ -517,6 +879,7 @@ agent Organisation {
 		let ts <- tokens.values.collect()
 		let ps <- trusted.values.collect()
 		let bound = github
+		let lapsed = ownerLapsed
 		Some(OrgView {
 			name: self.name,
 			owner: o,
@@ -524,7 +887,7 @@ agent Organisation {
 			blocked: blocked,
 			tokens: ts,
 			trusted: ps,
-			github: bound.map(githubView),
+			github: bound.map((b) => githubView(b, lapsed)),
 		})
 	}
 
@@ -587,7 +950,7 @@ fn githubRef(b: Binding) -> GitHubRef {
 	}
 }
 
-fn githubView(b: Binding) -> GitHubView {
+fn githubView(b: Binding, lapsed: Bool) -> GitHubView {
 	GitHubView {
 		kind: githubKindName(b.kind),
 		id: b.id,
@@ -596,7 +959,11 @@ fn githubView(b: Binding) -> GitHubView {
 		state: if b.account == Gone {
 			"gone"
 		} else {
-			if b.app == Missing { "app_missing" } else { "current" }
+			if b.app == Missing {
+				"app_missing"
+			} else {
+				if lapsed { "owner_lapsed" } else { "current" }
+			}
 		},
 	}
 }
@@ -742,6 +1109,48 @@ fn ownerCheck(owner: Option[GitHubUser], who: Principal) -> Changed {
 			Person(u) => if u.id == o.id { Done } else { NotOwner },
 		},
 	}
+}
+
+---
+Whether a person's management is refused by what the GitHub checks found (design
+2026-12-13, D9), after ownership has been decided: for everyone while the App is
+missing, and for the registry's owner while they are no longer a GitHub owner. A
+deleted GitHub account ends all checking, so it refuses nothing, and an operator,
+who settles disputes, is never refused. Publishing never asks this.
+---
+fn frozenCheck(owner: Option[GitHubUser], binding: Option[Binding], lapsed: Bool, who: Principal)
+	-> Changed
+{
+	match who {
+		Operator => Done,
+		Person(u) => match binding {
+			None => Done,
+			Some(b) => if b.account == Gone {
+				Done
+			} else {
+				if b.app == Missing {
+					AppRemoved
+				} else {
+					if lapsed && owner.map((o) => o.id == u.id).getOrElse(false) {
+						OwnerLapsed
+					} else {
+						Done
+					}
+				}
+			},
+		},
+	}
+}
+
+---
+Whether `who` may manage the organisation: its owner (or an operator), and not
+refused by what the GitHub checks found.
+---
+fn managerCheck(owner: Option[GitHubUser], binding: Option[Binding], lapsed: Bool, who: Principal)
+	-> Changed
+{
+	let owned = ownerCheck(owner, who)
+	if owned != Done { owned } else { frozenCheck(owner, binding, lapsed, who) }
 }
 
 ---
