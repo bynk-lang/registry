@@ -43,6 +43,9 @@
 #      run twice changes nothing; the operator's `bind` and `owner` routes and
 #      their refusals. The 24-hour freshness and the seven-day grace need a
 #      clock, so tests/lifecycle.bynk proves those.
+#   9. The bounds (slice S4): the twenty-name limit (`429 claim_limit` before
+#      GitHub is asked), raised only by an operator, and the list of 100 with
+#      `truncated`.
 #
 #   BYNK=<path to bynk> scripts/check-claims.sh
 #
@@ -183,7 +186,7 @@ expect() { # expect <status> <method> <path> <token> [json]
   tail -n +2 <<<"$got"
 }
 listing() { # listing <token>: `GET /_/account/orgs` as `name:role:blocked,…`
-  python3 -c 'import json,sys; print(",".join("%s:%s:%s" % (o["name"], o["role"], str(o["blocked"]).lower()) for o in json.loads(sys.argv[1])))' "$(expect 200 GET /_/account/orgs "$1")"
+  python3 -c 'import json,sys; print(",".join("%s:%s:%s" % (o["name"], o["role"], str(o["blocked"]).lower()) for o in json.loads(sys.argv[1])["orgs"]))' "$(expect 200 GET /_/account/orgs "$1")"
 }
 fake() { # fake <what> <json>: bend the fake GitHub
   [[ "$(curl -s -o /dev/null -w '%{http_code}' -X POST --data "$2" "$github/_fake/$1")" == 200 ]] || fail "the fake GitHub refused $1 $2"
@@ -735,6 +738,67 @@ echo "check-claims: the operator's bind and owner routes are bearer-only for an 
 
 # 10. A claim by cookie is the web sign-in's, and `check-cookie-routes.sh` holds
 # the list of routes that take one; a bearer decides when one is sent (tests/web.bynk).
+
+# 10a. Bounds (slice S4, decision 9): a person owns at most 20 names. The names
+# are made by an operator's claim for the person (a person's own claims are held
+# to ten checks an hour, so twenty of them would not fit), which the limit holds
+# to as well. At the limit a claim is `429 claim_limit`, refused before GitHub is
+# asked; no one but an operator raises it, and a person, a cookie and no
+# credential are all refused on that route; raised, the person claims more, and
+# the 101st name is cut from `GET /_/account/orgs`, which says so.
+person
+lim_token="$P_TOKEN"; lim_login="$P_LOGIN"
+for i in $(seq 1 20); do
+  expect 201 POST "/_/account/orgs/$(printf 'lim-%03d' "$i")" "$operator" "{\"block\":false,\"owner\":\"$lim_login\"}" >/dev/null
+done
+[[ "$(python3 -c 'import json,sys; print(len(json.loads(sys.argv[1])["orgs"]))' "$(expect 200 GET /_/account/orgs "$lim_token")")" == 20 ]] || fail "the twenty claims for $lim_login aren't all listed"
+# The 21st: by the person (their own login's name), refused before GitHub; by an operator, too.
+refused_before_github 429 claim_limit "$lim_login" "$lim_token"
+body="$(expect 429 POST /_/account/orgs/lim-021 "$operator" "{\"block\":false,\"owner\":\"$lim_login\"}")"
+[[ "$(field "$body" error)" == claim_limit ]] || fail "an operator's 21st claim for $lim_login wasn't claim_limit: $body"
+# No one raises their own limit: a person's token, and no credential, are 401 on the route (a cookie is, tests/claim_limit.bynk and check-web-signin).
+expect 401 PUT "/_/operator/accounts/$lim_login/claim-limit" "$lim_token" '{"limit":500}' >/dev/null
+expect 401 PUT "/_/operator/accounts/$lim_login/claim-limit" - '{"limit":500}' >/dev/null
+refused_before_github 429 claim_limit "$lim_login" "$lim_token"
+# A limit is a whole number from 1 to 1000, of a user GitHub has.
+expect 400 PUT "/_/operator/accounts/$lim_login/claim-limit" "$operator" '{"limit":0}' >/dev/null
+expect 400 PUT "/_/operator/accounts/$lim_login/claim-limit" "$operator" '{"limit":1001}' >/dev/null
+expect 400 PUT "/_/operator/accounts/no-such-user-anywhere/claim-limit" "$operator" '{"limit":30}' >/dev/null
+refused_before_github 429 claim_limit "$lim_login" "$lim_token"
+# An operator raises it to 21: the person's own login's name is the 21st, and the next is refused.
+set_to="$(expect 200 PUT "/_/operator/accounts/$lim_login/claim-limit" "$operator" '{"limit":21}')"
+python3 - "$set_to" "$lim_login" <<'PY' || fail "raising the limit answered wrongly: $set_to"
+import json, sys
+v = json.loads(sys.argv[1])
+assert v["login"] == sys.argv[2] and v["limit"] == 21 and v["owned"] == 20, v
+PY
+expect 201 POST "/_/account/orgs/$lim_login" "$lim_token" '{"block":false}' >/dev/null
+body="$(expect 429 POST /_/account/orgs/lim-021 "$operator" "{\"block\":false,\"owner\":\"$lim_login\"}")"
+[[ "$(field "$body" error)" == claim_limit ]] || fail "the claim beyond the raised limit wasn't claim_limit: $body"
+# Up to 100 names listed, not truncated; the 101st is cut by name, and flagged.
+expect 200 PUT "/_/operator/accounts/$lim_login/claim-limit" "$operator" '{"limit":1000}' >/dev/null
+for i in $(seq 21 99); do
+  expect 201 POST "/_/account/orgs/$(printf 'lim-%03d' "$i")" "$operator" "{\"block\":false,\"owner\":\"$lim_login\"}" >/dev/null
+done
+listed="$(expect 200 GET /_/account/orgs "$lim_token")"
+python3 - "$listed" <<'PY' || fail "100 owned names weren't listed whole: $listed"
+import json, sys
+v = json.loads(sys.argv[1])
+assert len(v["orgs"]) == 100 and v["truncated"] is False, (len(v["orgs"]), v["truncated"])
+assert [o["name"] for o in v["orgs"]] == sorted(o["name"] for o in v["orgs"])
+PY
+expect 201 POST /_/account/orgs/lim-100 "$operator" "{\"block\":false,\"owner\":\"$lim_login\"}" >/dev/null
+listed="$(expect 200 GET /_/account/orgs "$lim_token")"
+python3 - "$listed" "$lim_login" <<'PY' || fail "101 owned names weren't cut at 100 and flagged: $listed"
+import json, sys
+v = json.loads(sys.argv[1])
+names = [o["name"] for o in v["orgs"]]
+# The first 100 by name: the person's own login's name is last by name, so it is the one cut.
+assert len(names) == 100 and v["truncated"] is True, (len(names), v["truncated"])
+assert names == sorted(names) and sys.argv[2] not in names and names[0] == "lim-001" and names[-1] == "lim-100", names
+PY
+[[ "$(expect 200 GET /_/account/orgs "$lim_token")" == "$listed" ]] || fail "the capped list isn't the same on a repeat"
+echo "check-claims: a person owns at most 20 names (a 21st claim is 429 claim_limit, before GitHub, for them and for an operator), only an operator raises it (a person and no credential are 401), and GET /_/account/orgs lists 100 and says truncated for a 101st"
 
 # 11. The App's secrets fail closed: nothing is signed or sent, organisation
 # claims are 503, and a claim of one's own login still works.

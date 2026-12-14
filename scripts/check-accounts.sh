@@ -112,7 +112,7 @@ expect() { # expect <status> <method> <path> <token> [json]
 
 # `listing <token>`: `GET /_/account/orgs` as `name:role:blocked,…`, by name.
 listing() {
-  python3 -c 'import json,sys; print(",".join("%s:%s:%s" % (o["name"], o["role"], str(o["blocked"]).lower()) for o in json.loads(sys.argv[1])))' "$(expect 200 GET /_/account/orgs "$1")"
+  python3 -c 'import json,sys; print(",".join("%s:%s:%s" % (o["name"], o["role"], str(o["blocked"]).lower()) for o in json.loads(sys.argv[1])["orgs"]))' "$(expect 200 GET /_/account/orgs "$1")"
 }
 
 export CALL_IP=10.6.6.1

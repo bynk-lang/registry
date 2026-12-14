@@ -3,7 +3,7 @@
 # for (#35, slice 3). The real tree must pass. Then, on a copy of it, one change
 # at a time, the guard must fail: a `Web` arm on each kind of route the cookie
 # must never reach (the publish API and its yank, the trusted exchange, an
-# operator route, a status route, a public read), on a route that is merely not
+# operator route (bind, transfer and the claim limit's raise among them), a status route, a public read), on a route that is merely not
 # on the list (the start of a device-flow sign-in), a second cookie actor, an entry on
 # the list for a route that no longer takes the cookie, and a route whose `by`
 # clause the guard can't read.
@@ -53,6 +53,7 @@ caught "a cookie arm on the trusted exchange"     registry/store/trusted.bynk   
 caught "a cookie arm on an operator route"        registry/store/operator.bynk  'on POST("/_/operator/withdraw/:org/:package/:version")' 'by v: Web | Visitor' "this route never may"
 caught "a cookie arm on an operator's bind"       registry/store/operator.bynk  'on POST("/_/operator/orgs/:org/bind")'           'by v: Web | Visitor' "this route never may"
 caught "a cookie arm on an operator's transfer"   registry/store/operator.bynk  'on POST("/_/operator/orgs/:org/owner")'          'by v: Visitor | Web' "this route never may"
+caught "a cookie arm on the claim-limit route"    registry/store/operator.bynk  'on PUT("/_/operator/accounts/:login/claim-limit")' 'by v: Web | Visitor' "this route never may"
 caught "a cookie arm on an operator listing"      registry/store/operator.bynk  'on GET("/_/operator/takedowns")'                'by v: Web | Visitor' "this route never may"
 caught "a cookie arm on a status route"           registry/store/export.bynk    'on GET("/_/status/export")'                     'by v: Web | Visitor' "this route never may"
 caught "a cookie arm on a public read"            registry/store/files.bynk     'on GET("/_/dl/sha256/:hex")'                    'by v: Web | Visitor' "this route never may"

@@ -491,7 +491,7 @@ done
 # Nothing was claimed, blocked, minted, published or withdrawn.
 expect 404 "the person's organisation, after the cookie's attempts" GET "/_/account/orgs/$login" -H "authorization: Bearer $operator"
 expect 200 "the cookie's organisations, still none" GET /_/account/orgs -H "cookie: __Host-session=$good"
-[[ "$(cat "$work/b")" == "[]" ]] || fail "the cookie's attempts left an organisation: $(cat "$work/b")"
+[[ "$(cat "$work/b")" == '{"orgs":[],"truncated":false}' ]] || fail "the cookie's attempts left an organisation: $(cat "$work/b")"
 echo "check-web-signin: a cookie on the publish API and yank, the trusted exchange, and the operator routes is 401, a status route answers as it does without one, and nothing changed"
 
 # A device-flow account token for a person (`device_token <login>`): the next

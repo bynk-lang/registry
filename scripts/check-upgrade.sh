@@ -352,7 +352,7 @@ echo "check-upgrade: the older tree's takedown log reads here (catalogue: none),
 # the same rebuild leaves it as it was.
 rebuild_path=/_/operator/memberships/rebuild
 listing() { # listing <token>: `name:role,…` of `GET /_/account/orgs`
-  python3 -c 'import json,sys; print(",".join("%s:%s" % (o["name"], o["role"]) for o in json.loads(sys.argv[1])))' "$(expect 200 GET $route/account/orgs "$1")"
+  python3 -c 'import json,sys; print(",".join("%s:%s" % (o["name"], o["role"]) for o in json.loads(sys.argv[1])["orgs"]))' "$(expect 200 GET $route/account/orgs "$1")"
 }
 rebuild() { # rebuild: every batch, from the first; prints the entries written
   local offset=0 total=0 answer

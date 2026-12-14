@@ -364,3 +364,19 @@ fn personalNameElsewhere[T](org: String) -> HttpResult[T] {
 		"application/json"
 	)
 }
+
+---
+A person at their limit of owned names (design 2026-12-13, S4): `429
+claim_limit`. Refused before GitHub is asked, so it costs no check, and nothing
+changes. An operator can raise it for them.
+---
+fn claimLimitReached[T](limit: Int) -> HttpResult[T] {
+	RawError(
+		TooManyRequests,
+		problem(
+			"claim_limit",
+			"\(limit) owned names is the most one person may hold; the registry's operators can raise the limit"
+		),
+		"application/json"
+	)
+}

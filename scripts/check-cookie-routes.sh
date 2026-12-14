@@ -42,6 +42,10 @@ ALLOWED = {
     # counterparts, `bind` and `owner` under `/_/operator/orgs/<org>`, are bearer
     # only and are not here: they sit under the forbidden `/_/operator` prefix.
     ("POST", "/_/account/orgs/:org/verify"): {"Web"},
+    # The bounds (S4) add no person route: the claim limit sits on the routes above
+    # (`claim_limit` is one more refusal of a claim and of `verify`), and the list's
+    # cap is a change to `GET /_/account/orgs`. The one new route, an operator's
+    # `PUT /_/operator/accounts/<login>/claim-limit`, is bearer only and absent here.
     ("PUT", "/_/account/orgs/:org/blocked"): {"Web"},
     ("PUT", "/_/account/orgs/:org/members/:login"): {"Web"},
     ("DELETE", "/_/account/orgs/:org/members/:id"): {"Web"},
