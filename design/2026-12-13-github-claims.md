@@ -209,7 +209,7 @@ I can't create a GitHub App or an OAuth app, and I won't touch the live accounts
 
 ## S0 findings (14 December 2026)
 
-The maintainer ran `scripts/spike-github-app.sh` (branch `claude/g1-s0-spike`, not for merging) against a throwaway organisation and App, since torn down. The sandbox's names and ids are left out. Result: **10 PASS, 0 FAIL; A1 stands.** Every claim Section 4 marked S0 holds, so A2 stays a recorded fallback only.
+The maintainer ran `scripts/spike-github-app.sh` (branch `claude/g1-s0-spike`, not for merging) against a throwaway organisation and App, to be torn down after the run. The sandbox's names and ids are left out. Result: **10 PASS, 0 FAIL; A1 stands.** Every claim Section 4 marked S0 holds, so A2 stays a recorded fallback only.
 
 | Check | Result | What it settles |
 |---|---|---|
@@ -227,7 +227,7 @@ The maintainer ran `scripts/spike-github-app.sh` (branch `claude/g1-s0-spike`, n
 | C10 | An installation with no repositories selected is found and works (zero repositories visible) | Section 4, A1: a no-repository installation is visible through the App's own calls |
 | C10b | **Not run.** It needs a user token, which the script never handles | Only A2's case (an owner seeing a no-repository installation through `GET /user/installations`). Not needed while A1 stands |
 | C11 | Listing teams under the installation token answers `200` | D6: *Members: read* is enough for the team API, with no extra permission |
-| C12 | Team membership answers `200`; an organisation owner shows as `maintainer` | D6: owners show as `maintainer`, as the design expects |
+| C12 | Team membership answers `200`, for a member who created the team and shows as an active `maintainer` | D6: team membership is readable under the installation token. A team's creator is a maintainer, so this does not show that organisation owners appear as `maintainer`; that stays as GitHub's docs say |
 | C13 | The installation's core limit is 5000 an hour | Section 4, rate limits: a per-installation limit, ample for three requests per claim or re-check |
 
 Not settled by S0: that the Worker can sign RS256 itself. The spike script is not the Worker, so D1's `bynk.crypto` `RsaPkcs1Sha256` and the PKCS#8 import stay for S2 to confirm by building.
