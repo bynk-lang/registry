@@ -53,6 +53,11 @@ ALLOWED = {
     ("DELETE", "/_/account/orgs/:org/tokens/:id"): {"Web"},
     ("POST", "/_/account/orgs/:org/trusted"): {"Web"},
     ("DELETE", "/_/account/orgs/:org/trusted/:id"): {"Web"},
+    # Teams as a source of members (GitHub claims, S5): the owner names a GitHub
+    # team and removes it, as a person. A team member's mint is the `tokens` route
+    # above.
+    ("PUT", "/_/account/orgs/:org/teams/:slug"): {"Web"},
+    ("DELETE", "/_/account/orgs/:org/teams/:id"): {"Web"},
 }
 # Never, whatever ALLOWED says (checked against the list itself too).
 FORBIDDEN_PREFIXES = ("/_/api", "/_/operator", "/_/status", "/_/dl", "/_/meta", "/_/catalogue.json")

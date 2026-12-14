@@ -63,6 +63,7 @@ service is seen there before it is released.
 | `src/registry/store/account_tokens.bynk` | Account and publish tokens: the `Session` and `PublishToken` agents, and `Accounts`, which signs people in and mints and revokes publish tokens |
 | `src/registry/store/web_session.bynk` | The web sign-in's state (#35): the `WebAccount` agent (login, the absolute-cap clock and the renewal throttle), the key checks, and the return-path rules; its two cookie actors, `Web` and `LoginState`, are in `accounts.bynk` with the routes that issue them |
 | `src/registry/store/github.bynk` | GitHub: the device flow, the lookups of a user (by login, or by id), and of a repository, `Claimants`, and the GitHub App: the JWT (`AppJwt`, RS256), the installation token and membership check (`GitHubApp`), and `Proofs`, the one proof a claim and a bind share |
+| `src/registry/store/teams.bynk` | GitHub teams as a source of members (see "Teams as a source of members"): the installation-token checks of a team and of a person's membership of it, the live check a mint makes, naming and removing a team, and the sweep's step over the tokens people minted through a team |
 | `src/registry/store/lifecycle.bynk` | The life of a GitHub binding (see "The life of a binding"): the freshness check before management, `verify` and adoption, the daily sweep (`BindingSweep`, the `sweepTick` cron) and the tokens a lapse ends |
 | `src/registry/store/problems.bynk` | The refusals every service shares: the protocol's `{"error", "message"}` body, and the answers for a refused token, a missing session or organisation, a refused change and GitHub failing |
 | `src/registry/store/operator.bynk` | The operator routes: the takedown, its `Takedowns` log, and restoring an organisation, the rebuild of the people's index (`/_/operator/memberships/rebuild`), and the catalogue's backfill (`/_/operator/catalogue/backfill`) |
@@ -82,7 +83,7 @@ service is seen there before it is released.
 | `scripts/check-publish.sh` | The publish API end to end, as CI runs it |
 | `scripts/check-publication.sh` | The publication rule end to end, as CI runs it |
 | `scripts/check-accounts.sh` | Accounts end to end, against `scripts/fake-github.py`, as CI runs it |
-| `scripts/check-claims.sh` | Organisation claims through the GitHub App end to end, against `scripts/fake-github.py` acting as a GitHub App that verifies the RS256 JWT: every refusal, ids matching, concurrent claims, `bind`, the lifecycle through the sweep's cron (an owner removed and a current owner adopting, an uninstalled and reinstalled App, a rename, a deleted account re-registered, GitHub failing, at most ten organisations a tick, a pass run twice, the operator's `bind` and `owner`), the App's secrets failing closed (unset, empty, blank, unparseable), and that no key, token or JWT is in an answer or a log |
+| `scripts/check-claims.sh` | Organisation claims through the GitHub App end to end, against `scripts/fake-github.py` acting as a GitHub App that verifies the RS256 JWT: every refusal, ids matching, concurrent claims, `bind`, the lifecycle through the sweep's cron (an owner removed and a current owner adopting, an uninstalled and reinstalled App, a rename, a deleted account re-registered, GitHub failing, at most ten organisations a tick, a pass run twice, the operator's `bind` and `owner`), teams (named and removed, a team member minting live and by ids with no membership, GitHub failing at each call refusing the mint, a renamed team followed by its id, the sweep ending a departed member's tokens and nobody else's), the App's secrets failing closed (unset, empty, blank, unparseable), and that no key, token or JWT is in an answer or a log |
 | `scripts/check-web-signin.sh` | The web sign-in end to end under `bynk dev`: the redirect flow and its refusals, the cookie seam with cookies the script signs, the Origin cases (on renew, sign-out and every state-changing person route), renew, sign-out and sign-out-everywhere, a key rotation, and each unusable key or missing client secret, as CI runs it |
 | `scripts/check-cookie-routes.sh`, `scripts/test-check-cookie-routes.sh` | The cookie guard (#35): lists, by route, the only routes that may take a web cookie, and fails CI if any other (the publish API, the trusted exchange, the operator routes, an unlisted account route) gains one; the test proves it catches each kind, as CI runs it |
 | `scripts/check-trusted.sh` | Trusted publishing end to end, against `scripts/fake-oidc.mjs`, as CI runs it |
@@ -605,9 +606,10 @@ missing or ends a token.
   organisation. It spends the registry's shared hour of GitHub checks (600, see
   "Limits"), so a flood can't starve people's claims and a tick that finds the
   budget spent defers its organisations to the next. A tick with no pass due, or a
-  pass run again, changes nothing more. It needs no new Cloudflare resource: it is a
-  third cron beside the export's and the catalogue's, in no `bynk.toml` or
-  `bynk.deploy.lock` setting.
+  pass run again, changes nothing more. It also asks about the people who minted
+  through a team (see "Teams as a source of members"). It needs no new Cloudflare
+  resource: it is a third cron beside the export's and the catalogue's, in no
+  `bynk.toml` or `bynk.deploy.lock` setting.
 
 **`POST /_/account/orgs/<org>/verify`.** The registry's owner, or any current
 owner of the bound GitHub account, signed in as themselves (account token or web
@@ -634,6 +636,66 @@ not_bound` (bind it first), `409 account_gone`, `429`. After it: `403 not_owner`
 app_not_installed`, `409 github_changed`, `502 github`, `503
 github_app_unavailable`. **Every refusal changes nothing**: only the registry's
 owner's `verify`, or a current owner's, records what GitHub said.
+
+**Teams as a source of members** (`design/2026-12-13-github-claims.md`, D6). Members
+are an explicit list, and a GitHub team lets an organisation follow GitHub where it
+wants to. The owner of a **bound GitHub organisation** (not an unbound name or a
+personal one: `409 not_bound`) names a team by slug, `PUT /_/account/orgs/<org>/teams/<slug>`.
+The registry asks GitHub for the team in the organisation's GitHub account
+(`GET /orgs/<login>/teams/<slug>`, with an installation token, the account's login
+fetched by its id) and keeps it **by GitHub's numeric ids**, the team's and its
+organisation's, which every later answer must equal: a team of another
+organisation, or an answer that names one, is `404 not_found` or `409
+github_changed`. Naming spends one of the owner's hourly GitHub checks (see
+"Limits"), is refused for anyone but the owner and while management is frozen
+(`403 owner_lapsed`, `409 app_not_installed`), and is repeatable. An organisation
+names at most **three** teams (`409 teams_full`).
+
+- **A team member mints.** A person who is no member of the organisation but is in
+  one of its teams may `POST /_/account/orgs/<org>/tokens`. Each mint is **checked
+  live with the installation token**, never remembered: the organisation's login and
+  the person's by id, the team (its id and organisation's must be the stored ones),
+  the person's membership of the organisation (whose answer names both ids, which
+  must be the ones asked about: GitHub's team-membership answer carries no ids, so
+  this is what pins the login to the person), then `GET
+  /orgs/<login>/teams/<slug>/memberships/<login>`. An **active** membership, as a
+  `member` or a `maintainer` (GitHub gives an organisation's owners that role, and
+  counts a team's child teams), passes. The mint spends one of the person's hourly
+  GitHub checks and then the shared budget (`429`). A direct member's mint, and any
+  mint in an organisation with no teams, asks GitHub nothing, as before.
+- **Fail closed.** Only GitHub's `404` is "not in the team": the same `404 not_found`
+  a stranger gets, so nothing about the organisation's teams is revealed. Anything
+  else (GitHub unreachable, a `5xx`, a `403`, a `429`, an unreadable answer, answers
+  that don't agree) refuses the mint, **mints nothing and changes nothing**: `502
+  github`, `409 github_changed` (the answers named another person or organisation),
+  `409 app_not_installed` (the installation is gone, or was reinstalled under a new
+  id: `verify` finds it) or `503 github_app_unavailable`. While the App is missing
+  or the account is gone, a person who is only in a team can't mint.
+- **No one is indexed.** A team member is no member: they have no entry in
+  `GET /_/account/orgs` and can't read the organisation's detail; the owner's view
+  lists the teams. A token records the team it was minted through (`team` in the
+  owner's listing of its tokens), and a team member revokes what they minted, even
+  after leaving the team, and nobody else's.
+- **A renamed team is followed by its id.** The slug is only a hint for the URL.
+  If the stored slug is now a `404`, or is another team's, the registry looks for
+  the team **by id** among the organisation's teams (at most three pages of a
+  hundred), asks about it under its current slug and keeps that slug. A team that
+  is on no page is gone, and grants nothing; if the pages ran out before the end of
+  the list nothing is guessed: the check is `502`.
+- **Tokens end when the person leaves.** A token already minted stays valid until
+  it expires, **unless the daily sweep finds its minter has left the team** it was
+  minted through (or the team is gone, or the person's account or membership of the
+  organisation): then it ends as a removed member's does. After an organisation's
+  binding check finds it current, the sweep asks, in the same tick, about the people
+  who minted through a team (never direct members), **at most five people an
+  organisation a tick**, in id order, carrying on from there on the next tick until
+  all have been asked (the pass doesn't move on from the organisation before). Each
+  person asked, and the opening of GitHub for the organisation, spend one check of
+  the shared budget alone, and a tick that finds it spent holds the rest for the
+  next. Only a finding ends tokens (a `404`, a team or account gone): GitHub failing
+  changes nothing, and the organisation's tokens are asked again on the next pass.
+- **Removing a team** (`DELETE /_/account/orgs/<org>/teams/<id>`, the owner's)
+  ends the tokens minted through it, exactly as removing a member ends theirs.
 
 **The claim limit.** A person owns at most **20 names** (`ClaimLimit`). A claim
 that would be the 21st is `429 claim_limit`, refused before GitHub is asked, so it
@@ -721,12 +783,14 @@ curl -X POST https://<registry>/_/account/orgs/acme/tokens -H "authorization: Be
 | `POST /_/operator/orgs/<org>/bind`, `POST /_/operator/orgs/<org>/owner` | an operator (`operate`); bearer only | bind an unbound name to a GitHub account by id, and transfer a name (see "The life of a binding") |
 | `PUT /_/operator/accounts/<login>/claim-limit` `{"limit"}` | an operator (`operate`); bearer only | set how many names that person may own (see "The claim limit"): `200 {"login", "id", "limit", "owned"}`; `400` for a limit outside 1 to 1000 or a login GitHub doesn't have, `429 busy`, `502 github` |
 | `GET /_/account/orgs` | the session | the organisations the person owns or belongs to: `{"orgs": [{"name", "role": "owner" \| "member", "blocked"}], "truncated"}`, by name, **at most 100**: `truncated` is `true` when there were more (the first 100 by name are given, the same ones every time) and `false` otherwise. An operator token, as no credential, is `401`; `no-store` |
-| `GET /_/account/orgs/<org>` | members (token or web session) | the owner, members, whether it is blocked, its tokens (never the tokens themselves), its trusted publishers, and `github`: what the name is bound to, if anything; `no-store` |
+| `GET /_/account/orgs/<org>` | members (token or web session) | the owner, members, whether it is blocked, its tokens (never the tokens themselves), its trusted publishers, its `teams` (`{"id", "orgId", "slug"}`), and `github`: what the name is bound to, if anything; `no-store` |
 | `PUT /_/account/orgs/<org>/blocked` `{"blocked"}` | the owner (token or web session) | block or unblock; the catalogue's document follows on the next read (see "Catalogue"). This and the members, tokens and trusted-publisher routes below re-check a stale binding first and are refused when the owner has lapsed or the App is missing (see "The life of a binding") |
 | `PUT /_/account/orgs/<org>/members/<login>` | the owner (token or web session) | add a member (stored by GitHub's numeric id) |
 | `DELETE /_/account/orgs/<org>/members/<id>` | the owner (token or web session) | remove a member (the owner stays) |
-| `POST /_/account/orgs/<org>/tokens` `{"can", "days", "note"}` | members (token or web session) | mint a publish token for 1 to 365 days |
-| `DELETE /_/account/orgs/<org>/tokens/<id>` | the owner; the member who minted it (token or web session) | revoke it |
+| `PUT /_/account/orgs/<org>/teams/<slug>` | the owner (token or web session) | name a GitHub team as a source of members (see "Teams as a source of members"): `200 {"id", "slug"}`; `403 forbidden`, `404 not_found`, `409 not_bound`, `409 teams_full`, `409 app_not_installed`, `409 github_changed`, `429`, `502 github`, `503 github_app_unavailable` |
+| `DELETE /_/account/orgs/<org>/teams/<id>` | the owner (token or web session) | remove a team by its GitHub id; the tokens minted through it end |
+| `POST /_/account/orgs/<org>/tokens` `{"can", "days", "note"}` | members, and people in a team the organisation names (token or web session) | mint a publish token for 1 to 365 days; a person who is only in a team is asked of GitHub, live (see "Teams as a source of members") |
+| `DELETE /_/account/orgs/<org>/tokens/<id>` | the owner; the person who minted it, a team member included (token or web session) | revoke it |
 
 **Signing in from the web UI (#35).** The web UI (production
 `https://packages.bynk-lang.dev`, which calls this API cross-origin but
@@ -822,6 +886,10 @@ of it, `403 not_owner`). If GitHub can't be reached, answers any other status (a
 `GITHUB_API_TOKEN`) or answers something unreadable, the request is `502 github`,
 as a sign-in GitHub fails is, and never repeats what GitHub said. Nothing is
 added, claimed, bound or registered, so it is safe to retry.
+
+**Teams fail closed.** Naming a team and a team member's mint (see "Teams as a
+source of members") fail as above: only GitHub's `404` is "no such team" or "not in
+the team"; anything else is `502 github` and nothing is named, minted or changed.
 
 **The lifecycle fails the same way, and never on a guess.** The freshness check
 before management, `verify` and an operator's `bind` or `owner` are `502 github`
@@ -1024,10 +1092,12 @@ Cloudflare location and approximately:
 | 600 a minute | IP (`CF-Connecting-IP`) | the same: a flood guard only, since GitHub-hosted runners share addresses |
 | 60 a minute | IP | the account API (sign-in, polling, organisations, tokens, registering trusted publishers) and the operator routes |
 | 10 a minute | repository (the token's `repository_id`) | the trusted-publishing exchange |
-| 10 an hour | signed-in person (their GitHub id) | **GitHub checks**: a claim or a bind that reaches GitHub (`GitHubCheckLimit`): `429 rate_limited` |
+| 10 an hour | signed-in person (their GitHub id) | **GitHub checks**: a claim or a bind that reaches GitHub, naming a team, and a team member's mint (`GitHubCheckLimit`): `429 rate_limited` |
 | 600 an hour | the whole registry | the same, shared (`GitHubBudget`): `429 busy`, before GitHub's own limit would turn every claim into a `502` |
 | 20 names | person (their GitHub id), raised by an operator | **owned names** (`ClaimLimit`): a claim, an adoption, a transfer or an operator's claim past it is `429 claim_limit`, refused before GitHub is asked (see "The claim limit") |
+| 3 teams | organisation | the teams it may name (`TeamLimit`): `409 teams_full` |
 | 100 organisations | a call | `GET /_/account/orgs` lists at most 100, by name, and says `truncated` |
+| 5 people a tick | organisation, in the daily sweep | the people who minted through a team asked about per tick (`TeamMinterBatch`); each, and the opening of GitHub, spends the shared budget |
 | 10 organisations a tick | the daily sweep | a bounded batch (`SweepBatch`), one tick an hour; each check spends the shared budget, and a tick that finds it spent defers the rest |
 
 The two GitHub-check limits are **exact counters in an agent** (`GitHubChecks`:
@@ -1170,7 +1240,8 @@ bucket (up to 1000 objects), or a batch of 200 organisations. A pass copies:
 - `agents/packages/<org>/<package>.json`: each package's lines as its
   `PackageIndex` holds them (the authority the index file projects);
 - `agents/orgs/<org>.json`: each organisation's owner, members, block,
-  trusted publishers and `github` binding (an organisation exported before
+  trusted publishers, `teams` (an export from before teams has none) and `github`
+  binding (an organisation exported before
   bindings has none and reads as unbound), found through the `Directory` agent that every claim
   writes to. Token digests aren't exported: tokens are short-lived;
 - `agents/takedowns.json`: the takedown log. A pass ends by deleting every
@@ -1203,7 +1274,7 @@ curl -X PUT https://<registry>/_/operator/orgs/acme -H "authorization: Bearer $O
 #   400 bad_request — the export binds a personal name to anyone but its owner
 ```
 
-It restores the owner, members, block, trusted publishers and binding (with
+It restores the owner, members, block, trusted publishers, teams and binding (with
 its `verifiedAt` as it was), lists the name for the next export, and rebuilds the owner's and members' entries in the
 list of their organisations (below). Members mint new publish tokens: none were
 exported.

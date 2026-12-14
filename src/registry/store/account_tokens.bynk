@@ -16,6 +16,13 @@ type TokenInfo = {
 	expiresAt: Int,
 	note: String,
 	mintedBy: Int,
+	---
+	The GitHub team the minter was in when they minted it, for a person who is no
+	member of the organisation but is in a team it names (design 2026-12-13, D6):
+	the sweep asks about that team, and removing the team ends the token. `None`
+	for any other token, and for one stored before teams.
+	---
+	team: Option[Int] = None,
 }
 
 ---
@@ -260,6 +267,21 @@ capability Accounts {
 		note: String,
 		repository: Option[String]
 	) -> Effect[Result[Minted, Changed]]
+	---
+	Mint a publish token for a person GitHub has just said is in the team `team`,
+	which the organisation names (design 2026-12-13, D6): they are no member of the
+	organisation, so the token records the team, and the organisation takes it only
+	while the team is still one of its own. The caller has asked GitHub; this
+	checks nothing of GitHub.
+	---
+	fn mintViaTeam(
+		person: GitHubUser,
+		org: String,
+		can: List[String],
+		lasts: Duration,
+		note: String,
+		team: Int
+	) -> Effect[Result[Minted, Changed]]
 	fn revoke(who: Principal, org: String, id: String) -> Effect[Changed]
 }
 
@@ -306,6 +328,70 @@ fn operatorPrincipal(hex: String) -> Effect[Option[Principal]] given Secrets {
 	}
 	let operate = entries.any((e) => e.sha256 == hex && e.can.any((c) => c == "operate"))
 	Effect.pure(if operate { Some(Operator) } else { None })
+}
+
+---
+A publish token before it is recorded: the token (shown once), how its
+organisation lists it, the grant that authorises it and when it was made (epoch
+milliseconds).
+---
+type Prepared = {
+	token: String,
+	info: TokenInfo,
+	grant: Grant,
+	now: Int,
+}
+
+---
+Make a publish token as `who` for `org`. `repository` is a trusted exchange's
+verified workload, and `team` the team a person was found in (neither for an
+operator's token or a member's own). Nothing is recorded yet.
+---
+fn prepareToken(
+	who: Principal,
+	org: String,
+	can: List[String],
+	lasts: Duration,
+	note: String,
+	repository: Option[String],
+	team: Option[Int]
+) -> Effect[Prepared] given Random, Crypto, Clock {
+	let raw <- Random.bytes(32)
+	let token = "bynk_".concat(raw.toHex())
+	let digest <- Crypto.digest(Sha256, Bytes.fromUtf8(token))
+	let id = digest.toHex()
+	let now <- Clock.now()
+	let until = now + lasts
+	let minter = match who {
+		Person(u) => u.id,
+		Operator => 0,
+	}
+	let by: Option[Publisher] = match repository {
+		Some(r) => if validRepository(r) { Some(Trusted(r)) } else { None },
+		None => match who {
+			Person(_) => Some(Member),
+			Operator => Some(OperatorToken),
+		},
+	}
+	Effect.pure(Prepared {
+		token: token,
+		info: TokenInfo {
+			id: id,
+			can: can,
+			expiresAt: until.toEpochMillis(),
+			note: note,
+			mintedBy: minter,
+			team: team,
+		},
+		grant: Grant {
+			org: org,
+			can: can,
+			expiresAt: until,
+			revoked: false,
+			by: by,
+		},
+		now: now.toEpochMillis(),
+	})
 }
 
 provides Accounts = AgentAccounts given Secrets, Random, Clock, Crypto {
@@ -413,41 +499,31 @@ provides Accounts = AgentAccounts given Secrets, Random, Clock, Crypto {
 		note: String,
 		repository: Option[String]
 	) -> Effect[Result[Minted, Changed]] {
-		let raw <- Random.bytes(32)
-		let token = "bynk_".concat(raw.toHex())
-		let digest <- Crypto.digest(Sha256, Bytes.fromUtf8(token))
-		let id = digest.toHex()
-		let now <- Clock.now()
-		let until = now + lasts
-		let minter = match who {
-			Person(u) => u.id,
-			Operator => 0,
-		}
-		let by: Option[Publisher] = match repository {
-			Some(r) => if validRepository(r) { Some(Trusted(r)) } else { None },
-			None => match who {
-				Person(_) => Some(Member),
-				Operator => Some(OperatorToken),
-			},
-		}
-		let info = TokenInfo {
-			id: id,
-			can: can,
-			expiresAt: until.toEpochMillis(),
-			note: note,
-			mintedBy: minter,
-		}
-		let recorded <- Organisation(org).issue(who, info, now.toEpochMillis())
+		let made <- prepareToken(who, org, can, lasts, note, repository, None)
+		let recorded <- Organisation(org).issue(who, made.info, made.now)
 		match recorded {
 			Done => {
-				let _ <- PublishToken(id).set(Grant {
-					org: org,
-					can: can,
-					expiresAt: until,
-					revoked: false,
-					by: by,
-				})
-				Effect.pure(Ok(Minted { token: token, info: info }))
+				let _ <- PublishToken(made.info.id).set(made.grant)
+				Effect.pure(Ok(Minted { token: made.token, info: made.info }))
+			},
+			refused => Effect.pure(Err(refused)),
+		}
+	}
+
+	fn mintViaTeam(
+		person: GitHubUser,
+		org: String,
+		can: List[String],
+		lasts: Duration,
+		note: String,
+		team: Int
+	) -> Effect[Result[Minted, Changed]] {
+		let made <- prepareToken(Person(person), org, can, lasts, note, None, Some(team))
+		let recorded <- Organisation(org).issue(Person(person), made.info, made.now)
+		match recorded {
+			Done => {
+				let _ <- PublishToken(made.info.id).set(made.grant)
+				Effect.pure(Ok(Minted { token: made.token, info: made.info }))
 			},
 			refused => Effect.pure(Err(refused)),
 		}
