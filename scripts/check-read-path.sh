@@ -53,7 +53,7 @@ for _ in $(seq 1 120); do
   sleep 1
 done
 [[ -s "$work/ready.json" ]] || { echo "bynk dev never became ready" >&2; cat "$work/dev.log" >&2; exit 1; }
-url="$(grep -o 'http://[^"]*' "$work/ready.json" | head -1)"
+url="$(grep -o 'http://[^"]*' "$work/ready.json" | sed -n 1p)"
 
 # 4. Hold it to the protocol.
 "$bynk" registry conformance "$url" --read-only --package conformance-fixture/hello
@@ -64,7 +64,7 @@ url="$(grep -o 'http://[^"]*' "$work/ready.json" | head -1)"
 fail() { echo "check-read-path: $*" >&2; exit 1; }
 header() { # header <name> <curl args…>: the response header's value, lowercased name
   local name="$1"; shift
-  curl -s -o /dev/null -D - "$@" | tr -d '\r' | awk -v n="$name" 'tolower($0) ~ "^"n":" { sub(/^[^:]*: */, ""); print; exit }'
+  curl -s -o /dev/null -D - "$@" | tr -d '\r' | awk -v n="$name" '!done && tolower($0) ~ "^"n":" { sub(/^[^:]*: */, ""); print; done = 1 }'
 }
 status() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
 for path in config.json conformance-fixture/hello; do

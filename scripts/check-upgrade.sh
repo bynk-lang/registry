@@ -86,7 +86,7 @@ github="http://127.0.0.1:$(cat "$work/fake.port")"
 issuer="http://127.0.0.1:$(cat "$work/oidc.port")"
 
 root="$("$bynk" registry init "$work/reg" --id bynk-fixture --key-out "$work/root.key" | grep -o 'ed25519:[^"]*')"
-public="$("$bynk" registry delegate "$work/reg" --key "$work/root.key" --delegate-out "$work/online.key" 2>&1 | grep -o 'ed25519:[A-Za-z0-9+/=]*' | head -1)"
+public="$("$bynk" registry delegate "$work/reg" --key "$work/root.key" --delegate-out "$work/online.key" 2>&1 | grep -o 'ed25519:[A-Za-z0-9+/=]*' | sed -n 1p)"
 python3 - "$work/reg/config.json" <<'PY'
 import json, sys
 p = sys.argv[1]
@@ -133,7 +133,7 @@ serve() {
     sleep 1
   done
   [[ -s "$work/ready.json" ]] || fail "bynk dev never became ready on $1"
-  url="$(grep -o 'http://[^"]*' "$work/ready.json" | head -1)"
+  url="$(grep -o 'http://[^"]*' "$work/ready.json" | sed -n 1p)"
 }
 stop() {
   kill "$dev_pid" 2>/dev/null || true
@@ -186,7 +186,7 @@ printf '[package]\nname = "%s/probe"\nversion = "0.1.0"\n' "$org" >"$work/probe/
 printf 'commons probe\n\nfn value() -> String {\n  "upgrade"\n}\n' >"$work/probe/src/probe.bynk"
 "$bynk" registry init "$work/pack" --id scratch --key-out "$work/pack.key" >/dev/null 2>&1
 "$bynk" registry add "$work/pack" "$work/probe" --key "$work/pack.key" >/dev/null 2>&1 || fail "couldn't pack $org/probe"
-archive="$(find "$work/pack" -path '*/sha256/*' -type f | head -1)"
+archive="$(find "$work/pack" -path '*/sha256/*' -type f | sed -n 1p)"
 hex="$(basename "$archive")"
 code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
 # `pack <org> <version>`: a real archive for `<org>/probe`, its path on stdout.
@@ -197,7 +197,7 @@ pack() {
   printf 'commons probe\n\nfn value() -> String {\n  "upgrade %s"\n}\n' "$2" >"$dir/pkg/src/probe.bynk"
   "$bynk" registry init "$dir/reg" --id scratch --key-out "$dir/key" >/dev/null 2>&1
   "$bynk" registry add "$dir/reg" "$dir/pkg" --key "$dir/key" >/dev/null 2>&1 || fail "couldn't pack $1/probe $2"
-  find "$dir/reg" -path '*/sha256/*' -type f | head -1
+  find "$dir/reg" -path '*/sha256/*' -type f | sed -n 1p
 }
 put_version() { # put_version <token> <org> <version>: publish a real archive, expecting 201
   local got
@@ -292,7 +292,7 @@ echo "check-upgrade: this tree reads it all: the session, the organisation, a li
 web_cookie() { # web_cookie: a web sign-in, the session cookie value on stdout
   local started state_cookie location back code state
   started="$(curl -s -D "$work/h" -o /dev/null -H 'cf-connecting-ip: 10.9.9.9' "$url/_/account/login/github")"
-  state_cookie="$(tr -d '\r' <"$work/h" | awk -F'[=;]' 'tolower($1) == "set-cookie: __host-login" { print $2; exit }')"
+  state_cookie="$(tr -d '\r' <"$work/h" | awk -F'[=;]' '!done && tolower($1) == "set-cookie: __host-login" { print $2; done = 1 }')"
   location="$(tr -d '\r' <"$work/h" | awk 'tolower($1) == "location:" { print $2 }')"
   curl -s -D "$work/gh" -o /dev/null "$location"
   back="$(tr -d '\r' <"$work/gh" | awk 'tolower($1) == "location:" { print $2 }')"
@@ -300,7 +300,7 @@ web_cookie() { # web_cookie: a web sign-in, the session cookie value on stdout
   state="$(sed -n 's/.*[?&]state=\([^&]*\).*/\1/p' <<<"$back")"
   curl -s -D "$work/h" -o /dev/null -H 'cf-connecting-ip: 10.9.9.9' -H "cookie: __Host-login=$state_cookie" \
     "$url/_/account/login/github/callback?state=$state&code=$code"
-  tr -d '\r' <"$work/h" | awk -F'[=;]' 'tolower($1) == "set-cookie: __host-session" { print $2; exit }'
+  tr -d '\r' <"$work/h" | awk -F'[=;]' '!done && tolower($1) == "set-cookie: __host-session" { print $2; done = 1 }'
 }
 cookie_call() { # cookie_call <cookie> <method> <path> [curl args…]: status, then body
   local c="$1" m="$2" p="$3"; shift 3

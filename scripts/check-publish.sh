@@ -25,7 +25,7 @@ org=conformance-fixture
 # 1. An empty registry: a root kept offline, a delegate the service signs
 # with, and the publish API at `api` beside the index.
 root="$("$bynk" registry init "$work/reg" --id bynk-fixture --key-out "$work/root.key" | grep -o 'ed25519:[^"]*')"
-public="$("$bynk" registry delegate "$work/reg" --key "$work/root.key" --delegate-out "$work/online.key" 2>&1 | grep -o 'ed25519:[A-Za-z0-9+/=]*' | head -1)"
+public="$("$bynk" registry delegate "$work/reg" --key "$work/root.key" --delegate-out "$work/online.key" 2>&1 | grep -o 'ed25519:[A-Za-z0-9+/=]*' | sed -n 1p)"
 python3 - "$work/reg/config.json" <<'PY'
 import json, sys
 p = sys.argv[1]
@@ -66,7 +66,7 @@ start_dev() {
     sleep 1
   done
   [[ -s "$work/ready.json" ]] || { echo "bynk dev never became ready" >&2; cat "$work/dev.log" >&2; exit 1; }
-  url="$(grep -o 'http://[^"]*' "$work/ready.json" | head -1)"
+  url="$(grep -o 'http://[^"]*' "$work/ready.json" | sed -n 1p)"
 }
 stop_dev() {
   kill "$dev_pid" 2>/dev/null || true
@@ -117,7 +117,7 @@ echo "check-publish: the real client published, yanked, unyanked and resolved $o
 # service refuses to sign rather than publish lines no client accepts.
 stop_dev
 "$bynk" registry init "$work/stray" --id stray --key-out "$work/stray.key" >/dev/null
-stray="$(grep -o 'ed25519:[^"]*' "$work/stray/config.json" | head -1)"
+stray="$(grep -o 'ed25519:[^"]*' "$work/stray/config.json" | sed -n 1p)"
 start_dev "$work/stray.key" "$stray"
 (cd "$pkg" && sed -i 's/^version = "0.1.0"/version = "0.2.0"/' bynk.toml && "$bynk" publish) 2>"$work/stray.err" &&
   fail "a publish signed with a key that isn't a delegate was accepted"

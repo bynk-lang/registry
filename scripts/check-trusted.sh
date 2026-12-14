@@ -48,7 +48,7 @@ oidc="http://127.0.0.1:$(cat "$work/oidc.port")"
 # 2. An empty registry with a delegate and an `api`, and one operator token
 # that can `operate` (and nothing else).
 root="$("$bynk" registry init "$work/reg" --id bynk-fixture --key-out "$work/root.key" | grep -o 'ed25519:[^"]*')"
-public="$("$bynk" registry delegate "$work/reg" --key "$work/root.key" --delegate-out "$work/online.key" 2>&1 | grep -o 'ed25519:[A-Za-z0-9+/=]*' | head -1)"
+public="$("$bynk" registry delegate "$work/reg" --key "$work/root.key" --delegate-out "$work/online.key" 2>&1 | grep -o 'ed25519:[A-Za-z0-9+/=]*' | sed -n 1p)"
 python3 - "$work/reg/config.json" <<'PY'
 import json, sys
 p = sys.argv[1]
@@ -80,7 +80,7 @@ for _ in $(seq 1 120); do
   sleep 1
 done
 [[ -s "$work/ready.json" ]] || fail "bynk dev never became ready"
-url="$(grep -o 'http://[^"]*' "$work/ready.json" | head -1)"
+url="$(grep -o 'http://[^"]*' "$work/ready.json" | sed -n 1p)"
 
 # `call <method> <path> <token|-> [json]`: the status, then the body, on two lines.
 call() {
@@ -128,7 +128,7 @@ echo "check-trusted: trusted publishers registered by repository id"
 # CORS (#29): the web UI's origin may manage trusted publishers from a browser,
 # with credentials; another origin gets no grant.
 ui="https://packages.bynk-lang.dev"
-acao() { curl -s -o /dev/null -D - "$@" | tr -d '\r' | awk 'tolower($0) ~ /^access-control-allow-origin:/ { sub(/^[^:]*: */, ""); print; exit }'; }
+acao() { curl -s -o /dev/null -D - "$@" | tr -d '\r' | awk '!done && tolower($0) ~ /^access-control-allow-origin:/ { sub(/^[^:]*: */, ""); print; done = 1 }'; }
 [[ "$(acao -X OPTIONS -H "origin: $ui" -H 'access-control-request-method: POST' -H 'access-control-request-headers: authorization, content-type' "$url/_/account/orgs/$org/trusted")" == "$ui" ]] ||
   fail "the UI's preflight for trusted publishers isn't granted its origin"
 [[ -z "$(acao -X OPTIONS -H 'origin: https://elsewhere.example' -H 'access-control-request-method: POST' "$url/_/account/orgs/$org/trusted")" ]] ||

@@ -35,14 +35,14 @@ fail() {
 }
 header() { # header <name> <curl args…>: the response header's value
   local name="$1"; shift
-  curl -s -o /dev/null -D - "$@" | tr -d '\r' | awk -v n="$name" 'tolower($0) ~ "^"n":" { sub(/^[^:]*: */, ""); print; exit }'
+  curl -s -o /dev/null -D - "$@" | tr -d '\r' | awk -v n="$name" '!done && tolower($0) ~ "^"n":" { sub(/^[^:]*: */, ""); print; done = 1 }'
 }
 status() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
 
 # 1. An empty registry, a publish token for the organisation, and an operator
 # token that can `operate`.
 root="$("$bynk" registry init "$work/reg" --id bynk-fixture --key-out "$work/root.key" | grep -o 'ed25519:[^"]*')"
-public="$("$bynk" registry delegate "$work/reg" --key "$work/root.key" --delegate-out "$work/online.key" 2>&1 | grep -o 'ed25519:[A-Za-z0-9+/=]*' | head -1)"
+public="$("$bynk" registry delegate "$work/reg" --key "$work/root.key" --delegate-out "$work/online.key" 2>&1 | grep -o 'ed25519:[A-Za-z0-9+/=]*' | sed -n 1p)"
 python3 - "$work/reg/config.json" <<'PY'
 import json, sys
 p = sys.argv[1]
@@ -112,7 +112,7 @@ for _ in $(seq 1 120); do
   sleep 1
 done
 [[ -s "$work/ready.json" ]] || fail "bynk dev never became ready"
-url="$(grep -o 'http://[^"]*' "$work/ready.json" | head -1)"
+url="$(grep -o 'http://[^"]*' "$work/ready.json" | sed -n 1p)"
 tick() { curl -s -o /dev/null "$url/__scheduled?cron=*+*+*+*+*"; }
 document() { curl -s "$url/_/catalogue.json"; }
 field() { python3 -c 'import json,sys; print(json.loads(sys.argv[1])[sys.argv[2]])' "$1" "$2"; }

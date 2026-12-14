@@ -81,7 +81,7 @@ github="http://127.0.0.1:$(cat "$work/fake.port")"
 
 # 2. An empty registry with a delegate and an `api`, and one operator token.
 "$bynk" registry init "$work/reg" --id bynk-fixture --key-out "$work/root.key" >/dev/null
-public="$("$bynk" registry delegate "$work/reg" --key "$work/root.key" --delegate-out "$work/online.key" 2>&1 | grep -o 'ed25519:[A-Za-z0-9+/=]*' | head -1)"
+public="$("$bynk" registry delegate "$work/reg" --key "$work/root.key" --delegate-out "$work/online.key" 2>&1 | grep -o 'ed25519:[A-Za-z0-9+/=]*' | sed -n 1p)"
 python3 - "$work/reg/config.json" <<'PY'
 import json, sys
 p = sys.argv[1]
@@ -131,7 +131,7 @@ serve() {
     sleep 1
   done
   [[ -s "$work/ready.json" ]] || fail "bynk dev never became ready"
-  url="$(grep -o 'http://[^"]*' "$work/ready.json" | head -1)"
+  url="$(grep -o 'http://[^"]*' "$work/ready.json" | sed -n 1p)"
 }
 stop() {
   kill -- "-$dev_pid" 2>/dev/null || true

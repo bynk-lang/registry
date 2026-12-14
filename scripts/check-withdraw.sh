@@ -34,7 +34,7 @@ fail() {
 # 1. An empty registry, a publish token, and three operator tokens: one that
 # can `withdraw`, one that can `operate`, and one that can do neither.
 root="$("$bynk" registry init "$work/reg" --id bynk-fixture --key-out "$work/root.key" | grep -o 'ed25519:[^"]*')"
-public="$("$bynk" registry delegate "$work/reg" --key "$work/root.key" --delegate-out "$work/online.key" 2>&1 | grep -o 'ed25519:[A-Za-z0-9+/=]*' | head -1)"
+public="$("$bynk" registry delegate "$work/reg" --key "$work/root.key" --delegate-out "$work/online.key" 2>&1 | grep -o 'ed25519:[A-Za-z0-9+/=]*' | sed -n 1p)"
 python3 - "$work/reg/config.json" <<'PY'
 import json, sys
 p = sys.argv[1]
@@ -72,7 +72,7 @@ start_dev() {
     sleep 1
   done
   [[ -s "$work/ready.json" ]] || fail "bynk dev never became ready"
-  url="$(grep -o 'http://[^"]*' "$work/ready.json" | head -1)"
+  url="$(grep -o 'http://[^"]*' "$work/ready.json" | sed -n 1p)"
 }
 stop_dev() {
   kill "$dev_pid" 2>/dev/null || true

@@ -483,7 +483,7 @@ if wants seed; then
     elif command -v npx >/dev/null; then WRANGLER="npx -y wrangler@4"
     else die "seeding needs wrangler: install it, put npx on PATH, or set WRANGLER"; fi
   fi
-  [[ "$($WRANGLER --version 2>/dev/null | grep -o '[0-9][0-9.]*' | head -1)" == 4.* ]] ||
+  [[ "$($WRANGLER --version 2>/dev/null | grep -o '[0-9][0-9.]*' | sed -n 1p)" == 4.* ]] ||
     die "\`$WRANGLER\` isn't wrangler 4 (set WRANGLER to one that is)"
   WRANGLER="$WRANGLER" "$here/seed/seed.sh" "$reg" --bucket "$bucket"
   status="$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "$url/config.json?go-live=$RANDOM")" || status=000

@@ -36,7 +36,7 @@ fail() {
 # every organisation here, one that can `operate` (to claim them) and one that
 # can `withdraw`.
 "$bynk" registry init "$work/reg" --id bynk-fixture --key-out "$work/root.key" >/dev/null
-public="$("$bynk" registry delegate "$work/reg" --key "$work/root.key" --delegate-out "$work/online.key" 2>&1 | grep -o 'ed25519:[A-Za-z0-9+/=]*' | head -1)"
+public="$("$bynk" registry delegate "$work/reg" --key "$work/root.key" --delegate-out "$work/online.key" 2>&1 | grep -o 'ed25519:[A-Za-z0-9+/=]*' | sed -n 1p)"
 python3 - "$work/reg/config.json" <<'PY'
 import json, sys
 p = sys.argv[1]
@@ -75,7 +75,7 @@ for _ in $(seq 1 120); do
   sleep 1
 done
 [[ -s "$work/ready.json" ]] || fail "bynk dev never became ready"
-url="$(grep -o 'http://[^"]*' "$work/ready.json" | head -1)"
+url="$(grep -o 'http://[^"]*' "$work/ready.json" | sed -n 1p)"
 
 # 2. Claim `deps` and `app`, and `held` blocked, through the operator restore
 # (no GitHub needed). `ghost` stays unclaimed.
