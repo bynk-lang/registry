@@ -160,6 +160,40 @@ type TakedownList = {
 }
 
 ---
+An operator's bind: the GitHub account an unbound organisation's name is bound
+to, by kind (`user` or `org`) and GitHub's numeric id.
+---
+type OperatorBindRequest = {
+	kind: String,
+	id: Int,
+}
+
+---
+What an operator's bind did: the binding the name has now.
+---
+type OperatorBound = {
+	org: String,
+	github: GitHubRef,
+}
+
+---
+An operator's transfer of a name: the GitHub login of its new owner.
+---
+type OperatorOwnerRequest = {
+	owner: String,
+}
+
+---
+What an operator's transfer did: the new owner and the members that stay, for
+them to review.
+---
+type OperatorTransferred = {
+	org: String,
+	owner: String,
+	review: Review,
+}
+
+---
 What a takedown did.
 ---
 type TakedownOutcome =
@@ -768,6 +802,209 @@ service operator from http {
 								} else {
 									Ok(Acknowledged { ok: true })
 								}
+							}
+						},
+					}
+				}
+			},
+		}
+	}
+
+	---
+	Bind an unbound organisation to a GitHub account on an operator's word (design
+	2026-12-13, D7): needs `operate`, bearer only (a cookie, a person's token or no
+	credential never gets here). The account is asked of GitHub by its id: it must
+	exist, and an organisation must have the App installed, as `bind` for a person
+	requires. The account must not already hold another name, a personal name binds
+	only to its owner's account, and a name is bound once. Spends the registry's
+	shared hour of checks. `404` no such organisation or GitHub account, `409`
+	already bound / `already_bound` / `app_not_installed`, `429 busy`, `502`.
+	Every refusal changes nothing.
+	---
+	@rateLimit(AccountLimit, key: clientIp)
+	on POST("/_/operator/orgs/:org/bind") (
+		org: String,
+		body: OperatorBindRequest,
+		headers: RequestHeaders
+	)
+		-> Effect[HttpResult[OperatorBound]]
+		by v: Visitor
+		given Operators, BindingChecks, CheckLimit, NameBindings, Clock
+	{
+		let who <- Operators.check(headers.bearer(), "operate")
+		match who {
+			Err(d) => operatorDenial[OperatorBound](d),
+			Ok(_) => {
+				let kind: Option[GitHubKind] = match body.kind {
+					"user" => Some(User),
+					"org" => Some(Org),
+					_ => {
+						let none: Option[GitHubKind] = None
+						none
+					},
+				}
+				match kind {
+					None => RawError(
+						BadRequest,
+						problem("bad_request", "`kind` is `user` or `org`"),
+						"application/json"
+					),
+					Some(k) => if !isOrg(org) || body.id < 1 {
+						RawError(
+							BadRequest,
+							problem(
+								"bad_request",
+								"bind a registry name to a GitHub account's numeric id"
+							),
+							"application/json"
+						)
+					} else {
+						let at <- Organisation(org).standing()
+						match at {
+							StandingNoOrg => noSuchOrg[OperatorBound](org),
+							StandingBound(_, _) => alreadyBoundName[OperatorBound](org),
+							_ => {
+								let now <- Clock.now()
+								let allowed <- CheckLimit.allowShared(now.toEpochMillis())
+								if !allowed {
+									githubBusy[OperatorBound]()
+								} else {
+									let described <- BindingChecks.describe(
+										k,
+										body.id,
+										now.toEpochMillis()
+									)
+									match described {
+										DescribedNone => RawError(
+											NotFound,
+											problem(
+												"not_found",
+												"GitHub has no account with that id"
+											),
+											"application/json"
+										),
+										DescribedNoApp => proofRefusal[OperatorBound](
+											org,
+											RefusedNoApp
+										),
+										DescribedOff => proofRefusal[OperatorBound](
+											org,
+											RefusedOff
+										),
+										DescribedFailed(why) => githubUnavailable[OperatorBound](
+											why
+										),
+										DescribedAs(bound) => {
+											let reserved <- NameBindings.reserve(bound.id, org)
+											match reserved {
+												HeldFor(other) => alreadyBound[OperatorBound](
+													other
+												),
+												Reserved => {
+													let done <- Organisation(org).bindByOperator(
+														bound
+													)
+													match done {
+														BoundNow(_) => Ok(OperatorBound {
+															org: org,
+															github: githubRef(bound),
+														}),
+														AlreadyBound => {
+															let _ <- NameBindings.releaseUnlessBound(
+																bound.id,
+																org
+															)
+															alreadyBoundName[OperatorBound](org)
+														},
+														BindMismatch => {
+															let _ <- NameBindings.releaseUnlessBound(
+																bound.id,
+																org
+															)
+															personalNameElsewhere[OperatorBound](
+																org
+															)
+														},
+														BindRefused(why) => {
+															let _ <- NameBindings.releaseUnlessBound(
+																bound.id,
+																org
+															)
+															refusedChange[OperatorBound](why, org)
+														},
+													}
+												},
+											}
+										},
+									}
+								}
+							},
+						}
+					},
+				}
+			},
+		}
+	}
+
+	---
+	Transfer an organisation to another owner (design 2026-12-13, D7): needs
+	`operate`, bearer only. The new owner is a GitHub user, named by login. They
+	become the owner and a member, the tokens the previous owner minted end, and the
+	members stay, for the new owner to review. A bound organisation's trusted
+	publishers whose repository isn't under the bound GitHub account are removed
+	(each repository asked of GitHub by id; if GitHub can't say, nothing changes
+	and the answer is `502`). A personal name goes only to its own GitHub account.
+	No automatic transfer exists: this is the dispute route, and an operator's act.
+	---
+	@rateLimit(AccountLimit, key: clientIp)
+	on POST("/_/operator/orgs/:org/owner") (
+		org: String,
+		body: OperatorOwnerRequest,
+		headers: RequestHeaders
+	)
+		-> Effect[HttpResult[OperatorTransferred]]
+		by v: Visitor
+		given Operators, GitHub, Settling, CheckLimit, Clock
+	{
+		let who <- Operators.check(headers.bearer(), "operate")
+		match who {
+			Err(d) => operatorDenial[OperatorTransferred](d),
+			Ok(_) => if !isOrg(org) {
+				noSuchOrg[OperatorTransferred](org)
+			} else {
+				let at <- Organisation(org).standing()
+				let now <- Clock.now()
+				let allowed <- if at == StandingNoOrg {
+					Effect.pure(true)
+				} else {
+					CheckLimit.allowShared(now.toEpochMillis())
+				}
+				if at == StandingNoOrg {
+					noSuchOrg[OperatorTransferred](org)
+				} else if !allowed {
+					githubBusy[OperatorTransferred]()
+				} else {
+					let found <- GitHub.lookup(body.owner)
+					match found {
+						Err(why) => githubUnavailable[OperatorTransferred](why),
+						Ok(None) => RawError(
+							BadRequest,
+							problem("bad_request", "GitHub has no user `\(body.owner)`"),
+							"application/json"
+						),
+						Ok(Some(user)) => {
+							let moved <- Settling.transfer(org, user)
+							match moved {
+								Err(why) => githubUnavailable[OperatorTransferred](why),
+								Ok(TransferredNow(_, members)) => Ok(OperatorTransferred {
+									org: org,
+									owner: user.login,
+									review: Review { members: members },
+								}),
+								Ok(TransferNoOrg) => noSuchOrg[OperatorTransferred](org),
+								Ok(TransferPersonal) => personalNameElsewhere[OperatorTransferred](
+									org
+								),
 							}
 						},
 					}

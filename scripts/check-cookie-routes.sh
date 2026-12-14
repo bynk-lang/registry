@@ -37,6 +37,11 @@ ALLOWED = {
     ("DELETE", "/_/account/sessions"): {"Web"},
     ("POST", "/_/account/orgs/:org"): {"Web"},
     ("POST", "/_/account/orgs/:org/bind"): {"Web"},
+    # The lifecycle's person route (GitHub claims, S3): a person re-runs the check
+    # of a bound organisation, or adopts a name whose owner has lapsed. Its operator
+    # counterparts, `bind` and `owner` under `/_/operator/orgs/<org>`, are bearer
+    # only and are not here: they sit under the forbidden `/_/operator` prefix.
+    ("POST", "/_/account/orgs/:org/verify"): {"Web"},
     ("PUT", "/_/account/orgs/:org/blocked"): {"Web"},
     ("PUT", "/_/account/orgs/:org/members/:login"): {"Web"},
     ("DELETE", "/_/account/orgs/:org/members/:id"): {"Web"},

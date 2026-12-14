@@ -10,7 +10,8 @@
 # 2026-12-13-github-claims.md, S1) arrive here: the older tree's organisations
 # (claimed, blocked, with members and tokens) read as unbound and still
 # publish, a person's claim of their own login then works, and an export the
-# older tree wrote restores.
+# older tree wrote restores. The lifecycle (S3) then runs on that state: the
+# sweep's cron, `verify`, and an operator's bind of an older organisation.
 #
 # The older tree may predate the `/_/` routes (#49). Each tree is driven on the
 # routes it declares (`$route`: empty before, `/_` after), and when the older
@@ -431,6 +432,28 @@ python3 -c 'import json,sys; g=json.loads(sys.argv[1])["github"]["value"]; asser
 unbound "$(expect 200 GET "$route/account/orgs/$org" "$ann")"
 unset CALL_IP
 echo "check-upgrade: a person's claim of their own login works on the upgraded state, bound; the older organisations stay unbound"
+# 4c. The lifecycle (S3) on the upgraded state. `Organisation` gains `ownerLapsed`
+# and a failure note, and a `BindingSweep` agent is new: the schema lock classes
+# them as additions, so nothing is migrated, and a name the older tree made
+# reads as not lapsed. The sweep's cron runs over the state (an unbound
+# organisation asks GitHub nothing; cy's own login is refreshed by id), `verify`
+# has nothing to do for an unbound name, and an operator binds the older
+# organisation by id, after which its owner verifies it and its token still
+# publishes.
+export CALL_IP=10.7.7.8
+curl -s -o /dev/null "$url/__scheduled?cron=47+*+*+*+*"
+unbound "$(expect 200 GET "$route/account/orgs/$org" "$ann")"
+python3 -c 'import json,sys; g=json.loads(sys.argv[1])["github"]["value"]; assert g["state"] == "current" and g["login"] == "cy", g' "$(expect 200 GET "$route/account/orgs/cy" "$cy")"
+[[ "$(field "$(expect 409 POST "$route/account/orgs/$org/verify" "$ann")" error)" == not_bound ]] ||
+  fail "verify of an organisation the older tree made wasn't not_bound"
+ann_id="$(field "$(expect 200 GET $route/account/me "$ann")" id)"
+[[ "$(field "$(expect 200 POST "$route/operator/orgs/$org/bind" "$operator" "{\"kind\":\"user\",\"id\":$ann_id}")" org)" == "$org" ]] ||
+  fail "an operator couldn't bind the older tree's organisation by id"
+python3 -c 'import json,sys; g=json.loads(sys.argv[1])["github"]["value"]; assert g["id"] == int(sys.argv[2]) and g["state"] == "current", g' "$(expect 200 GET "$route/account/orgs/$org" "$ann")" "$ann_id"
+[[ "$(field "$(expect 200 POST "$route/account/orgs/$org/verify" "$ann")" state)" == current ]] || fail "the owner's verify of an operator-bound organisation wasn't current"
+[[ "$(publishes "$kept")" == 400 ]] || fail "an operator-bound organisation's token no longer publishes"
+unset CALL_IP
+echo "check-upgrade: the sweep runs over the upgraded state, verify finds an older organisation unbound, an operator binds it by id, and its owner verifies it and its token still publishes"
 # An export the older tree wrote restores: onto its own organisation (the very
 # state: a repeat), and under a new name (a new organisation, unbound).
 restore() { # restore <name> <file>: the status of restoring the file as <name>

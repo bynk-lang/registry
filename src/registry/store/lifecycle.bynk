@@ -1,0 +1,575 @@
+// The life of a GitHub binding (design 2026-12-13-github-claims.md, slice S3):
+// the freshness check before management, `verify` and adoption, the daily
+// sweep, and what a lapse ends. Every finding about an organisation is made
+// from GitHub's own `404` or a good answer by id (`BindingChecks`); GitHub being
+// down, or the App being unset, is never a finding and changes nothing.
+context registry.store
+
+---
+How many bound organisations one sweep tick checks: a bound organisation costs
+up to seven GitHub requests, so a tick stays well inside a Worker's subrequest
+limit, and the hour's `GitHubBudget` is spent in tens, not hundreds.
+---
+const SweepBatch: Int = 10
+
+---
+How often a sweep pass starts: a day after the last began.
+---
+const SweepEvery: Duration = 1.day
+
+---
+The one `BindingSweep`.
+---
+const BindingSweepKey: String = "daily"
+
+---
+Where the sweep has got to: a pass in progress (`running`), at which offset of
+the directory, when the last pass began and when it finished (epoch
+milliseconds; none for never). Counts and times only.
+---
+agent BindingSweep {
+	key id: String
+
+	store running: Cell[Bool] = false
+	store offset: Cell[Int] = 0
+	store startedAt: Cell[Option[Int]] = None
+	store finishedAt: Cell[Option[Int]] = None
+
+	---
+	Where this tick starts: the offset of the pass in progress, a new pass's `0`
+	when none is and the last began a day ago (or never), else `None`: nothing is
+	due and nothing changes.
+	---
+	on call begin(now: Int) -> Effect[Option[Int]] {
+		let started = startedAt
+		if running {
+			Some(offset)
+		} else {
+			if started.map((t) => now < t || now - t >= SweepEvery.toMillis()).getOrElse(true) {
+				running := true
+				offset := 0
+				startedAt := Some(now)
+				Some(0)
+			} else {
+				None
+			}
+		}
+	}
+
+	---
+	Move on: to `next`, or, at or past `total`, finish the pass.
+	---
+	on call advance(next: Int, total: Int, now: Int) -> Effect[()] {
+		if next >= total {
+			running := false
+			offset := 0
+			finishedAt := Some(now)
+			Effect.pure(())
+		} else {
+			offset := next
+			Effect.pure(())
+		}
+	}
+
+	on call position() -> Effect[SweepPosition] {
+		SweepPosition {
+			running: running,
+			offset: offset,
+			startedAt: startedAt,
+			finishedAt: finishedAt,
+		}
+	}
+}
+
+type SweepPosition = {
+	running: Bool,
+	offset: Int,
+	startedAt: Option[Int],
+	finishedAt: Option[Int],
+}
+
+---
+What one tick of the sweep did: the organisations looked at, how many GitHub
+answered about (`checked`), how many it couldn't (`failed`: nothing changed for
+them), how many it left for the next tick because the hour's budget was spent,
+and how many tokens it ended. `idle` is a tick with no pass due.
+---
+type Swept = {
+	idle: Bool,
+	examined: Int,
+	checked: Int,
+	failed: Int,
+	deferred: Int,
+	ended: Int,
+}
+
+---
+What one organisation's turn in a tick did.
+---
+type SweepStep =
+	| StepSkipped
+	| StepChecked(ended: Int)
+	| StepFailed
+	| StepDeferred
+
+---
+Whether management may go ahead after the freshness check: it may, or GitHub
+couldn't be asked (`502`), or the person's or the registry's hour of checks is
+spent (`429`).
+---
+type Freshness =
+	| FreshOk
+	| FreshFailed(why: String)
+	| FreshLimited
+	| FreshBusy
+
+---
+What `verify` found, or why it refused (each refusal changes nothing).
+---
+type Verified =
+	| VerifiedAs(state: String, adopted: Bool, review: List[GitHubUser])
+	| VerifyNoOrg
+	| VerifyUnbound
+	| VerifyGone
+	| VerifyNoApp
+	| VerifyNotOwner
+	| VerifyChanged
+	| VerifyDown(why: String)
+	| VerifyOff
+	| VerifyLimited
+	| VerifyBusy
+
+---
+`verify`'s answer: the binding's state, whether the caller adopted the name,
+and, if they did, the members that stay (the lapsed owner added them; who added
+whom isn't stored) for them to review.
+---
+type VerifyAnswer = {
+	state: String,
+	adopted: Bool,
+	review: Review,
+}
+
+type Review = {
+	members: List[GitHubUser],
+}
+
+---
+The trusted publishers an adoption or a transfer weighs against the bound
+account.
+---
+capability TrustedSweep {
+	---
+	The trusted publishers of `org` whose repository is not under the GitHub
+	account `accountId`, each repository asked by its id (`404` counts as gone); an
+	error when GitHub couldn't say for any one, so nothing is removed on a guess.
+	---
+	fn outsiders(org: String, accountId: Int) -> Effect[Result[List[TrustedPublisher], String]]
+	---
+	Remove trusted publishers: un-indexed by repository, then dropped from the
+	organisation. Idempotent.
+	---
+	fn drop(org: String, gone: List[TrustedPublisher]) -> Effect[()]
+}
+
+provides TrustedSweep = AgentTrustedSweep given GitHub {
+	fn outsiders(org: String, accountId: Int) -> Effect[Result[List[TrustedPublisher], String]] {
+		let listed <- Organisation(org).trustedPublishers()
+		let judged <- listed.traverseAll((p) => outsider(p, accountId))
+		let failure = judged.filterMap((r) => match r {
+			Err(why) => Some(why),
+			Ok(_) => {
+				let none: Option[String] = None
+				none
+			},
+		}).first()
+		match failure {
+			Some(why) => Effect.pure(Err(why)),
+			None => Effect.pure(Ok(judged.filterMap((r) => match r {
+				Ok(p) => p,
+				Err(_) => {
+					let none: Option[TrustedPublisher] = None
+					none
+				},
+			}))),
+		}
+	}
+
+	fn drop(org: String, gone: List[TrustedPublisher]) -> Effect[()] {
+		let _ <- gone.traverse((p) => {
+			let _ <- TrustedRepository(p.repositoryId).remove(p.id)
+			Organisation(org).forgetTrusted(p.id)
+		})
+		Effect.pure(())
+	}
+}
+
+---
+What a finding does to an organisation, and what a lapse ends: the parts of the
+lifecycle that write to it.
+---
+capability Settling {
+	---
+	Record what a check settled (a finding, never a failure) and end the tokens
+	the finding says must end. Returns how many tokens it ended.
+	---
+	fn settle(org: String, checkedOwner: Int, found: BindingCheck, now: Int) -> Effect[Int]
+	---
+	Adopt the name for `adopter`, a current owner of the bound account (the caller
+	has proved it), from the lapsed owner `checkedOwner`; `found` is the check that
+	proved both. Every trusted publisher's repository is asked of GitHub by id
+	first, so if GitHub can't say, nothing at all has changed. Then the binding
+	records the lapse, trusted publishers outside the bound account are removed,
+	the adopter is indexed and made owner, and the previous owner's grants are
+	revoked. An interruption is finished by repeating `verify`: the removals are
+	idempotent and the owner stays lapsed until the adoption lands.
+	---
+	fn adopt(
+		org: String,
+		b: Binding,
+		checkedOwner: Int,
+		adopter: GitHubUser,
+		found: BindingCheck,
+		now: Int
+	) -> Effect[Verified]
+	---
+	The state `verify` answers with: the binding as the view shows it now.
+	---
+	fn state(org: String, adopted: Bool, review: List[GitHubUser]) -> Effect[Verified]
+	---
+	Transfer the name to `to` on an operator's word (design D7): trusted publishers
+	outside the bound account removed, as for an adoption, then the new owner
+	indexed and made owner and the previous owner's tokens ended. `Err` when GitHub
+	couldn't say about a publisher's repository (nothing changed), or the name
+	can't go to `to` (a personal name goes only to its own account).
+	---
+	fn transfer(org: String, to: GitHubUser) -> Effect[Result[Transferred, String]]
+}
+
+provides Settling = AgentSettling given TrustedSweep {
+	fn settle(org: String, checkedOwner: Int, found: BindingCheck, now: Int) -> Effect[Int] {
+		match found {
+			BindingCurrent(login, installation, ownerIsAdmin, _) => {
+				let _ <- Organisation(org).recordCurrent(
+					checkedOwner,
+					login,
+					installation,
+					ownerIsAdmin,
+					now
+				)
+				let ended <- Organisation(org).endLapsedTokens(now)
+				let _ <- ended.traverse((id) => PublishToken(id).revoke())
+				Effect.pure(ended.length())
+			},
+			BindingAppMissing(login) => {
+				let _ <- Organisation(org).recordAppMissing(login, now)
+				let ended <- Organisation(org).endLapsedTokens(now)
+				let _ <- ended.traverse((id) => PublishToken(id).revoke())
+				Effect.pure(ended.length())
+			},
+			BindingAccountGone => {
+				let _ <- Organisation(org).recordGone(now)
+				Effect.pure(0)
+			},
+			BindingOff => Effect.pure(0),
+			BindingFailed(_) => Effect.pure(0),
+		}
+	}
+
+	fn adopt(
+		org: String,
+		b: Binding,
+		checkedOwner: Int,
+		adopter: GitHubUser,
+		found: BindingCheck,
+		now: Int
+	) -> Effect[Verified] {
+		let outs <- TrustedSweep.outsiders(org, b.id)
+		match outs {
+			Err(why) => Effect.pure(VerifyDown(why)),
+			Ok(gone) => {
+				let _ <- match found {
+					BindingCurrent(login, installation, _, _) => Organisation(org).recordCurrent(
+						checkedOwner,
+						login,
+						installation,
+						false,
+						now
+					),
+					_ => Effect.pure(()),
+				}
+				let _ <- TrustedSweep.drop(org, gone)
+				let _ <- Memberships(adopter.id).add(org)
+				let adopted <- Organisation(org).adopt(adopter, checkedOwner)
+				match adopted {
+					NotAdoptable => Effect.pure(VerifyChanged),
+					AdoptedNow(ended, members) => {
+						let _ <- ended.traverse((id) => PublishToken(id).revoke())
+						let b <- Organisation(org).binding()
+						let lapsed <- Organisation(org).lapsed()
+						Effect.pure(VerifiedAs(stateName(b, lapsed), true, members))
+					},
+				}
+			},
+		}
+	}
+
+	fn state(org: String, adopted: Bool, review: List[GitHubUser]) -> Effect[Verified] {
+		let b <- Organisation(org).binding()
+		let lapsed <- Organisation(org).lapsed()
+		Effect.pure(VerifiedAs(stateName(b, lapsed), adopted, review))
+	}
+
+	fn transfer(org: String, to: GitHubUser) -> Effect[Result[Transferred, String]] {
+		let at <- Organisation(org).binding()
+		let outs <- match at {
+			Some(b) => TrustedSweep.outsiders(org, b.id),
+			None => {
+				let unchecked: Result[List[TrustedPublisher], String] = Ok([])
+				Effect.pure(unchecked)
+			},
+		}
+		match outs {
+			Err(why) => Effect.pure(Err(why)),
+			Ok(gone) => {
+				let _ <- TrustedSweep.drop(org, gone)
+				let _ <- Memberships(to.id).add(org)
+				let moved <- Organisation(org).transfer(to)
+				match moved {
+					TransferredNow(ended, members) => {
+						let _ <- ended.traverse((id) => PublishToken(id).revoke())
+						Effect.pure(Ok(moved))
+					},
+					other => Effect.pure(Ok(other)),
+				}
+			},
+		}
+	}
+}
+
+---
+Whether the trusted publisher `p` has to go: `Ok(Some(p))` when its repository
+isn't under `accountId` (or is gone), `Ok(None)` when it is, an error when GitHub
+couldn't say.
+---
+fn outsider(p: TrustedPublisher, accountId: Int)
+	-> Effect[Result[Option[TrustedPublisher], String]]
+	given GitHub
+{
+	let owner <- GitHub.repositoryOwner(p.repositoryId)
+	let verdict: Result[Option[TrustedPublisher], String] = match owner {
+		Err(why) => Err(why),
+		Ok(o) => if o == Some(accountId) {
+			let none: Option[TrustedPublisher] = None
+			Ok(none)
+		} else {
+			Ok(Some(p))
+		},
+	}
+	Effect.pure(verdict)
+}
+
+---
+The binding's state as the view names it, or `unbound`.
+---
+fn stateName(b: Option[Binding], lapsed: Bool) -> String {
+	match b {
+		Some(x) => githubView(x, lapsed).state,
+		None => "unbound",
+	}
+}
+
+---
+The lifecycle of a binding.
+---
+capability Lifecycle {
+	---
+	The lazy freshness check before a management action (design D9): for a person
+	who may act on a bound organisation whose verification is older than a day, ask
+	GitHub again, by id, and record what it says (a rename, the App missing, an
+	owner who lapsed, an account gone, and the tokens that ends). An operator, an
+	unbound organisation, a deleted account and a fresh binding ask nothing. A
+	check GitHub couldn't answer changes nothing but that it isn't repeated for five
+	minutes; an App that isn't set up is not a finding either, and management goes
+	on as if unbound. Publishing and reading never call this.
+	---
+	fn fresh(org: String, who: Principal, now: Int) -> Effect[Freshness]
+	---
+	`POST /_/account/orgs/<org>/verify` (design D9): the registry's owner, or any
+	current owner of the bound GitHub account, re-runs the check. It refreshes the
+	login and the verification, and a reinstalled App is installed again; and, when
+	the registry's owner has lapsed and the caller is a current owner, it **adopts**
+	the name: the caller becomes its owner, the tokens the lapsed owner minted end,
+	and every trusted publisher whose repository isn't under the bound account is
+	removed (checked by the repository owner's id). Members stay.
+	---
+	fn verify(org: String, who: GitHubUser, now: Int) -> Effect[Verified]
+	---
+	One tick of the daily sweep: a bounded batch of bound organisations, each
+	re-checked as the lazy check does and spending the shared hourly budget.
+	---
+	fn sweep(now: Int) -> Effect[Swept]
+}
+
+provides Lifecycle = BindingLifecycle given Settling, BindingChecks, CheckLimit {
+	fn fresh(org: String, who: Principal, now: Int) -> Effect[Freshness] {
+		let due <- Organisation(org).checkDue(now, who)
+		match due {
+			DueNone => Effect.pure(FreshOk),
+			DueFresh => Effect.pure(FreshOk),
+			DueBackoff => Effect.pure(FreshFailed(
+				"GitHub couldn't be asked a moment ago; try again in a few minutes"
+			)),
+			DueNow(b, owner) => {
+				let allowed <- match who {
+					Person(u) => CheckLimit.allow(u.id, now),
+					Operator => Effect.pure(CheckAllowed),
+				}
+				match allowed {
+					PersonLimited => Effect.pure(FreshLimited),
+					BudgetSpent => Effect.pure(FreshBusy),
+					CheckAllowed => {
+						let found <- BindingChecks.check(b, owner, None)
+						match found {
+							BindingOff => Effect.pure(FreshOk),
+							BindingFailed(why) => {
+								let _ <- Organisation(org).noteFailure(now)
+								Effect.pure(FreshFailed(why))
+							},
+							settled => {
+								let _ <- Settling.settle(org, owner.id, settled, now)
+								Effect.pure(FreshOk)
+							},
+						}
+					},
+				}
+			},
+		}
+	}
+
+	fn verify(org: String, who: GitHubUser, now: Int) -> Effect[Verified] {
+		let at <- Organisation(org).standing()
+		match at {
+			StandingNoOrg => Effect.pure(VerifyNoOrg),
+			StandingUnbound => Effect.pure(VerifyUnbound),
+			StandingGone => Effect.pure(VerifyGone),
+			StandingBound(b, owner) => {
+				let allowed <- CheckLimit.allow(who.id, now)
+				match allowed {
+					PersonLimited => Effect.pure(VerifyLimited),
+					BudgetSpent => Effect.pure(VerifyBusy),
+					CheckAllowed => {
+						let found <- BindingChecks.check(b, owner, Some(who))
+						let isOwner = who.id == owner.id
+						match found {
+							BindingOff => Effect.pure(VerifyOff),
+							BindingFailed(why) => Effect.pure(VerifyDown(why)),
+							BindingAccountGone => if isOwner {
+								let _ <- Settling.settle(org, owner.id, found, now)
+								Effect.pure(VerifyGone)
+							} else {
+								Effect.pure(VerifyNotOwner)
+							},
+							BindingAppMissing(_) => if isOwner {
+								let _ <- Settling.settle(org, owner.id, found, now)
+								Effect.pure(VerifyNoApp)
+							} else {
+								Effect.pure(VerifyNotOwner)
+							},
+							BindingCurrent(_, _, ownerIsAdmin, candidateIsAdmin) => {
+								let authorised = if isOwner {
+									ownerIsAdmin
+								} else {
+									candidateIsAdmin
+								}
+								if !authorised {
+									Effect.pure(VerifyNotOwner)
+								} else {
+									if isOwner || ownerIsAdmin {
+										let _ <- Settling.settle(org, owner.id, found, now)
+										Settling.state(org, false, [])
+									} else {
+										Settling.adopt(org, b, owner.id, who, found, now)
+									}
+								}
+							},
+						}
+					},
+				}
+			},
+		}
+	}
+
+	fn sweep(now: Int) -> Effect[Swept] {
+		let at <- BindingSweep(BindingSweepKey).begin(now)
+		match at {
+			None => Effect.pure(Swept {
+				idle: true,
+				examined: 0,
+				checked: 0,
+				failed: 0,
+				deferred: 0,
+				ended: 0,
+			}),
+			Some(offset) => {
+				let names <- Directory(DirectoryKey).list()
+				let batch = names.skip(offset).take(SweepBatch)
+				let steps <- batch.traverse((n) => {
+					let standing <- Organisation(n).standing()
+					match standing {
+						StandingBound(b, owner) => {
+							let allowed <- CheckLimit.allowShared(now)
+							if !allowed {
+								Effect.pure(StepDeferred)
+							} else {
+								let found <- BindingChecks.check(b, owner, None)
+								match found {
+									BindingOff => Effect.pure(StepFailed),
+									BindingFailed(_) => Effect.pure(StepFailed),
+									settled => {
+										let ended <- Settling.settle(n, owner.id, settled, now)
+										Effect.pure(StepChecked(ended))
+									},
+								}
+							}
+						},
+						_ => Effect.pure(StepSkipped),
+					}
+				})
+				let deferred = steps.filter((s) => s == StepDeferred).length()
+				let consumed = batch.length() - deferred
+				let _ <- if consumed > 0 || batch.length() == 0 {
+					BindingSweep(BindingSweepKey).advance(offset + consumed, names.length(), now)
+				} else {
+					Effect.pure(())
+				}
+				Effect.pure(Swept {
+					idle: false,
+					examined: batch.length(),
+					checked: steps.filter((s) => match s {
+						StepChecked(_) => true,
+						_ => false,
+					}).length(),
+					failed: steps.filter((s) => s == StepFailed).length(),
+					deferred: deferred,
+					ended: steps.fold(0, (n, s) => match s {
+						StepChecked(e) => n + e,
+						_ => n,
+					}),
+				})
+			},
+		}
+	}
+}
+
+---
+The daily sweep of bound organisations, a bounded batch an hour (`SweepBatch`),
+a pass starting a day after the last began. A tick spends only the shared
+hourly budget of GitHub checks, so it needs no limiter of its own.
+---
+service sweepTick from cron {
+	on schedule("47 * * * *") (at: Instant) -> Effect[Result[(), String]] given Lifecycle {
+		let _ <- Lifecycle.sweep(at.toEpochMillis())
+		Ok(())
+	}
+}
