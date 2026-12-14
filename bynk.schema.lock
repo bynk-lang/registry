@@ -216,6 +216,34 @@ type = "Option"
 path = "name?"
 type = "String"
 
+[agents."registry.store.GitHubChecks"]
+version = 1
+floor = 1
+
+[[agents."registry.store.GitHubChecks".shapes]]
+version = 1
+additive = false
+
+[[agents."registry.store.GitHubChecks".shapes.fields]]
+name = "used"
+kind = "Cell"
+type = "Int"
+refinement = "Int"
+
+[[agents."registry.store.GitHubChecks".shapes.fields.paths]]
+path = "used"
+type = "Int"
+
+[[agents."registry.store.GitHubChecks".shapes.fields]]
+name = "windowStart"
+kind = "Cell"
+type = "Int"
+refinement = "Int"
+
+[[agents."registry.store.GitHubChecks".shapes.fields.paths]]
+path = "windowStart"
+type = "Int"
+
 [agents."registry.store.Memberships"]
 version = 1
 floor = 1

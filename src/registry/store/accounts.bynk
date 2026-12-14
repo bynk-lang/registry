@@ -481,26 +481,32 @@ service account from http {
 	}
 
 	---
-	Claim an organisation (design 2026-12-13, D3 and D4). A person claims only
-	the name of their own GitHub login, and the claim is bound to their GitHub
-	account by its id: the login is fetched by id now (the session's may have
-	been renamed since), lower-cased, and must equal the route's name. Any
-	other name by a person is `403 claims_closed` for now (organisation claims
-	come with the GitHub App), and `block` needs the same proof as a claim.
-	Refusals made before GitHub is asked, so only a plausible claim of a free
-	name costs a request: `400 unmappable` (no login maps to the name), `403
-	reserved`, `409 taken`. After it: `403 claims_closed` (not their login), `409 already_bound` (the account holds another
-	name), `409 github_changed`, and `502 github` when GitHub can't be asked.
-	Every refusal changes nothing. An operator names the GitHub `owner`, who
-	becomes its owner, unbound and proving nothing about GitHub; a reserved
-	name is claimable by an operator only.
+	Claim an organisation (design 2026-12-13, D2 to D4). A person claims the name
+	of their own GitHub login, or of an organisation they own, and the claim is
+	bound to that GitHub account by its id. The login is fetched by id now (the
+	session's may have been renamed since), and an organisation is proved through
+	the GitHub App: it is installed, not suspended, and the person is an active
+	owner of it (`admin`, `active`; a member, a billing manager and a pending
+	invitation are refused), every answer's id matching the ones asked about.
+	`block` needs the same proof as a claim. Refusals made before GitHub is
+	asked, so only a plausible claim of a free name costs a request: `400
+	unmappable` (no login maps to the name), `403 reserved`, `409 taken`, `403
+	forbidden` (naming an owner is an operator's), `429 rate_limited` and `429
+	busy` (the hour's checks are spent). After it: `403 not_owner`, `409
+	app_not_installed` (also a suspended installation), `409 already_bound` (the
+	account holds another name), `409 github_changed`, `502 github` when GitHub
+	can't be asked or wouldn't say, and `503 github_app_unavailable` when the
+	App's id or key isn't usable (a claim of one's own login needs no App). Every
+	refusal changes nothing. An operator names the GitHub `owner`, who becomes
+	its owner, unbound and proving nothing about GitHub; a reserved name is
+	claimable by an operator only.
 	---
 	@rateLimit(AccountLimit, key: clientIp)
 	@cache(noStore: true)
 	on POST("/_/account/orgs/:org") (org: String, body: ClaimRequest, headers: RequestHeaders)
 		-> Effect[HttpResult[ClaimAnswer]]
 		by who: Web | Visitor
-		given Accounts, Claimants, GitHub, NameBindings, Clock, CatalogueSync
+		given Accounts, Claimants, Proofs, CheckLimit, NameBindings, Clock, CatalogueSync
 	{
 		let web: Option[Int] = match who {
 			Web(w) => Int.parse(w),
@@ -511,7 +517,7 @@ service account from http {
 			None => signInFirst[ClaimAnswer](),
 			Some(Person(u)) => if body.owner != None {
 				// Naming an owner is an operator's act.
-				RawError(Forbidden, claimsClosed(org), "application/json")
+				RawError(Forbidden, operatorsOnly(), "application/json")
 			} else if nameForLogin(org) != Some(org) {
 				// No login maps to this name, whoever asks: nothing to ask GitHub.
 				RawError(
@@ -535,89 +541,83 @@ service account from http {
 				if held {
 					takenRefusal[ClaimAnswer](org)
 				} else {
-					let current <- GitHub.userById(u.id)
-					match current {
-						Err(why) => githubUnavailable[ClaimAnswer](why),
-						Ok(None) => RawError(
-							Conflict,
-							problem(
-								"github_changed",
-								"GitHub has no account with your id any more; sign in again"
-							),
-							"application/json"
-						),
-						Ok(Some(me)) => if org != me.login.toLower() {
-							RawError(Forbidden, claimsClosed(org), "application/json")
-						} else {
-							let reserved <- NameBindings.reserve(me.id, org)
-							match reserved {
-								HeldFor(other) => RawError(
-									Conflict,
-									problem(
-										"already_bound",
-										"your GitHub account already holds `\(other)`; one account holds one name"
-									),
-									"application/json"
-								),
-								Reserved => {
-									let now <- Clock.now()
-									let bound = Binding {
-										kind: User,
-										id: me.id,
-										login: me.login,
-										installationId: None,
-										verifiedAt: now.toEpochMillis(),
-										app: Installed,
-										account: Present,
-										appMissingSince: None,
-									}
-									// Indexed before the claim, so a failure between the two
-									// leaves an extra entry (filtered at read), never a
-									// missing one.
-									let _ <- Memberships(me.id).add(org)
-									let claimed <- Organisation(org).claim(
-										me,
-										body.block,
-										Some(bound)
-									)
-									match claimed {
-										ClaimedNow => {
-											let _ <- Directory(DirectoryKey).add(org)
-											// A claim that blocks hides any packages already under the
-											// name from the catalogue's document.
-											let _ <- if body.block {
-												CatalogueSync.organisationChanged(org, true, true)
-											} else {
-												Effect.pure(())
-											}
-											Created(ClaimAnswer {
-												org: org,
-												owner: me.login,
-												blocked: body.block,
-												github: Some(githubRef(bound)),
-											})
-										},
-										AlreadyYours(heldBlock) => {
-											// Repeating an interrupted claim finishes it; an
-											// operator's unbound claim for the same person
-											// isn't bound by this, and gives the reservation back.
-											let _ <- NameBindings.releaseUnlessBound(me.id, org)
-											let stillBound <- Organisation(org).boundTo(me.id)
-											let _ <- Directory(DirectoryKey).add(org)
-											Ok(ClaimAnswer {
-												org: org,
-												owner: me.login,
-												blocked: heldBlock,
-												github: if stillBound {
-													Some(githubRef(bound))
-												} else {
-													None
+					let at <- Clock.now()
+					let allowed <- CheckLimit.allow(u.id, at.toEpochMillis())
+					match allowed {
+						PersonLimited => checkLimited[ClaimAnswer](),
+						BudgetSpent => githubBusy[ClaimAnswer](),
+						CheckAllowed => {
+							let proved <- Proofs.prove(org, u)
+							match proved {
+								ProofRefused(why) => proofRefusal[ClaimAnswer](org, why),
+								Proved(me, bound) => {
+									let reserved <- NameBindings.reserve(bound.id, org)
+									match reserved {
+										HeldFor(other) => alreadyBound[ClaimAnswer](other),
+										Reserved => {
+											// Indexed before the claim, so a failure between the two
+											// leaves an extra entry (filtered at read), never a
+											// missing one.
+											let _ <- Memberships(me.id).add(org)
+											let claimed <- Organisation(org).claim(
+												me,
+												body.block,
+												Some(bound)
+											)
+											match claimed {
+												ClaimedNow => {
+													let _ <- Directory(DirectoryKey).add(org)
+													// A claim that blocks hides any packages already under the
+													// name from the catalogue's document.
+													let _ <- if body.block {
+														CatalogueSync.organisationChanged(
+															org,
+															true,
+															true
+														)
+													} else {
+														Effect.pure(())
+													}
+													Created(ClaimAnswer {
+														org: org,
+														owner: me.login,
+														blocked: body.block,
+														github: Some(githubRef(bound)),
+													})
 												},
-											})
-										},
-										Taken => {
-											let _ <- NameBindings.releaseUnlessBound(me.id, org)
-											takenRefusal[ClaimAnswer](org)
+												AlreadyYours(heldBlock) => {
+													// Repeating an interrupted claim finishes it; an
+													// operator's unbound claim for the same person
+													// isn't bound by this, and gives the reservation back.
+													let _ <- NameBindings.releaseUnlessBound(
+														bound.id,
+														org
+													)
+													let stillBound <- Organisation(org).boundTo(
+														bound.id
+													)
+													let _ <- Directory(DirectoryKey).add(org)
+													Ok(ClaimAnswer {
+														org: org,
+														owner: me.login,
+														blocked: heldBlock,
+														github: if stillBound {
+															Some(githubRef(bound))
+														} else {
+															None
+														},
+													})
+												},
+												Taken => {
+													// Two owners of one organisation claiming at once: the
+													// loser must not delete the winner's reservation.
+													let _ <- NameBindings.releaseUnlessBound(
+														bound.id,
+														org
+													)
+													takenRefusal[ClaimAnswer](org)
+												},
+											}
 										},
 									}
 								},
@@ -678,6 +678,97 @@ service account from http {
 							Taken => takenRefusal[ClaimAnswer](org),
 						}
 					},
+				}
+			},
+		}
+	}
+
+	---
+	Bind an unbound organisation to its GitHub account (design 2026-12-13, D7):
+	how a name claimed before claims were bound, or by an operator, gets the
+	protection of a binding. Its registry owner, signed in as themselves, proves
+	control by the same proof as a claim (their own login's name, or an
+	organisation they own through the App), and the proven account must map to
+	this very name. One way: `409 already_bound` for a bound organisation, or an
+	account that already holds another name. Answers as a claim does, plus `403
+	forbidden` for anyone but the registry's owner, `403 reserved` (an operator
+	binds a reserved name) and `404` for a name that isn't theirs to see. Every
+	refusal changes nothing.
+	---
+	@rateLimit(AccountLimit, key: clientIp)
+	@cache(noStore: true)
+	on POST("/_/account/orgs/:org/bind") (org: String, headers: RequestHeaders)
+		-> Effect[HttpResult[ClaimAnswer]]
+		by who: Web | Visitor
+		given Accounts, Proofs, CheckLimit, NameBindings, Clock
+	{
+		let web: Option[Int] = match who {
+			Web(w) => Int.parse(w),
+			Visitor => None,
+		}
+		let caller <- Accounts.principalOrWeb(headers.bearer(), web)
+		match caller {
+			None => signInFirst[ClaimAnswer](),
+			Some(Operator) => RawError(Forbidden, operatorsBindElsewhere(), "application/json"),
+			Some(Person(u)) => {
+				let allowedToBind <- Organisation(org).mayManage(Person(u))
+				if allowedToBind != Done {
+					refusedChange[ClaimAnswer](allowedToBind, org)
+				} else if isReserved(org) {
+					RawError(
+						Forbidden,
+						problem("reserved", "`\(org)` is reserved; ask the registry's operators"),
+						"application/json"
+					)
+				} else {
+					let already <- Organisation(org).isBound()
+					if already {
+						alreadyBoundName[ClaimAnswer](org)
+					} else {
+						let at <- Clock.now()
+						let allowed <- CheckLimit.allow(u.id, at.toEpochMillis())
+						match allowed {
+							PersonLimited => checkLimited[ClaimAnswer](),
+							BudgetSpent => githubBusy[ClaimAnswer](),
+							CheckAllowed => {
+								let proved <- Proofs.prove(org, u)
+								match proved {
+									ProofRefused(why) => proofRefusal[ClaimAnswer](org, why),
+									Proved(me, bound) => {
+										let reserved <- NameBindings.reserve(bound.id, org)
+										match reserved {
+											HeldFor(other) => alreadyBound[ClaimAnswer](other),
+											Reserved => {
+												let bound_ <- Organisation(org).bindTo(me, bound)
+												match bound_ {
+													BoundNow(blocked) => Ok(ClaimAnswer {
+														org: org,
+														owner: me.login,
+														blocked: blocked,
+														github: Some(githubRef(bound)),
+													}),
+													AlreadyBound => {
+														let _ <- NameBindings.releaseUnlessBound(
+															bound.id,
+															org
+														)
+														alreadyBoundName[ClaimAnswer](org)
+													},
+													BindRefused(why) => {
+														let _ <- NameBindings.releaseUnlessBound(
+															bound.id,
+															org
+														)
+														refusedChange[ClaimAnswer](why, org)
+													},
+												}
+											},
+										}
+									},
+								}
+							},
+						}
+					}
 				}
 			},
 		}

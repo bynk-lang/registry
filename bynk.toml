@@ -25,6 +25,10 @@ workers_dev = false
 [env.production.vars]
 APP_ORIGINS = ["https://packages.bynk-lang.dev"]
 APP_HOME = "https://packages.bynk-lang.dev"
+# The GitHub App's URL name (README, "The GitHub App"): where a refusal sends an
+# owner to install it. Set it once the App exists; unset, the refusal says to find
+# the App by its name.
+# GITHUB_APP_SLUG = "…"
 
 # Staging also trusts local development servers. With credentials, any page a
 # staging user serves on those ports can call the staging account APIs as
@@ -32,3 +36,4 @@ APP_HOME = "https://packages.bynk-lang.dev"
 [env.staging.vars]
 APP_ORIGINS = ["https://packages-staging.bynk-lang.dev", "http://localhost:5173", "http://localhost:8787"]
 APP_HOME = "https://packages-staging.bynk-lang.dev"
+# GITHUB_APP_SLUG = "…"

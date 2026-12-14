@@ -33,7 +33,7 @@
 # It never commits, tags, releases or dispatches: the summary at the end says
 # what to do next.
 #
-# Needs: bash, curl, python3, node/npx, gh (signed in). Runs on macOS (the
+# Needs: bash, curl, python3, openssl, node/npx, gh (signed in). Runs on macOS (the
 # system bash 3.2 included) and Linux.
 set -euo pipefail
 umask 077
@@ -313,6 +313,43 @@ github_client_secret() {
     secret_file github-client-secret "The client secret of $env_name's GitHub OAuth app, for web sign-in (empty to skip for now)" 1
   fi
 }
+# The GitHub App's id and private key, for organisation claims (design
+# 2026-12-13-github-claims.md, S2): asked for once, with a terminal. GitHub hands
+# the key out as a PKCS#1 PEM; the Worker takes a base64 PKCS#8 document in DER
+# form, so it is converted here (`openssl pkcs8 -topk8 -nocrypt -outform DER`) and
+# kept converted, never converted by hand. Without both (no terminal, or an empty
+# answer) neither is set, and the registry answers 503 github_app_unavailable to
+# organisation claims until they are; a person's claim of their own login's name
+# needs no App.
+github_app_id() {
+  if [[ -s "$state/github-app-id" || -t 0 ]]; then
+    secret_file github-app-id "The App id of $env_name's GitHub App, for organisation claims (empty to skip for now)" 1
+  fi
+}
+github_app_key() { # the key, converted, as one line of base64; empty without one
+  local file="$state/github-app-key.b64" pem
+  if [[ ! -s "$file" ]]; then
+    [[ -t 0 ]] || return 0
+    read -r -p "   ?   The App's private key file, the .pem GitHub gave you (empty to skip for now): " pem
+    [[ -n "$pem" ]] || return 0
+    [[ -f "$pem" ]] || die "no file $pem"
+    openssl pkey -in "$pem" -noout 2>/dev/null || die "$pem isn't a private key openssl reads"
+    openssl pkcs8 -topk8 -nocrypt -in "$pem" -outform DER 2>/dev/null | base64 | tr -d '\n' >"$file.tmp" ||
+      { rm -f "$file.tmp"; die "couldn't convert $pem to PKCS#8"; }
+    [[ -s "$file.tmp" ]] || { rm -f "$file.tmp"; die "converting $pem to PKCS#8 gave nothing"; }
+    mv "$file.tmp" "$file"
+  fi
+  tr -d '\r\n' <"$file"
+}
+github_app_settings() { # sets app_id and app_key, both or neither
+  app_id="$(github_app_id)"
+  app_key="$(github_app_key)"
+  [[ -n "$app_id" && -n "$app_key" ]] || {
+    [[ -z "$app_id" && -z "$app_key" ]] || die "the GitHub App's id and private key go together: $state has only one (remove it to be asked again)"
+    app_id=""
+    app_key=""
+  }
+}
 tokens_json="$state/registry-tokens.json"
 if wants tokens || [[ ! -f "$tokens_json" ]]; then
   say "Tokens"
@@ -382,12 +419,13 @@ deploy_secrets="$work/deploy-secrets.env"
 write_deploy_secrets() {
   # Asked for and checked first: anything printed inside the block below would
   # land in the file.
-  local api_token client_secret web_key login_key
+  local api_token client_secret web_key login_key app_id app_key
   api_token="$(secret_file github-api-token "A GitHub token for user and repository lookups (classic with no scopes, or fine-grained owned by ${repository%%/*})" 0)"
   check_github_token "$api_token"
   client_secret="$(github_client_secret)"
   web_key="$(session_key web-session-key)"
   login_key="$(session_key login-state-key)"
+  github_app_settings
   {
     printf 'REGISTRY_SIGNING_KEY=%s\n' "$(b64 "$delegate_key")"
     printf 'REGISTRY_SIGNING_PUBLIC=%s\n' "$delegate_public"
@@ -401,6 +439,7 @@ write_deploy_secrets() {
     printf 'WEB_SESSION_KEY=%s\n' "$web_key"
     printf 'LOGIN_STATE_KEY=%s\n' "$login_key"
     [[ -z "$client_secret" ]] || printf 'GITHUB_CLIENT_SECRET=%s\n' "$client_secret"
+    [[ -z "$app_id" ]] || printf 'GITHUB_APP_ID=%s\nGITHUB_APP_PRIVATE_KEY=%s\n' "$app_id" "$app_key"
   } >"$deploy_secrets"
   # Every line a `NAME=value`, as `bynk deploy` reads it.
   ! grep -vqE '^[A-Z_]+=.' "$deploy_secrets" || die "the deploy's secrets file has a line that isn't NAME=value (a bug in this script)"
@@ -558,6 +597,12 @@ if wants github; then
   client_secret="$(github_client_secret)"
   if [[ -n "$client_secret" ]]; then
     put_secret REGISTRY_GITHUB_CLIENT_SECRET "$client_secret"; want_secrets="$want_secrets REGISTRY_GITHUB_CLIENT_SECRET"
+  fi
+  github_app_settings
+  if [[ -n "$app_id" ]]; then
+    put_secret REGISTRY_GITHUB_APP_ID "$app_id"
+    put_secret REGISTRY_GITHUB_APP_PRIVATE_KEY "$app_key"
+    want_secrets="$want_secrets REGISTRY_GITHUB_APP_ID REGISTRY_GITHUB_APP_PRIVATE_KEY"
   fi
   api_token="$(secret_file github-api-token "A GitHub token for user and repository lookups (classic with no scopes, or fine-grained owned by ${repository%%/*})" 0)"
   if [[ -n "$api_token" ]]; then

@@ -37,8 +37,13 @@ field() {
   python3 -c 'import json,sys; print(json.loads(sys.argv[1])[sys.argv[2]])' "$1" "$2"
 }
 
-# 1. A fake GitHub on a free port.
-python3 "$here/scripts/fake-github.py" "$work/fake.port" &
+# 1. A fake GitHub on a free port, with a GitHub App: a key made as GitHub hands
+# one out (PKCS#1) and converted as the README says, as a deploy sets it.
+app_id=424242
+openssl genrsa -traditional -out "$work/app.pem" 2048 2>/dev/null
+openssl rsa -in "$work/app.pem" -pubout -out "$work/app.pub.pem" 2>/dev/null
+app_key="$(openssl pkcs8 -topk8 -nocrypt -in "$work/app.pem" -outform DER | base64 -w0)"
+python3 "$here/scripts/fake-github.py" "$work/fake.port" "$app_id" "$work/app.pub.pem" &
 fake_pid=$!
 for _ in $(seq 1 50); do [[ -s "$work/fake.port" ]] && break; sleep 0.1; done
 github="http://127.0.0.1:$(cat "$work/fake.port")"
@@ -67,6 +72,8 @@ persist="$work/persist"
   --var "REGISTRY_SIGNING_PUBLIC:$public" \
   --var "REGISTRY_TOKENS:$operator_table" \
   --var "GITHUB_CLIENT_ID:fake-client" \
+  --var "GITHUB_APP_ID:$app_id" \
+  --var "GITHUB_APP_PRIVATE_KEY:$app_key" \
   --var "GITHUB_BASE:$github" \
   --var "GITHUB_API_BASE:$github" \
   >"$work/dev.log" 2>&1 &
@@ -153,20 +160,25 @@ done
 [[ "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$url/account/login")" != 2* ]] || fail "the old POST /account/login isn't refused"
 echo "check-accounts: /_/account/me names a live session; no token, an operator's, a malformed one and a publish token are 401"
 
-# 5. Organisations: claims are operator-only for now (interim, pending the
-# GitHub-claims design). A person's claim of any name is refused, with or
-# without `block`, and leaves no trace; an operator claims for an owner, first
-# come; members are added by login; a reserved name is an operator's to claim.
-refused_claim() { # refused_claim <org> <token> <body>: 403 claims_closed
+# 5. Organisations. A person's claim of a name that isn't their own login needs
+# the GitHub App installed on an organisation of that name (check-claims.sh walks
+# every case; here the fake has no such organisation): refused, with or without
+# `block`, and it leaves no trace. An operator claims for an owner, first come;
+# members are added by login; a reserved name is an operator's to claim.
+refused_claim() { # refused_claim <org> <token> <body>: 409 app_not_installed
+  local body; body="$(expect 409 POST "/_/account/orgs/$1" "$2" "$3")"
+  [[ "$(field "$body" error)" == app_not_installed ]] || fail "a person's claim of $1 wasn't app_not_installed: $body"
+}
+refused_owner() { # refused_owner <org> <token> <body>: naming an owner is an operator's
   local body; body="$(expect 403 POST "/_/account/orgs/$1" "$2" "$3")"
-  [[ "$(field "$body" error)" == claims_closed ]] || fail "a person's claim of $1 wasn't claims_closed: $body"
+  [[ "$(field "$body" error)" == forbidden ]] || fail "a person naming an owner for $1 wasn't forbidden: $body"
 }
 expect 401 POST "/_/account/orgs/$org" - '{"block":false}' >/dev/null
 refused_claim "$org" "$ann" '{"block":false}'
 refused_claim squat "$ann" '{"block":false}'
 refused_claim squat-held "$ann" '{"block":true}'
 refused_claim "$org" "$bob" '{"block":false}'
-refused_claim someone-else "$ann" '{"block":false,"owner":"ann"}'
+refused_owner someone-else "$ann" '{"block":false,"owner":"ann"}'
 # Nothing was stored: no organisation, no membership entry, for anyone.
 expect 404 GET /_/account/orgs/squat "$ann" >/dev/null
 expect 404 GET /_/account/orgs/squat-held "$ann" >/dev/null
@@ -254,7 +266,7 @@ error_of npm "$npm" '{"block":false}' 403 reserved
 untouched npm "$npm"
 
 # A stale session claims nothing: eve's session says `eve`; GitHub says `eve2`
-# now. The old name is refused (`claims_closed`; and `taken` once an operator holds it), the
+# now. The old name is refused (`app_not_installed`, as any organisation's; and `taken` once an operator holds it), the
 # current one is hers, under her current login.
 eve="$(sign_in_as 107)"
 fake rename '{"id":107,"login":"eve2"}'
@@ -400,7 +412,7 @@ echo "check-accounts: revoked tokens, blocked names and signed-out sessions (/_/
 unset CALL_IP
 # 9. The real client (R3.1, #2378): sign in with `bynk login` (the fake signs
 # in ann again), have an operator claim the organisations (the client's own
-# claim is refused: claims are operator-only for now), add a member, mint a token straight
+# claim is refused: no App on that organisation), add a member, mint a token straight
 # into the credentials file, and `bynk publish` with it.
 export XDG_CONFIG_HOME="$work/config"
 client_org=client-org
@@ -421,7 +433,7 @@ pkg="$work/client/$client_org"
 grep -q 'as ann' "$work/login.err" || fail "bynk login didn't sign ann in: $(cat "$work/login.err")"
 # The client's claim, as a person, is refused and claims nothing.
 (cd "$pkg" && "$bynk" org claim "$client_org") 2>"$work/claim.err" && fail "bynk org claim worked for a person"
-grep -q claims_closed "$work/claim.err" || fail "bynk org claim's refusal isn't claims_closed: $(cat "$work/claim.err")"
+grep -q app_not_installed "$work/claim.err" || fail "bynk org claim's refusal isn't app_not_installed: $(cat "$work/claim.err")"
 expect 404 GET "/_/account/orgs/$client_org" "$ann" >/dev/null
 expect 201 POST "/_/account/orgs/$client_org" "$operator" "{\"block\":false,\"owner\":\"ann\"}" >/dev/null
 (cd "$pkg" && "$bynk" org member add "$client_org" bob) || fail "bynk org member add failed"

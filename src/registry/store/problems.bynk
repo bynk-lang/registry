@@ -123,15 +123,140 @@ fn signInFirst[T]() -> HttpResult[T] {
 }
 
 ---
-The body of a refused claim: claims are the registry's operators' for now (an
-interim gate, pending the GitHub-claims design), whoever asks and whatever the
-name.
+Naming an owner when claiming is an operator's act.
 ---
-fn claimsClosed(org: String) -> Bytes {
+fn operatorsOnly() -> Bytes {
+	problem("forbidden", "naming an owner is for the registry's operators")
+}
+
+---
+A person's `POST .../bind` signed in as an operator: binding proves a person's
+control of a GitHub account, so it is the owner's to do, signed in as themselves.
+---
+fn operatorsBindElsewhere() -> Bytes {
 	problem(
-		"claims_closed",
-		"organisations are claimed by the registry's operators for now; ask them to claim `\(org)` for you"
+		"forbidden",
+		"binding proves control of a GitHub account: the organisation's owner binds it, signed in as themselves"
 	)
+}
+
+---
+The hour's GitHub checks of one person are spent (`GitHubCheckLimit`): `429`,
+nothing was asked of GitHub.
+---
+fn checkLimited[T]() -> HttpResult[T] {
+	RawError(
+		TooManyRequests,
+		problem("rate_limited", "too many GitHub checks from you this hour; try again later"),
+		"application/json"
+	)
+}
+
+---
+The registry's whole hour of GitHub checks is spent (`GitHubBudget`): `429`,
+before GitHub's own limit would turn every claim into a `502`.
+---
+fn githubBusy[T]() -> HttpResult[T] {
+	RawError(
+		TooManyRequests,
+		problem("busy", "the registry's GitHub checks are busy; try again later"),
+		"application/json"
+	)
+}
+
+---
+The GitHub account already holds another registry name.
+---
+fn alreadyBound[T](other: String) -> HttpResult[T] {
+	RawError(
+		Conflict,
+		problem(
+			"already_bound",
+			"that GitHub account already holds `\(other)`; one account holds one name"
+		),
+		"application/json"
+	)
+}
+
+---
+The organisation is bound to a GitHub account already.
+---
+fn alreadyBoundName[T](org: String) -> HttpResult[T] {
+	RawError(
+		Conflict,
+		problem("already_bound", "`\(org)` is already bound to a GitHub account"),
+		"application/json"
+	)
+}
+
+---
+The GitHub App's public slug (`GITHUB_APP_SLUG`, in `bynk.toml` per
+environment): where the install link goes. Unset, or not a slug, the refusals
+that name it say how to find the App instead.
+---
+const GitHubAppSlug: String = env(GITHUB_APP_SLUG, "")
+
+---
+Whether `s` is a GitHub App slug, safe to put in a link.
+---
+fn isAppSlug(s: String) -> Bool {
+	s != ""
+		&& s.length() <= 40
+		&& s.chars().all((c) => "abcdefghijklmnopqrstuvwxyz0123456789-".contains(c))
+}
+
+---
+Where an owner installs the App: its install page when the slug is a slug,
+otherwise a pointer to find it by name.
+---
+fn installLink(slug: String) -> String {
+	if isAppSlug(slug) {
+		" at https://github.com/apps/".concat(slug).concat("/installations/new")
+	} else {
+		" (find it by the registry's GitHub App name)"
+	}
+}
+
+---
+Why a claim or bind wasn't proved, as the refusal it is: nothing about another
+person's organisation, its members or its installation, only what the claimant
+can fix about their own claim.
+---
+fn proofRefusal[T](org: String, why: ProofRefusal) -> HttpResult[T] {
+	match why {
+		RefusedDown(reason) => githubUnavailable[T](reason),
+		RefusedOff => RawError(
+			ServiceUnavailable,
+			problem(
+				"github_app_unavailable",
+				"organisation claims aren't available right now; a claim of your own login's name is"
+			),
+			"application/json"
+		),
+		RefusedNoApp => RawError(
+			Conflict,
+			problem(
+				"app_not_installed",
+				"the registry's GitHub App isn't installed on `\(org)`: an owner installs it"
+					.concat(installLink(GitHubAppSlug))
+					.concat(", then claims again")
+			),
+			"application/json"
+		),
+		RefusedNotOwner => RawError(
+			Forbidden,
+			problem("not_owner", "only an active owner of `\(org)` on GitHub can claim it"),
+			"application/json"
+		),
+		RefusedChanged => RawError(
+			Conflict,
+			problem(
+				"github_changed",
+				"GitHub's answers about `\(org)` and your account don't agree (renamed or recreated?); nothing changed, try again"
+			),
+			"application/json"
+		),
+	}
 }
 
 fn takenRefusal[T](org: String) -> HttpResult[T] {

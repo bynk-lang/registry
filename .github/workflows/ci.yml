@@ -65,6 +65,8 @@ jobs:
         run: scripts/check-publication.sh
       - name: Accounts, end to end (a fake GitHub, claims, tokens, conformance)
         run: scripts/check-accounts.sh
+      - name: Organisation claims through the GitHub App, end to end (a fake App, every refusal, the secrets failing closed, no leak)
+        run: scripts/check-claims.sh
       - name: Cookie guard (no route outside the list takes a web cookie) and proof it catches one
         run: |
           scripts/check-cookie-routes.sh

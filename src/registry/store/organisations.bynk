@@ -89,6 +89,15 @@ type Claimed =
 	| Taken
 
 ---
+What binding an organisation to its GitHub account did: bound it, found it
+bound already (to anyone), or was refused.
+---
+type BindSet =
+	| BoundNow(blocked: Bool)
+	| AlreadyBound
+	| BindRefused(why: Changed)
+
+---
 What setting an organisation's `blocked` did: flipped it (so the catalogue's
 document changes, and the edge's copy of it is purged), left it as it was (a
 repeat, which purges nothing), or was refused.
@@ -229,6 +238,38 @@ agent Organisation {
 	on call boundTo(id: Int) -> Effect[Bool] {
 		let b = github
 		b.map((x) => x.id == id).getOrElse(false)
+	}
+
+	---
+	Whether the organisation is bound to a GitHub account at all: a bind that
+	is certain to be refused needs no GitHub request.
+	---
+	on call isBound() -> Effect[Bool] {
+		let b = github
+		b.isSome()
+	}
+
+	---
+	Bind an unbound organisation to `bound`, for its registry owner `who` only:
+	the owner proved control of the account (a bind needs the same proof as a
+	claim), and binding is one way, so an organisation that is bound already is
+	never rebound. Nothing but the binding changes.
+	---
+	on call bindTo(who: GitHubUser, bound: Binding) -> Effect[BindSet] {
+		match owner {
+			None => BindRefused(NoSuchOrg),
+			Some(o) => if o.id != who.id {
+				BindRefused(NotOwner)
+			} else {
+				match github {
+					Some(_) => AlreadyBound,
+					None => {
+						github := Some(bound)
+						BoundNow(blocked)
+					},
+				}
+			},
+		}
 	}
 
 	---

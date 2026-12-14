@@ -36,6 +36,7 @@ ALLOWED = {
     # person: an operator comes only from a bearer.
     ("DELETE", "/_/account/sessions"): {"Web"},
     ("POST", "/_/account/orgs/:org"): {"Web"},
+    ("POST", "/_/account/orgs/:org/bind"): {"Web"},
     ("PUT", "/_/account/orgs/:org/blocked"): {"Web"},
     ("PUT", "/_/account/orgs/:org/members/:login"): {"Web"},
     ("DELETE", "/_/account/orgs/:org/members/:id"): {"Web"},

@@ -37,6 +37,79 @@ verified token's `repository_id`, since the jobs share runner addresses.
 capability ExchangeLimit = RateLimit @limit(10) @period(60.seconds)
 
 ---
+How many GitHub checks (a claim or a bind, each three to five GitHub requests)
+one person may start in an hour, and all people together (design 2026-12-13,
+section 6). Cloudflare's rate limiting counts over 10 or 60 seconds only, so
+these two are exact counters in an agent, which also needs no limiter of its
+own in `bynk.deploy.lock`.
+---
+const GitHubCheckLimit: Int = 10
+
+const GitHubBudget: Int = 600
+
+const HourMillis: Int = 3_600_000
+
+---
+One counter over a fixed hour: when its window began (epoch milliseconds) and
+how many checks the window has seen. Keyed by a person's GitHub id, or `0` for
+the budget every person shares (a GitHub id is never `0`).
+---
+agent GitHubChecks {
+	key who: Int
+
+	store windowStart: Cell[Int] = 0
+	store used: Cell[Int] = 0
+
+	---
+	Count one check at `now` against `limit` for the hour. `false`, and nothing
+	counted, once the hour's `limit` is spent. A clock that went backwards starts
+	a fresh window rather than locking the key out.
+	---
+	on call take(now: Int, limit: Int) -> Effect[Bool] {
+		let began = windowStart
+		let seen = used
+		if now < began || now - began >= HourMillis {
+			windowStart := now
+			used := 1
+			true
+		} else {
+			if seen >= limit {
+				false
+			} else {
+				used := seen + 1
+				true
+			}
+		}
+	}
+}
+
+---
+What the check limits said about one more GitHub check.
+---
+type CheckVerdict = enum { CheckAllowed, PersonLimited, BudgetSpent }
+
+---
+The limits on GitHub checks. `GitHubCheckLimit` of 10 an hour for the signed-in
+person, then the shared `GitHubBudget` of 600, which answers before GitHub's own
+limit would, so a flood can't starve other people's checks.
+---
+capability CheckLimit {
+	fn allow(person: Int, now: Int) -> Effect[CheckVerdict]
+}
+
+provides CheckLimit = HourlyChecks {
+	fn allow(person: Int, now: Int) -> Effect[CheckVerdict] {
+		let mine <- GitHubChecks(person).take(now, GitHubCheckLimit)
+		if !mine {
+			Effect.pure(PersonLimited)
+		} else {
+			let shared <- GitHubChecks(0).take(now, GitHubBudget)
+			Effect.pure(if shared { CheckAllowed } else { BudgetSpent })
+		}
+	}
+}
+
+---
 Whether a request is within its limits. Each answers `true` to go ahead.
 ---
 capability Limits {

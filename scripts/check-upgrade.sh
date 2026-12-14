@@ -417,8 +417,10 @@ echo "check-upgrade: the older tree's organisations (claimed, blocked, with memb
 # A person claims their own login, now (cy, the third of the fake's people).
 export CALL_IP=10.7.7.7
 cy="$(sign_in)"
-[[ "$(field "$(expect 403 POST "$route/account/orgs/$org-two" "$cy" '{"block":false}')" error)" == claims_closed ]] ||
-  fail "a person's claim of another name wasn't claims_closed after the upgrade"
+# Another name is an organisation's, which needs the GitHub App: this check
+# configures none, so it is refused as unavailable (check-claims.sh has the App).
+[[ "$(field "$(expect 503 POST "$route/account/orgs/$org-two" "$cy" '{"block":false}')" error)" == github_app_unavailable ]] ||
+  fail "a person's claim of another name wasn't github_app_unavailable after the upgrade"
 claimed="$(expect 201 POST "$route/account/orgs/cy" "$cy" '{"block":false}')"
 python3 - "$claimed" <<'PY' || fail "cy's claim after the upgrade answered wrongly: $claimed"
 import json, sys

@@ -62,7 +62,7 @@ service is seen there before it is released.
 | `src/registry/store/organisations.bynk` | Organisations: `GitHubUser`, `Principal`, the `Organisation` agent that decides claims, members and blocks, its `Binding` to a GitHub account, `GitHubBindings` (one name per account) and the name a login maps to |
 | `src/registry/store/account_tokens.bynk` | Account and publish tokens: the `Session` and `PublishToken` agents, and `Accounts`, which signs people in and mints and revokes publish tokens |
 | `src/registry/store/web_session.bynk` | The web sign-in's state (#35): the `WebAccount` agent (login, the absolute-cap clock and the renewal throttle), the key checks, and the return-path rules; its two cookie actors, `Web` and `LoginState`, are in `accounts.bynk` with the routes that issue them |
-| `src/registry/store/github.bynk` | GitHub: the device flow, the lookups of a user (by login, or by id), and of a repository, and `Claimants` |
+| `src/registry/store/github.bynk` | GitHub: the device flow, the lookups of a user (by login, or by id), and of a repository, `Claimants`, and the GitHub App: the JWT (`AppJwt`, RS256), the installation token and membership check (`GitHubApp`), and `Proofs`, the one proof a claim and a bind share |
 | `src/registry/store/problems.bynk` | The refusals every service shares: the protocol's `{"error", "message"}` body, and the answers for a refused token, a missing session or organisation, a refused change and GitHub failing |
 | `src/registry/store/operator.bynk` | The operator routes: the takedown, its `Takedowns` log, and restoring an organisation, the rebuild of the people's index (`/_/operator/memberships/rebuild`), and the catalogue's backfill (`/_/operator/catalogue/backfill`) |
 | `src/registry/store/catalogue.bynk` | The package catalogue (#30): a package's row, the document assembled from the rows, the `CatalogueWriter` and `Catalogue` agents, the minute tick and `GET /_/status/catalogue` (see "Catalogue") |
@@ -81,6 +81,7 @@ service is seen there before it is released.
 | `scripts/check-publish.sh` | The publish API end to end, as CI runs it |
 | `scripts/check-publication.sh` | The publication rule end to end, as CI runs it |
 | `scripts/check-accounts.sh` | Accounts end to end, against `scripts/fake-github.py`, as CI runs it |
+| `scripts/check-claims.sh` | Organisation claims through the GitHub App end to end, against `scripts/fake-github.py` acting as a GitHub App that verifies the RS256 JWT: every refusal, ids matching, concurrent claims, `bind`, the App's secrets failing closed (unset, empty, blank, unparseable), and that no key, token or JWT is in an answer or a log |
 | `scripts/check-web-signin.sh` | The web sign-in end to end under `bynk dev`: the redirect flow and its refusals, the cookie seam with cookies the script signs, the Origin cases (on renew, sign-out and every state-changing person route), renew, sign-out and sign-out-everywhere, a key rotation, and each unusable key or missing client secret, as CI runs it |
 | `scripts/check-cookie-routes.sh`, `scripts/test-check-cookie-routes.sh` | The cookie guard (#35): lists, by route, the only routes that may take a web cookie, and fails CI if any other (the publish API, the trusted exchange, the operator routes, an unlisted account route) gains one; the test proves it catches each kind, as CI runs it |
 | `scripts/check-trusted.sh` | Trusted publishing end to end, against `scripts/fake-oidc.mjs`, as CI runs it |
@@ -429,6 +430,7 @@ on the first call; a line there that doesn't parse is refused, never dropped.
 | `REGISTRY_TOKENS` | The operator tokens, as JSON: `[{"sha256", "organisations", "can"}]` (optional) |
 | `GITHUB_CLIENT_ID` | The registry's GitHub OAuth app (see "Accounts") |
 | `GITHUB_CLIENT_SECRET` | The OAuth app's client secret, for the web sign-in only (the device flow uses none). Read only in the code exchange, never logged or echoed. Unset, empty or blank, the web sign-in answers `503 web_sign_in_unavailable`, with no device-flow fallback. `bynk deploy` sets a secret only if absent and takes an empty value from the environment as real: create `REGISTRY_GITHUB_CLIENT_SECRET` (and the two keys) in the GitHub environment **before** the first deploy of this code. If an empty value was already deployed, deploy once with `--force` or run `wrangler secret put GITHUB_CLIENT_SECRET` |
+| `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY` | The registry's GitHub App (see "The GitHub App", under "Accounts"), for **organisation claims** only: its numeric id, and its private key as a **base64 PKCS#8 document in DER form**, not the PEM. GitHub hands out a PKCS#1 PEM; convert it with `openssl pkcs8 -topk8 -nocrypt -in app.pem -outform DER \| base64 -w0` (`base64 \| tr -d '\n'` on macOS), as `go-live.sh` does (`-outform DER` matters: without it `openssl` prints a PEM, and the base64 of that is refused). The key is read only to sign the App's JWT, and appears in no answer and no log. **Unset, empty, blank or unparseable** (an id that isn't digits; a key that isn't base64, isn't an RSA PKCS#8 key, or is the PEM itself) **organisation claims answer `503 github_app_unavailable`**, and nothing is signed or sent to GitHub; a person's claim of their own login's name and everything that isn't a claim are unaffected, and publishing never calls GitHub. `bynk deploy` sets a secret only if absent and takes an empty value from the environment as real: create `REGISTRY_GITHUB_APP_ID` and `REGISTRY_GITHUB_APP_PRIVATE_KEY` in the GitHub environment **before** the first deploy of this code, or that deploy sets them empty. If empty values were already deployed, deploy once with `--force` or run `wrangler secret put GITHUB_APP_ID` and `wrangler secret put GITHUB_APP_PRIVATE_KEY`. Rotating the key is one secret change; organisation claims fail closed meanwhile |
 | `WEB_SESSION_KEY`, `LOGIN_STATE_KEY` | The HMAC keys of the web session cookie and of the short-lived sign-in state cookie: 32 random bytes, base64url without padding, generated once by `go-live.sh` and never in git. To rotate, move the old value to `WEB_SESSION_KEY_PREV` (or `LOGIN_STATE_KEY_PREV`), which verifies only, set a new one, deploy, and drop the `_PREV` after 24 hours (30 days for a full session cap). **A key that is unset, empty, blank, shorter than 32 bytes once decoded, not base64url or padded is refused, and nothing is signed or verified with it** (`bynk deploy` deploys an unset GitHub secret as an empty one, and never replaces it): both login routes and renew answer `503 web_sign_in_unavailable` before they issue or spend anything, and a request that carries a web cookie faults at the cookie check (`500`, the log naming the variable, never the key) instead of being let through. An absent or empty `_PREV` is no previous key (the usual state); a blank, short, malformed or padded one, or one equal to the current key, is refused the same way |
 | `GITHUB_BASE`, `GITHUB_API_BASE` | GitHub's sign-in and API origins; default `https://github.com` and `https://api.github.com` (tests point them at a fake) |
 | `REGISTRY_OIDC_TRUST` | Optional, never in production: another OIDC issuer for the `Workload` actor (see "Trusted publishing") |
@@ -467,65 +469,107 @@ staging holds, for the deploy's purge check (see "Deploying").
 
 People sign in with GitHub, and the web UI keeps them signed in with a cookie
 (below); the `bynk` client signs in through the OAuth **device flow** (no
-password, no GitHub credential kept, and no cookie). They add members to the organisations they own,
+password, no GitHub credential of a person's kept, and no cookie). They add members to the organisations they own,
 and mint the publish tokens `bynk publish` uses. The `bynk` client drives it (R3.1,
 bynk-lang/bynk#2378; see the CLI reference for `bynk login` and `bynk org`):
 
 ```bash
 bynk login --registry <name>                # prints a code to approve at GitHub, then waits
-bynk org claim <your-github-login>          # a person claims their own login's name, and no other for now (403 claims_closed): the registry's operators claim the rest
+bynk org claim <your-github-login-or-organisation>   # their own login's name, or an organisation's they own and installed the App on; the registry's operators claim the rest
 bynk org member add acme <github-login>
 bynk org token mint acme --days 90 --save   # into acme's slot in the credentials file, for bynk publish
 bynk org show acme
 ```
 
-**Claims, for now: a person's own login, and the operators'.** A name can be
-squatted if anyone signed in may claim any free name, first come. So a claim is
-bound to GitHub, where identity here already lies:
+**Claims are bound to GitHub.** A name can be squatted if anyone signed in may
+claim any free name, first come. So a claim is bound to GitHub, where identity
+here already lies (`design/2026-12-13-github-claims.md`):
 
-- **A person claims the name of their own GitHub login, and no other.** The
-  registry asks GitHub for the account *by its numeric id* (`GET /user/<id>`),
-  never trusting the login the session recorded: a login can be renamed and
-  reused, an id can't, and a session made before a rename would otherwise
-  claim a name another person holds now. The name is exactly that **current
-  login, lower-cased**; the route's `<org>` must equal it. **Refusals that
-  need no GitHub answer are made first, so GitHub is asked only about a
-  plausible claim of a free name**: a name no login maps to (one that starts
-  with a digit, has an upper-case letter or a character a login can't have, or
-  is over 39 characters) is `400 unmappable` (an operator may claim such a name
-  for its owner), a reserved name (below) is `403 reserved`, and a name already
-  held is `409 taken`.
-- **Any other name by a person is `403 claims_closed`**, with or without
-  `block`, and so is naming an `owner` (an operator's act). Claims of an
-  organisation's name, proved through a GitHub App an organisation's owner
-  installs, are not built yet. **This is the interim gate, and nothing here is
-  released until they are.**
-- **`block` needs the same proof as a claim**: `block: true` holds only one's own
-  login's name. A name no one may own can't be held.
+- **A person claims the name of their own GitHub login, or of an organisation
+  they own.** The name is exactly the GitHub account's **current login,
+  lower-cased**, and the route's `<org>` must equal it: owning `acme` doesn't
+  give `acme-sdk`. A login that starts with a digit, has an upper-case letter or
+  a character a login can't have, or is over 39 characters, has no name
+  (`400 unmappable`): an operator may claim such a name for its owner. **Refusals
+  that need no GitHub answer are made first, so GitHub is asked only about a
+  plausible claim of a free name**: `400 unmappable`, `403 reserved` (below),
+  `409 taken` for a name already held, and `403 forbidden` for a person who names
+  an `owner` (an operator's act).
+- **Their own login needs no App.** The registry asks GitHub for the account
+  *by its numeric id* (`GET /user/<id>`), never trusting the login the session
+  recorded: a login can be renamed and reused, an id can't, and a session made
+  before a rename would otherwise claim a name another person holds now.
+- **An organisation is proved through the GitHub App**, installed on it by an
+  owner (see "The GitHub App"). The claim makes three requests: the installation
+  of the organisation (by its name, signed with the App's JWT), an installation
+  token minted for it (valid an hour, used for one request and never stored), and
+  the person's membership of the organisation, **by the organisation's id**. The
+  claim stands only if the person's membership is `role: admin` and `state:
+  active`, the installation isn't suspended, and **every answer's id matches**:
+  the installation's account id equals the membership's organisation id, and its
+  user id equals the signed-in person's, so a login that changed hands between
+  the requests is refused, never believed.
+  - `403 not_owner`: a member, a billing manager, a pending invitation, or no
+    membership (GitHub's `404`). Only an owner claims an organisation.
+  - `409 app_not_installed`: GitHub's `404` for the installation, or a
+    suspended one. The message names the App's install page when `GITHUB_APP_SLUG`
+    is set (see "The GitHub App"); it says only what the claimant can fix about
+    their own claim, and nothing about another organisation's members or
+    installation.
+  - `409 github_changed`: the answers disagree about who or what is meant (a
+    membership of another organisation or person, an installation of another
+    login, or the session's own account gone). Nothing changed; retrying is safe.
+  - `409 already_bound`: that GitHub account already holds another registry name.
+  - `502 github`: GitHub couldn't be reached, answered any status but `200` or
+    `404` (a `5xx`, a rate limit, a `403` or `429`, an unreadable answer). **A
+    `403`, GitHub's "the App lacks the permission", is `502`, never "not an owner"**,
+    and only a `404` for the installation, or for the membership, means what it
+    names.
+  - `503 github_app_unavailable`: the App's id or key isn't usable (see "Secrets").
+  - `429 rate_limited`: the person's hour of GitHub checks is spent; `429
+    busy`: the registry's is (see "Limits"). Neither asked GitHub anything.
+- **`block` needs the same proof as a claim**: `block: true` holds only a name the
+  person could own. A name no one may own can't be held.
 - **A claim is bound by id.** The organisation records the GitHub account's
-  id, its login at the last check (for display) and when it was verified. One
-  GitHub account holds **one** name: a second is `409 already_bound`, even
-  after the account is renamed (the name stays, because it is the package
-  namespace in every lock). A name held by someone else is `409 taken`.
+  id (a person's, or the organisation's), its login at the last check (for
+  display), the installation that proved it (organisations only) and when it was
+  verified. One GitHub account holds **one** name: a second is `409
+  already_bound`, even after the account is renamed (the registry name stays,
+  because it is the package namespace in every lock). A name held by someone else
+  is `409 taken`, and **a GitHub organisation that was deleted and registered
+  again under its old name has a new id and never inherits the registry's**: its
+  owners are told `taken`.
+- **`POST /_/account/orgs/<org>/bind`** binds an organisation that is unbound (an
+  operator's claim, or one from before bindings) to its GitHub account, by the
+  same proof as a claim, for its registry owner signed in as themselves: the
+  account must map to this very name (their own login's, or an organisation they
+  own through the App). It answers as a claim does, `409 already_bound` for a
+  bound organisation (binding is one way) or an account that holds another name,
+  `403 forbidden` for anyone but the registry's owner (an operator token too: an
+  operator binds, in a later slice, through the operator routes) and `403
+  reserved` for a reserved name.
 - **An operator's claim is unbound**: `owner` names the GitHub login who
   becomes the owner, and proves nothing about GitHub. So are the organisations
   that existed before bindings (grandfathered; they work as they did). The
   view says which: `GET /_/account/orgs/<org>` has a `github` field, which is
   `{"kind":"None"}` for an unbound organisation and `{"kind":"Some","value":
-  {"kind":"user","id","login","verifiedAt","state"}}` for a bound one (`state`
-  is `current`; the toolchain writes every `Option` this way). A claim's `201`
-  carries the same `github` (`kind`, `id`, `login`).
+  {"kind":"user" | "org","id","login","verifiedAt","state"}}` for a bound one
+  (`state` is `current`; the toolchain writes every `Option` this way). A claim's
+  `201` carries the same `github` (`kind`, `id`, `login`).
 - **Every refusal changes nothing**: no owner, no membership index entry, no
   directory entry, no reservation. A reservation of the account's one name
-  is made before the claim and given back if the claim doesn't take hold; a
-  repeat of an interrupted claim finishes it.
-- **GitHub failing fails closed.** If GitHub can't be reached, answers any
-  status but `200` or `404`, or answers about another account, the claim is
-  `502 github` and nothing changes. `404` for the session's own account (it
-  was deleted) is `409 github_changed`.
+  is made before the claim and given back if the claim doesn't take hold, unless
+  the name turns out to be bound to the account after all (two owners of one
+  organisation claiming at once: one wins, and the loser's `409 taken` leaves
+  the winner's reservation alone); a repeat of an interrupted claim finishes it.
+- **GitHub failing fails closed**, as everywhere (see "When GitHub fails").
 
-An unauthenticated request is still `401`. Ask the registry's operators to
-claim any other name for you.
+A binding is checked when it is made. Re-checking it later (an owner removed
+from GitHub, the App uninstalled, a renamed or deleted organisation) is not built
+yet.
+
+An unauthenticated request is still `401`. The names no login maps to, the
+reserved ones and disputes are the registry's operators': ask them.
 
 The API underneath is JSON, so `curl` drives it too:
 
@@ -535,9 +579,12 @@ curl -X POST https://<registry>/_/account/login
 curl -X POST https://<registry>/_/account/login/poll -H 'content-type: application/json' -d '{"poll":"<poll>"}'
 #   400 authorization_pending — not yet; 429 slow_down — poll less often; 200 — {"token": "bynka_…"}
 
-# A person claims their own login's name (201, bound to their GitHub account); any other name is 403 claims_closed.
-curl -X POST https://<registry>/_/account/orgs/<your-github-login-in-lower-case> -H "authorization: Bearer $ACCOUNT" -H 'content-type: application/json' -d '{"block":false}'
-# An operator claims any other organisation for its owner (unbound);
+# A person claims their own login's name, or an organisation's they own and have installed the App on
+# (201, bound to the GitHub account by its id).
+curl -X POST https://<registry>/_/account/orgs/<your-github-login-or-organisation-in-lower-case> -H "authorization: Bearer $ACCOUNT" -H 'content-type: application/json' -d '{"block":false}'
+# The registry owner of an unbound organisation binds it, by the same proof.
+curl -X POST https://<registry>/_/account/orgs/acme/bind -H "authorization: Bearer $ACCOUNT"
+# An operator claims a name no login maps to, or a reserved one, for its owner (unbound);
 # the owner then adds a member and mints a publish token.
 curl -X POST https://<registry>/_/account/orgs/acme -H "authorization: Bearer $OPERATOR" -H 'content-type: application/json' -d '{"block":false,"owner":"<github-login>"}'
 curl -X PUT  https://<registry>/_/account/orgs/acme/members/<github-login> -H "authorization: Bearer $ACCOUNT"
@@ -554,7 +601,8 @@ curl -X POST https://<registry>/_/account/orgs/acme/tokens -H "authorization: Be
 | `DELETE /_/account/session` | the session | sign out: an account token's session, or this browser's current web session and its cookie. `401` with neither |
 | `DELETE /_/account/sessions` | the web session | **sign out everywhere**: ends every web session of the person (this browser's included) and deletes its cookie, `204`. Cookie only: a bearer is `401`. It ends **web sessions only**: a device-flow account token (`bynka_…`, what `bynk login` holds) is keyed by its digest and can't be listed per person, so it stays until it lapses or `DELETE /_/account/session` with it ends it |
 | `GET /_/account/me` | the session | who is signed in: `{"id", "login", "expiresAt"}` (`expiresAt` in epoch milliseconds, as at sign-in; for a web session it is the end of the 30-day cap, the latest it can last). `401` for no credential, a malformed or unknown token, a lapsed or signed-out session and an operator token: it is about people, and doesn't say what kind of credential it was given. Never echoes either; `no-store` |
-| `POST /_/account/orgs/<org>` `{"block", "owner"?}` | a person (an account token or a web session), for their own GitHub login's name only (any other name is `403 claims_closed`); an operator, for someone (`owner`) | claim a free name; `block: true` holds it without publishing. A person's claim is bound to their GitHub account (see above): `201` with `github`, or `400 unmappable`, `403 reserved`, `409 taken`, `409 already_bound`, `409 github_changed`, `502 github`. An operator's is unbound |
+| `POST /_/account/orgs/<org>` `{"block", "owner"?}` | a person (an account token or a web session), for their own GitHub login's name or an organisation they own; an operator, for someone (`owner`) | claim a free name; `block: true` holds it without publishing. A person's claim is bound to their GitHub account (see above): `201` with `github`, or `400 unmappable`, `403 reserved`, `403 forbidden` (naming an owner), `403 not_owner`, `409 taken`, `409 already_bound`, `409 app_not_installed`, `409 github_changed`, `429 rate_limited`, `429 busy`, `502 github`, `503 github_app_unavailable`. An operator's is unbound |
+| `POST /_/account/orgs/<org>/bind` | the registry owner of an unbound organisation, signed in as themselves (account token or web session) | bind it to its GitHub account by the same proof as a claim: `200` with `github`; the refusals of a claim, `409 already_bound` once bound, `403 forbidden` for anyone else (an operator token too), `404` for a name they can't see |
 | `GET /_/account/orgs` | the session | the organisations the person owns or belongs to: `[{"name", "role": "owner" \| "member", "blocked"}]`, by name. An operator token, as no credential, is `401`; `no-store` |
 | `GET /_/account/orgs/<org>` | members (token or web session) | the owner, members, whether it is blocked, its tokens (never the tokens themselves), its trusted publishers, and `github`: what the name is bound to, if anything; `no-store` |
 | `PUT /_/account/orgs/<org>/blocked` `{"blocked"}` | the owner (token or web session) | block or unblock; the catalogue's document follows on the next read (see "Catalogue") |
@@ -615,12 +663,12 @@ its 30-day `bynka_…` token are unchanged for the CLI.
   `GET /_/account/orgs`, `GET /_/account/orgs/<org>`, `POST
   /_/account/session/renew`, `DELETE /_/account/session` and `DELETE
   /_/account/sessions` read it, and so do the
-  routes where a person changes something: claim, `blocked`, members, publish
-  tokens, and trusted publishers (register and delete). On those, a cookie acts
-  as its person exactly as that person's account token would: a person's claim is
-  still only their own login's name (any other is `403 claims_closed`, whatever
-  the credential), and naming an `owner` is an operator's act, which a cookie
-  never is. Every other route, the publish API and its yank, the trusted-publishing
+  routes where a person changes something: claim, `bind`, `blocked`, members,
+  publish tokens, and trusted publishers (register and delete). On those, a
+  cookie acts as its person exactly as that person's account token would: a
+  person's claim is the same whatever the credential (their own login's name, or
+  an organisation they own through the App), and naming an `owner` is an
+  operator's act, which a cookie never is. Every other route, the publish API and its yank, the trusted-publishing
   exchange, the operator and status routes and the public reads declare no cookie, so a cookie there is never read and
   the request is answered as if it had none (`401` where a credential is needed).
   `scripts/check-cookie-routes.sh` holds the list by route, and CI fails when a
@@ -646,14 +694,17 @@ its 30-day `bynka_…` token are unchanged for the CLI.
   state-changing route among them.
 
 **When GitHub fails.** Adding a member, a claim (a person's, to fetch their
-current login by id; an operator's, with `owner`) and registering a trusted
-publisher ask GitHub who or what a name is. Only GitHub's
-`404` means there's no such name: `404 not_found` for a member, `400
-bad_request` for an operator's claim or a publisher (and, for the account of a
-person's own session, `409 github_changed`). If GitHub can't be reached, answers
-any other status (a `5xx`, a rate limit, a bad `GITHUB_API_TOKEN`) or answers
-something unreadable, the request is `502 github`, as a sign-in GitHub fails
-is. Nothing is added, claimed or registered, so it is safe to retry.
+current login by id and, for an organisation, to ask the App about it; an
+operator's, with `owner`), a bind and registering a trusted publisher ask GitHub
+who or what a name is. Only GitHub's `404` means there's no such name: `404
+not_found` for a member, `400 bad_request` for an operator's claim or a publisher
+(for the account of a person's own session, `409 github_changed`; for an
+organisation's installation, `409 app_not_installed`; for the person's membership
+of it, `403 not_owner`). If GitHub can't be reached, answers any other status (a
+`5xx`, a rate limit, a `403` that says the App lacks a permission, a bad
+`GITHUB_API_TOKEN`) or answers something unreadable, the request is `502 github`,
+as a sign-in GitHub fails is, and never repeats what GitHub said. Nothing is
+added, claimed, bound or registered, so it is safe to retry.
 
 **From a browser (CORS, #29).** The account API and the trusted-publishing
 routes answer a browser only from the registry web UI's origins, with
@@ -739,6 +790,39 @@ the secret is read only to exchange a sign-in's code, and the web routes answer
 `503` until it is set. Set `APP_HOME` in `bynk.toml` (the UI's origin, beside
 `APP_ORIGINS`).
 
+**The GitHub App.** Organisation claims are proved through a second GitHub
+application, beside the OAuth app: the OAuth app signs people in and asks for
+nothing beyond who they are, and the App lets an organisation's owner say "this
+registry may read who my owners are". One App per environment, created by the
+maintainer under the organisation that runs the registry:
+
+- **Permissions: organisation *Members: read*, and nothing else** (no repository
+  permission, so installing it asks the owner no repository question), **no
+  webhooks, no user authorisation at install**, installable by any account. A
+  compromised key can then read organisation membership of the organisations the
+  App is installed on, and nothing more: no repository, no write, and no way to
+  claim (a claim needs a signed-in owner).
+- **Its key.** Generate a private key on the App's page. GitHub downloads a
+  PKCS#1 PEM; the Worker takes a base64 PKCS#8 document in DER form, so convert it:
+  `openssl pkcs8 -topk8 -nocrypt -in app.pem -outform DER | base64 -w0`
+  (`base64 | tr -d '\n'` on macOS). `scripts/go-live.sh` does this for you from the
+  `.pem`, and keeps the converted value; delete the `.pem` afterwards.
+- **Its secrets**: `GITHUB_APP_ID` (the App's numeric id) and
+  `GITHUB_APP_PRIVATE_KEY`, deployed from the GitHub environment secrets
+  `REGISTRY_GITHUB_APP_ID` and `REGISTRY_GITHUB_APP_PRIVATE_KEY` (see "Secrets":
+  create them **before** the first deploy of this code).
+- **Its install link**: set `GITHUB_APP_SLUG` (the App's URL name, letters,
+  digits and `-`) under `[env.<name>.vars]` in `bynk.toml`; a refusal then says
+  `https://github.com/apps/<slug>/installations/new`. Unset, it says to find the
+  App by its name.
+- **How it is used.** A claim signs a short-lived RS256 JWT with the key (`iss`
+  the App id, ten minutes at most), asks GitHub for the organisation's
+  installation, mints an installation token for it, reads the person's
+  membership, and drops the token: nothing GitHub-shaped is stored or logged.
+  The key never leaves the signing step as text.
+  `scripts/check-claims.sh` runs it all against a fake App that verifies the
+  signature with `openssl`.
+
 ## Trusted publishing
 
 A GitHub Actions job can publish with **no stored secret**. It asks GitHub for
@@ -805,8 +889,19 @@ Cloudflare location and approximately:
 | 600 a minute | IP (`CF-Connecting-IP`) | the same: a flood guard only, since GitHub-hosted runners share addresses |
 | 60 a minute | IP | the account API (sign-in, polling, organisations, tokens, registering trusted publishers) and the operator routes |
 | 10 a minute | repository (the token's `repository_id`) | the trusted-publishing exchange |
+| 10 an hour | signed-in person (their GitHub id) | **GitHub checks**: a claim or a bind that reaches GitHub (`GitHubCheckLimit`): `429 rate_limited` |
+| 600 an hour | the whole registry | the same, shared (`GitHubBudget`): `429 busy`, before GitHub's own limit would turn every claim into a `502` |
 
-Past one, a request is `429 rate_limited`. The account and operator limit is
+The two GitHub-check limits are **exact counters in an agent** (`GitHubChecks`:
+a window of one hour, per person, and one shared key), not Cloudflare limiters,
+which count over 10 or 60 seconds only and each need a namespace id in
+`bynk.deploy.lock`. A claim or bind spends one check once it has passed the
+refusals that need no GitHub answer (a name held, reserved or unmappable, a
+bind of someone else's organisation), whether GitHub then answers or not; the
+person's limit is asked first, so one person can't spend the registry's budget
+beyond their ten. A refused check asks GitHub nothing.
+
+Past one of the others, a request is `429 rate_limited`. The account and operator limit is
 the router's (`@rateLimit(AccountLimit, key: clientIp)`): it is asked before the
 body is read or the token checked, and its `429` also carries `Retry-After`, the
 limiter's period in seconds. Off Cloudflare's edge (under `bynk dev`), a request
@@ -1050,6 +1145,7 @@ gh release create v0.1.0 --target main --title v0.1.0 --notes "…"
 | secret | `REGISTRY_TOKENS`, `REGISTRY_QUOTAS` | Operator tokens and raised quotas (optional) |
 | secret | `REGISTRY_GITHUB_CLIENT_ID`, `REGISTRY_GITHUB_API_TOKEN` | The environment's GitHub OAuth app, and its API token; deployed as `GITHUB_CLIENT_ID` and `GITHUB_API_TOKEN` |
 | secret | `REGISTRY_GITHUB_CLIENT_SECRET` | The same OAuth app's client secret, for web sign-in (optional until it is enabled); deployed as `GITHUB_CLIENT_SECRET` |
+| secret | `REGISTRY_GITHUB_APP_ID`, `REGISTRY_GITHUB_APP_PRIVATE_KEY` | The environment's GitHub App (see "The GitHub App"), for organisation claims: its id, and its private key as base64 PKCS#8 DER (not the PEM; see "Secrets" for the conversion); deployed as `GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY`. **Create both before the first deploy of this code**: `bynk deploy` sets a secret only if absent and takes an empty one as real, so a deploy with them missing sets them empty, and organisation claims answer `503 github_app_unavailable` until `--force` or `wrangler secret put` replaces them |
 | secret | `REGISTRY_WEB_SESSION_KEY`, `REGISTRY_LOGIN_STATE_KEY` | The web sign-in's two HMAC keys, generated once by `go-live.sh`; deployed as `WEB_SESSION_KEY` and `LOGIN_STATE_KEY` |
 | secret | `REGISTRY_CONFORMANCE_TOKEN`, `REGISTRY_NARROW_TOKEN` | Staging only: publish tokens for the conformance organisation, and a narrow one for another |
 | secret | `REGISTRY_WITHDRAW_TOKEN` | Staging only: an operator token that can `withdraw` and nothing else, listed in staging's `REGISTRY_TOKENS`, for the purge check. Never production's |

@@ -36,7 +36,8 @@
 #      /_/account/sessions`. The Origin cases on each (an unlisted origin, a
 #      sibling subdomain, `null`, neither header, fetch metadata none, another
 #      scheme or port): `401`, nothing changed; a listed origin and `same-origin`
-#      act as the person; a claim of another name stays `403 claims_closed`;
+#      act as the person; a claim of another name is as the bearer's (`503
+#      github_app_unavailable` here, which configures no App);
 #      another person's cookie is refused as a bearer would be; a bearer decides
 #      (another person's bearer acts, an invalid or publish-token bearer beside a
 #      good cookie is `401`, an operator token stays the operator); and sign out
@@ -519,7 +520,7 @@ web_cookie() {
   fail "no web sign-in as $want"
 }
 
-# 10. The state-changing person routes: the setup is the owner's, by bearer; the
+# 10. The state-changing person routes (the claim, `bind` and the rest): the setup is the owner's, by bearer; the
 # cookie is a second browser of the same person.
 next_ip
 cookie="$(web_cookie "$login")"
@@ -548,6 +549,7 @@ before="$(org_state)"
 # [method path content-type body]: every state-changing route the cookie takes.
 routes=(
   "POST /_/account/orgs/other-$org application/json {\"block\":false}"
+  "POST /_/account/orgs/$org/bind application/json {}"
   "PUT /_/account/orgs/$org/blocked application/json {\"blocked\":true}"
   "PUT /_/account/orgs/$org/members/$other_login application/json {}"
   "DELETE /_/account/orgs/$org/members/$other_id application/json {}"
@@ -624,20 +626,21 @@ reg_id="$(field "$(cat "$work/b")" id)"
 [[ "$(org_state)" == "$before" ]] || fail "the cookie's own changes didn't undo: $(org_state) (was $before)"
 echo "check-web-signin: from a listed origin and from the same origin the cookie blocks, adds and removes a member, mints and revokes a token, registers and removes a publisher, as its person"
 
-# 10d. A claim stays what the bearer's is: another person's name is claims_closed
-# (organisation claims are an operator's for now, #61), whatever the credential.
+# 10d. A claim stays what the bearer's is: another name is an organisation's,
+# which needs the GitHub App (none is configured here: `503
+# github_app_unavailable`), whatever the credential.
 for cred in "cookie" "bearer"; do
   if [[ "$cred" == cookie ]]; then
     got="$(cookie_as listed POST "/_/account/orgs/other-$org" '{"block":false}')"
   else
     next_ip; got="$(req POST "/_/account/orgs/other-$org" -H "authorization: Bearer $owner_token" -H 'content-type: application/json' --data '{"block":false}')"
   fi
-  [[ "$got" == 403 && "$(field "$(cat "$work/b")" error)" == claims_closed ]] || fail "a $cred claim of another name answered $got: $(cat "$work/b")"
+  [[ "$got" == 503 && "$(field "$(cat "$work/b")" error)" == github_app_unavailable ]] || fail "a $cred claim of another name answered $got: $(cat "$work/b")"
 done
 # Naming an owner is an operator's act, which a cookie never is.
 [[ "$(cookie_as listed POST "/_/account/orgs/$login" "{\"block\":false,\"owner\":\"$other_login\"}")" == 403 ]] || fail "a cookie named an owner: $(cat "$work/b")"
 expect 404 "the name the cookie's refused claims would have made" GET "/_/account/orgs/other-$org" -H "authorization: Bearer $operator"
-echo "check-web-signin: a cookie's claim of another name, or of one for someone else, is 403 claims_closed, as a bearer's is, and claims nothing"
+echo "check-web-signin: a cookie's claim of another name, or of one for someone else, is refused as a bearer's is (the App isn't set up here), and claims nothing"
 
 # 10e. A person without rights is refused as with a bearer, and nothing changes:
 # another person's organisation, by their cookie.
