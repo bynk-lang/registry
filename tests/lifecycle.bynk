@@ -755,9 +755,11 @@ suite registry.store {
 		)
 		let _ <- Directory(DirectoryKey).add("acme")
 		let _ <- Memberships(7).add("acme")
+		let _ <- Owned(7).add("acme")
 		let held = List.range(1, 21).map((n) => "z\(n)")
 		let _ <- held.traverse((n) => Organisation(n).claim(zed(), false, None))
 		let _ <- held.traverse((n) => Memberships(9).add(n))
+		let _ <- held.traverse((n) => Owned(9).add(n))
 		let zedIn <- Accounts.signIn(zed())
 		let zedH = bearerOf(zedIn.token)
 		advance Clock by 25.hours
@@ -784,6 +786,11 @@ suite registry.store {
 		expect now == 21
 		let ownerNow <- Organisation("acme").view(Person(zed()))
 		expect ownerNow is Some(v) && v.owner == zed()
+		// The owner index follows the hand-over: the new owner gains the name, the old one loses it.
+		let zedOwned <- Owned(9).list()
+		expect zedOwned.any((n) => n == "acme")
+		let annOwned <- Owned(7).list()
+		expect annOwned.any((n) => n == "acme") == false
 	}
 
 	case "an adoption by someone who isn't a current owner, or when GitHub can't say, is refused and changes nothing" {

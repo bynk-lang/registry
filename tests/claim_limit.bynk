@@ -65,6 +65,7 @@ suite registry.store {
 		expect held.length() == 19
 		let _ <- held.traverse((n) => Organisation(n).claim(ann(), false, None))
 		let _ <- held.traverse((n) => Memberships(7).add(n))
+		let _ <- held.traverse((n) => Owned(7).add(n))
 		let session <- Accounts.signIn(ann())
 		let bearer = bearerOf(session.token)
 		let twentieth <- account.POST(
@@ -114,6 +115,7 @@ suite registry.store {
 		let held = List.range(1, 20).map((n) => "n\(n)")
 		let _ <- held.traverse((n) => Organisation(n).claim(ann(), false, None))
 		let _ <- held.traverse((n) => Memberships(7).add(n))
+		let _ <- held.traverse((n) => Owned(7).add(n))
 		let owned <- ClaimBudget.owned(7)
 		expect owned == 19
 		let session <- Accounts.signIn(ann())
@@ -138,6 +140,7 @@ suite registry.store {
 		let held = List.range(1, 21).map((n) => "n\(n)")
 		let _ <- held.traverse((n) => Organisation(n).claim(ann(), false, None))
 		let _ <- held.traverse((n) => Memberships(7).add(n))
+		let _ <- held.traverse((n) => Owned(7).add(n))
 		let session <- Accounts.signIn(ann())
 		let bearer = bearerOf(session.token)
 		let op = RequestHeaders.of(["Authorization: Bearer op"])
@@ -250,6 +253,7 @@ suite registry.store {
 		let held = List.range(1, 21).map((n) => "n\(n)")
 		let _ <- held.traverse((n) => Organisation(n).claim(ann(), false, None))
 		let _ <- held.traverse((n) => Memberships(7).add(n))
+		let _ <- held.traverse((n) => Owned(7).add(n))
 		let session <- Accounts.signIn(ann())
 		let bearer = bearerOf(session.token)
 		let op = RequestHeaders.of(["Authorization: Bearer op"])
@@ -285,8 +289,10 @@ suite registry.store {
 		let held = List.range(1, 21).map((n) => "n\(n)")
 		let _ <- held.traverse((n) => Organisation(n).claim(ann(), false, None))
 		let _ <- held.traverse((n) => Memberships(7).add(n))
+		let _ <- held.traverse((n) => Owned(7).add(n))
 		let _ <- Organisation("acme").claim(zed(), false, None)
 		let _ <- Memberships(9).add("acme")
+		let _ <- Owned(9).add("acme")
 		let _ <- Directory(DirectoryKey).add("acme")
 		let op = RequestHeaders.of(["Authorization: Bearer op"])
 		let claim <- account.POST(
@@ -329,6 +335,11 @@ suite registry.store {
 		expect moved is Ok(t) && t.owner == "ann"
 		let owned <- ClaimBudget.owned(7)
 		expect owned == 21
+		// The index follows the hand-over: written for the new owner, removed for the old.
+		let annOwns <- Owned(7).list()
+		expect annOwns.any((n) => n == "acme")
+		let zedOwns <- Owned(9).list()
+		expect zedOwns.any((n) => n == "acme") == false
 	}
 
 	case "the list is capped at 100 by name and flagged only when there were more" {
@@ -339,6 +350,7 @@ suite registry.store {
 		expect exactly.length() == 100
 		let _ <- exactly.traverse((n) => Organisation(n).claim(ann(), false, None))
 		let _ <- exactly.traverse((n) => Memberships(7).add(n))
+		let _ <- exactly.traverse((n) => Owned(7).add(n))
 		let full <- account.GET("/_/account/orgs", bearer) by Visitor
 		expect full is Ok(l)
 			&& l.orgs.length() == 100
@@ -347,6 +359,7 @@ suite registry.store {
 		// One more name: the first 100 by name, flagged, and the same again on a repeat.
 		let _ <- Organisation("n200").claim(ann(), false, None)
 		let _ <- Memberships(7).add("n200")
+		let _ <- Owned(7).add("n200")
 		let cut <- account.GET("/_/account/orgs", bearer) by Visitor
 		expect cut is Ok(l)
 			&& l.orgs.length() == 100
@@ -354,5 +367,101 @@ suite registry.store {
 			&& l.orgs.map((o) => o.name) == exactly
 		let again <- account.GET("/_/account/orgs", bearer) by Visitor
 		expect again == cut
+	}
+
+	case "a stale owner-index entry never counts towards the limit: a name that isn't there, one held by someone else and one handed over" {
+		stub Secrets.get(_) returns None
+		stub Fetch.send(_) returns each [who(7, "ann")]
+		let real = List.range(1, 18).map((n) => "n\(n)")
+		expect real.length() == 17
+		let _ <- real.traverse((n) => Organisation(n).claim(ann(), false, None))
+		let _ <- real.traverse((n) => Owned(7).add(n))
+		// Three stale entries, 20 in all: an organisation that was never made, one Zed owns, and one Ann handed to Zed.
+		let _ <- Organisation("zeds").claim(zed(), false, None)
+		let _ <- Organisation("handed").claim(zed(), false, None)
+		let _ <- Owned(7).add("ghost")
+		let _ <- Owned(7).add("zeds")
+		let _ <- Owned(7).add("handed")
+		let entries <- Owned(7).list()
+		expect entries.length() == 20
+		let counted <- ClaimBudget.owned(7)
+		expect counted == 17
+		let reached <- ClaimBudget.reached(7, "fresh")
+		expect reached == None
+		let session <- Accounts.signIn(ann())
+		let claimed <- account.POST(
+			"/_/account/orgs/:org",
+			"ann",
+			claimOf(false),
+			bearerOf(session.token)
+		) by Visitor
+		expect claimed is Created(_)
+		// And an entry short of the limit asks no organisation: fewer entries than the limit can't reach it.
+		let few <- ClaimBudget.reached(99, "x")
+		expect few == None
+	}
+
+	case "an index missing entries counts only what is indexed until the rebuild repairs it, and an extra entry counts nothing" {
+		stub Secrets.get(_) returns None
+		let held = List.range(1, 21).map((n) => "n\(n)")
+		let _ <- held.traverse((n) => Organisation(n).claim(ann(), false, None))
+		// The organisations are Ann's but her index is missing the last five (what an upgrade before the rebuild looks like): she counts only what is indexed.
+		let _ <- List.range(1, 16).map((n) => "n\(n)").traverse((n) => Owned(7).add(n))
+		let counted <- ClaimBudget.owned(7)
+		expect counted == 15
+		// An entry announcing an organisation that was never claimed is extra, and counts nothing.
+		let _ <- Owned(7).add("announced-only")
+		let afterExtra <- ClaimBudget.owned(7)
+		expect afterExtra == 15
+		// The rebuild is what repairs the gap.
+		let _ <- List.range(16, 21).map((n) => "n\(n)").traverse((n) => Owned(7).add(n))
+		let repaired <- ClaimBudget.owned(7)
+		expect repaired == 20
+	}
+
+	case "a person added to far more organisations than the list reads can still claim and list" {
+		stub Secrets.get(_) returns None
+		stub Fetch.send(_) returns each [who(7, "ann")]
+		let many = List.range(1, 301).map((n) => "m\(n)")
+		expect many.length() == 300
+		let _ <- many.traverse((n) => Organisation(n).claim(zed(), false, None))
+		let _ <- many.traverse((n) => Organisation(n).addMember(Person(zed()), ann()))
+		let _ <- many.traverse((n) => Memberships(7).add(n))
+		let session <- Accounts.signIn(ann())
+		let bearer = bearerOf(session.token)
+		let claimed <- account.POST(
+			"/_/account/orgs/:org",
+			"ann",
+			claimOf(false),
+			bearer
+		) by Visitor
+		expect claimed is Created(c) && c.org == "ann"
+		let listed <- account.GET("/_/account/orgs", bearer) by Visitor
+		// The window is the first 101 index entries, shown by name, and the cut is said.
+		expect listed is Ok(l) && l.truncated && l.orgs.length() == 100
+		let owned <- ClaimBudget.owned(7)
+		expect owned == 1
+	}
+
+	case "the owner index never holds more than the ceiling, and a name already held or one removed makes no difference to that" {
+		let filled <- List
+			.range(0, ClaimLimitCeiling)
+			.map((n) => "h\(n)")
+			.traverse((n) => Owned(3).add(n))
+		expect filled.all((ok) => ok)
+		let past <- Owned(3).add("past")
+		expect past == false
+		let again <- Owned(3).add("h5")
+		expect again == true
+		let list <- Owned(3).list()
+		expect list.length() == ClaimLimitCeiling
+		let _ <- Owned(3).remove("h5")
+		let room <- Owned(3).add("past")
+		expect room == true
+		let window <- Memberships(3).window(5)
+		expect window == []
+		let _ <- List.range(0, 8).map((n) => "w\(n)").traverse((n) => Memberships(3).add(n))
+		let firstFive <- Memberships(3).window(5)
+		expect firstFive == ["w0", "w1", "w2", "w3", "w4"]
 	}
 }

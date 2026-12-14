@@ -601,11 +601,22 @@ suite registry.store {
 			RebuildRequest { offset: 0 },
 			headers
 		) by Visitor
-		expect first == Ok(RebuildAnswer { organisations: 2, entries: 3, done: true, next: 2 })
+		expect first == Ok(RebuildAnswer {
+			organisations: 2,
+			entries: 3,
+			skipped: 0,
+			done: true,
+			next: 2,
+		})
 		let anns <- Memberships(1).list()
 		expect anns == ["acme"]
 		let bobs <- Memberships(2).list()
 		expect bobs == ["acme", "zed"]
+		// The owner index is rebuilt too, owners only: Bob is a member of acme, not its owner.
+		let annOwns <- Owned(1).list()
+		expect annOwns == ["acme"]
+		let bobOwns <- Owned(2).list()
+		expect bobOwns == ["zed"]
 		let again <- operator.POST(
 			"/_/operator/memberships/rebuild",
 			RebuildRequest { offset: 0 },
@@ -670,7 +681,13 @@ suite registry.store {
 			RebuildRequest { offset: 0 },
 			headers
 		) by Visitor
-		expect first == Ok(RebuildAnswer { organisations: 20, entries: 20, done: false, next: 20 })
+		expect first == Ok(RebuildAnswer {
+			organisations: 20,
+			entries: 20,
+			skipped: 0,
+			done: false,
+			next: 20,
+		})
 		let partial <- Memberships(1).list()
 		expect partial.length() == 20
 		// The same offset again (a call that failed) writes nothing twice.
@@ -685,7 +702,13 @@ suite registry.store {
 			RebuildRequest { offset: 20 },
 			headers
 		) by Visitor
-		expect last == Ok(RebuildAnswer { organisations: 1, entries: 1, done: true, next: 21 })
+		expect last == Ok(RebuildAnswer {
+			organisations: 1,
+			entries: 1,
+			skipped: 0,
+			done: true,
+			next: 21,
+		})
 		let all <- Memberships(1).list()
 		expect all.length() == 21
 		let past <- operator.POST(
@@ -693,7 +716,13 @@ suite registry.store {
 			RebuildRequest { offset: 400 },
 			headers
 		) by Visitor
-		expect past == Ok(RebuildAnswer { organisations: 0, entries: 0, done: true, next: 400 })
+		expect past == Ok(RebuildAnswer {
+			organisations: 0,
+			entries: 0,
+			skipped: 0,
+			done: true,
+			next: 400,
+		})
 	}
 
 	case "a rebuild batch is cut by its writes, takes at least one organisation, and next is exact" {
@@ -717,14 +746,26 @@ suite registry.store {
 			RebuildRequest { offset: 0 },
 			headers
 		) by Visitor
-		expect first == Ok(RebuildAnswer { organisations: 1, entries: 250, done: false, next: 1 })
+		expect first == Ok(RebuildAnswer {
+			organisations: 1,
+			entries: 250,
+			skipped: 0,
+			done: false,
+			next: 1,
+		})
 		// Then the two small ones fit together, and that is the end.
 		let second <- operator.POST(
 			"/_/operator/memberships/rebuild",
 			RebuildRequest { offset: 1 },
 			headers
 		) by Visitor
-		expect second == Ok(RebuildAnswer { organisations: 2, entries: 2, done: true, next: 3 })
+		expect second == Ok(RebuildAnswer {
+			organisations: 2,
+			entries: 2,
+			skipped: 0,
+			done: true,
+			next: 3,
+		})
 		let ownersIndex <- Memberships(1000).list()
 		expect ownersIndex == ["big", "small-a", "small-b"]
 		let someone <- Memberships(249).list()
@@ -920,5 +961,61 @@ suite registry.store {
 		expect nobody is RawError(400, _, _)
 		let held <- Organisation("npm").view(Operator)
 		expect held == None
+	}
+
+	case "a rebuild skips an owner whose index is full, and says so; a restore into a full index is refused and changes nothing" {
+		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"64\",\"organisations\":[],\"can\":[\"operate\"]}]"))
+		stub Crypto.digest(_, _) returns Bytes.fromUtf8("d")
+		let ann = GitHubUser {
+			id: 1,
+			login: "ann",
+		}
+		let headers = RequestHeaders.of(["Authorization: Bearer op"])
+		let held = List.range(0, ClaimLimitCeiling).map((n) => "h\(n)")
+		expect held.length() == 1000
+		let filled <- held.traverse((n) => Owned(1).add(n))
+		expect filled.all((ok) => ok)
+		// Full: a new name is refused, a name already held is fine, and a removal makes room.
+		let one <- Owned(1).add("one-more")
+		expect one == false
+		let repeat <- Owned(1).add("h0")
+		expect repeat == true
+		let size <- Owned(1).list()
+		expect size.length() == 1000
+		let state = OrgExport {
+			name: "acme",
+			owner: Some(ann),
+			members: [ann],
+			blocked: false,
+			trusted: [],
+			github: None,
+		}
+		let refused <- operator.PUT("/_/operator/orgs/:org", "acme", state, headers) by Visitor
+		expect refused is RawError(429, body, _)
+		let standing <- Organisation("acme").standing()
+		expect standing == StandingNoOrg
+		let after <- Owned(1).list()
+		expect after.length() == 1000
+		// A rebuild of an organisation Ann owns skips her entry rather than write past the bound.
+		let _ <- Organisation("acme").claim(ann, false, None)
+		let _ <- Directory(DirectoryKey).add("acme")
+		let rebuilt <- operator.POST(
+			"/_/operator/memberships/rebuild",
+			RebuildRequest { offset: 0 },
+			headers
+		) by Visitor
+		expect rebuilt == Ok(RebuildAnswer {
+			organisations: 1,
+			entries: 1,
+			skipped: 1,
+			done: true,
+			next: 1,
+		})
+		let still <- Owned(1).list()
+		expect still.length() == 1000
+		expect still.any((n) => n == "acme") == false
+		let _ <- Owned(1).remove("h0")
+		let room <- Owned(1).add("acme")
+		expect room == true
 	}
 }
