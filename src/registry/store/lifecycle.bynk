@@ -441,7 +441,10 @@ provides Lifecycle = BindingLifecycle given Settling, BindingChecks, CheckLimit 
 			DueNow(b, owner) => {
 				let allowed <- match who {
 					Person(u) => CheckLimit.allow(u.id, now),
-					Operator => Effect.pure(CheckAllowed),
+					Operator => {
+						let shared <- CheckLimit.allowShared(now)
+						Effect.pure(if shared { CheckAllowed } else { BudgetSpent })
+					},
 				}
 				match allowed {
 					PersonLimited => Effect.pure(FreshLimited),

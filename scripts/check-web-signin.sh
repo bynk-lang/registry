@@ -550,6 +550,7 @@ before="$(org_state)"
 routes=(
   "POST /_/account/orgs/other-$org application/json {\"block\":false}"
   "POST /_/account/orgs/$org/bind application/json {}"
+  "POST /_/account/orgs/$org/verify application/json {}"
   "PUT /_/account/orgs/$org/blocked application/json {\"blocked\":true}"
   "PUT /_/account/orgs/$org/members/$other_login application/json {}"
   "DELETE /_/account/orgs/$org/members/$other_id application/json {}"
