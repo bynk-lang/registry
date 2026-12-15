@@ -972,7 +972,7 @@ suite registry.store {
 		}
 		let headers = RequestHeaders.of(["Authorization: Bearer op"])
 		let held = List.range(0, ClaimLimitCeiling).map((n) => "h\(n)")
-		expect held.length() == 1000
+		expect held.length() == 500
 		let filled <- held.traverse((n) => Owned(1).add(n))
 		expect filled.all((ok) => ok)
 		// Full: a new name is refused, a name already held is fine, and a removal makes room.
@@ -981,7 +981,7 @@ suite registry.store {
 		let repeat <- Owned(1).add("h0")
 		expect repeat == true
 		let size <- Owned(1).list()
-		expect size.length() == 1000
+		expect size.length() == 500
 		let state = OrgExport {
 			name: "acme",
 			owner: Some(ann),
@@ -995,7 +995,7 @@ suite registry.store {
 		let standing <- Organisation("acme").standing()
 		expect standing == StandingNoOrg
 		let after <- Owned(1).list()
-		expect after.length() == 1000
+		expect after.length() == 500
 		// A rebuild of an organisation Ann owns skips her entry rather than write past the bound.
 		let _ <- Organisation("acme").claim(ann, false, None)
 		let _ <- Directory(DirectoryKey).add("acme")
@@ -1012,7 +1012,7 @@ suite registry.store {
 			next: 1,
 		})
 		let still <- Owned(1).list()
-		expect still.length() == 1000
+		expect still.length() == 500
 		expect still.any((n) => n == "acme") == false
 		let _ <- Owned(1).remove("h0")
 		let room <- Owned(1).add("acme")

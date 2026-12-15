@@ -912,9 +912,10 @@ body="$(expect 429 POST /_/account/orgs/lim-021 "$operator" "{\"block\":false,\"
 expect 401 PUT "/_/operator/accounts/$lim_login/claim-limit" "$lim_token" '{"limit":500}' >/dev/null
 expect 401 PUT "/_/operator/accounts/$lim_login/claim-limit" - '{"limit":500}' >/dev/null
 refused_before_github 429 claim_limit "$lim_login" "$lim_token"
-# A limit is a whole number from 1 to 1000, of a user GitHub has.
+# A limit is a whole number from 1 to 500, of a user GitHub has.
 expect 400 PUT "/_/operator/accounts/$lim_login/claim-limit" "$operator" '{"limit":0}' >/dev/null
-expect 400 PUT "/_/operator/accounts/$lim_login/claim-limit" "$operator" '{"limit":1001}' >/dev/null
+over="$(expect 400 PUT "/_/operator/accounts/$lim_login/claim-limit" "$operator" '{"limit":501}')"
+[[ "$over" == *"500"* ]] || fail "the refusal of 501 doesn't name 500: $over"
 expect 400 PUT "/_/operator/accounts/no-such-user-anywhere/claim-limit" "$operator" '{"limit":30}' >/dev/null
 refused_before_github 429 claim_limit "$lim_login" "$lim_token"
 # An operator raises it to 21: the person's own login's name is the 21st, and the next is refused.
@@ -928,7 +929,7 @@ expect 201 POST "/_/account/orgs/$lim_login" "$lim_token" '{"block":false}' >/de
 body="$(expect 429 POST /_/account/orgs/lim-021 "$operator" "{\"block\":false,\"owner\":\"$lim_login\"}")"
 [[ "$(field "$body" error)" == claim_limit ]] || fail "the claim beyond the raised limit wasn't claim_limit: $body"
 # Up to 100 names listed, not truncated; the 101st is cut by name, and flagged.
-expect 200 PUT "/_/operator/accounts/$lim_login/claim-limit" "$operator" '{"limit":1000}' >/dev/null
+expect 200 PUT "/_/operator/accounts/$lim_login/claim-limit" "$operator" '{"limit":500}' >/dev/null
 for i in $(seq 21 99); do
   expect 201 POST "/_/account/orgs/$(printf 'lim-%03d' "$i")" "$operator" "{\"block\":false,\"owner\":\"$lim_login\"}" >/dev/null
 done
