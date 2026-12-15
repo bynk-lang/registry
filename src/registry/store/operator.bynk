@@ -1068,7 +1068,7 @@ service operator from http {
 	`operate`, bearer only: a cookie, a person's token or no credential never gets
 	here, so no one raises their own. The person is named by GitHub login and asked
 	of GitHub once (the registry's shared hour of checks). The limit is a whole number
-	from 1 to 1000. Answers the limit as it now stands and how many names they own.
+	from 1 to 500. Answers the limit as it now stands and how many names they own.
 	`400` for a limit outside that or a login GitHub doesn't have, `429 busy`,
 	`502`. Every refusal changes nothing.
 	---

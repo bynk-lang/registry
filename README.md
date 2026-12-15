@@ -713,12 +713,12 @@ owns is never refused for the limit: it isn't a further name. The only state is 
 limit an operator has set (`ClaimLimits`, keyed by GitHub id); none is the 20.
 
 ```bash
-# Set a person's limit (1 to 1000; the default is 20). Lowering it takes no name away: it only
+# Set a person's limit (1 to 500; the default is 20). Lowering it takes no name away: it only
 # refuses further ones. Bearer only: a person can't raise their own, and a cookie, a person's
 # token or no credential is 401. The person is named by GitHub login and looked up once.
 curl -X PUT https://<registry>/_/operator/accounts/<github-login>/claim-limit -H "authorization: Bearer $OPERATOR" \
   -H 'content-type: application/json' -d '{"limit":50}'
-#   200 — {"login", "id", "limit", "owned"}; 400 for a limit outside 1 to 1000 or a login GitHub doesn't have;
+#   200 — {"login", "id", "limit", "owned"}; 400 for a limit outside 1 to 500 or a login GitHub doesn't have;
 #   429 busy; 502 github
 ```
 
@@ -781,7 +781,7 @@ curl -X POST https://<registry>/_/account/orgs/acme/tokens -H "authorization: Be
 | `POST /_/account/orgs/<org>/bind` | the registry owner of an unbound organisation, signed in as themselves (account token or web session) | bind it to its GitHub account by the same proof as a claim: `200` with `github`; the refusals of a claim, `409 already_bound` once bound, `403 forbidden` for anyone else (an operator token too), `404` for a name they can't see |
 | `POST /_/account/orgs/<org>/verify` | the registry owner, or a current owner of the bound GitHub account (account token or web session) | re-run the check of a bound organisation, and adopt the name if its owner has lapsed: `200 {"state", "adopted", "review"}` (see "The life of a binding"); an adoption is held to the claim limit: `429 claim_limit`, nothing changed |
 | `POST /_/operator/orgs/<org>/bind`, `POST /_/operator/orgs/<org>/owner` | an operator (`operate`); bearer only | bind an unbound name to a GitHub account by id, and transfer a name (see "The life of a binding") |
-| `PUT /_/operator/accounts/<login>/claim-limit` `{"limit"}` | an operator (`operate`); bearer only | set how many names that person may own (see "The claim limit"): `200 {"login", "id", "limit", "owned"}`; `400` for a limit outside 1 to 1000 or a login GitHub doesn't have, `429 busy`, `502 github` |
+| `PUT /_/operator/accounts/<login>/claim-limit` `{"limit"}` | an operator (`operate`); bearer only | set how many names that person may own (see "The claim limit"): `200 {"login", "id", "limit", "owned"}`; `400` for a limit outside 1 to 500 or a login GitHub doesn't have, `429 busy`, `502 github` |
 | `GET /_/account/orgs` | the session | the organisations the person owns or belongs to: `{"orgs": [{"name", "role": "owner" \| "member", "blocked"}], "truncated"}`, by name, **at most 100**: `truncated` is `true` when there were more (the first 100 by name are given, the same ones every time) and `false` otherwise. An operator token, as no credential, is `401`; `no-store` |
 | `GET /_/account/orgs/<org>` | members (token or web session) | the owner, members, whether it is blocked, its tokens (never the tokens themselves), its trusted publishers, its `teams` (`{"id", "orgId", "slug"}`), and `github`: what the name is bound to, if anything; `no-store` |
 | `PUT /_/account/orgs/<org>/blocked` `{"blocked"}` | the owner (token or web session) | block or unblock; the catalogue's document follows on the next read (see "Catalogue"). This and the members, tokens and trusted-publisher routes below re-check a stale binding first and are refused when the owner has lapsed or the App is missing (see "The life of a binding") |

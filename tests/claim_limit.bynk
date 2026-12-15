@@ -185,7 +185,7 @@ suite registry.store {
 		expect Fetch.send called 0 times
 	}
 
-	case "an operator's limit is a whole number from 1 to 1000 for a GitHub user, and a refusal changes nothing" {
+	case "an operator's limit is a whole number from 1 to 500 for a GitHub user, and a refusal changes nothing" {
 		stub Secrets.get("REGISTRY_TOKENS") returns Some(Secret.of("[{\"sha256\":\"037aeaeaf4bbf26ddabe7256a8294dc52da48d575a1247b5c2598c47de7aebab\",\"organisations\":[],\"can\":[\"operate\"]}]"))
 		stub Secrets.get(_) returns None
 		stub Fetch.send(_) returns each [gone(), answer(500, "{}"), who(7, "ann"), who(7, "ann"), who(7, "ann")]
@@ -200,7 +200,7 @@ suite registry.store {
 		let huge <- operator.PUT(
 			"/_/operator/accounts/:login/claim-limit",
 			"ann",
-			ClaimLimitRequest { limit: 1001 },
+			ClaimLimitRequest { limit: 501 },
 			op
 		) by Visitor
 		expect huge is RawError(400, body, _) && errorOf(body) == "bad_request"
@@ -240,10 +240,22 @@ suite registry.store {
 		let top <- operator.PUT(
 			"/_/operator/accounts/:login/claim-limit",
 			"ann",
-			ClaimLimitRequest { limit: 1000 },
+			ClaimLimitRequest { limit: 500 },
 			op
 		) by Visitor
-		expect top is Ok(r) && r.limit == 1000
+		expect top is Ok(r) && r.limit == 500
+	}
+
+	case "a limit stored above the ceiling reads as the ceiling" {
+		let _ <- ClaimLimits(8).set(1000)
+		let clamped <- ClaimLimits(8).limit()
+		expect clamped == 500
+		let _ <- ClaimLimits(8).set(501)
+		let over <- ClaimLimits(8).limit()
+		expect over == 500
+		let _ <- ClaimLimits(8).set(500)
+		let at <- ClaimLimits(8).limit()
+		expect at == 500
 	}
 
 	case "a person whose limit an operator raised claims more, and the 21st name under 21 is the last" {

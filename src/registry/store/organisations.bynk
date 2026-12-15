@@ -1613,7 +1613,7 @@ const ClaimLimit: Int = 20
 The most an operator may set a person's limit to, so a typing mistake can't
 lift it out of reach.
 ---
-const ClaimLimitCeiling: Int = 1000
+const ClaimLimitCeiling: Int = 500
 
 ---
 A person's claim limit when an operator has set one (design 2026-12-13, S4):
@@ -1630,7 +1630,14 @@ agent ClaimLimits {
 
 	on call limit() -> Effect[Int] {
 		let set = raised
-		set.getOrElse(ClaimLimit)
+		let stored = set.getOrElse(ClaimLimit)
+		// A limit stored above the ceiling (the ceiling was 1000 before 15 December
+		// 2026) reads as the ceiling: the lookup fails closed.
+		if stored > ClaimLimitCeiling {
+			Effect.pure(ClaimLimitCeiling)
+		} else {
+			Effect.pure(stored)
+		}
 	}
 
 	on call set(n: Int) -> Effect[()] {
