@@ -27,6 +27,8 @@
 #   verify       the live Worker accepts the operator token (REGISTRY_TOKENS parsed)
 #   orgs         claims the conformance (staging) or probe (production)
 #                organisation; in staging, registers the trusted publisher
+#   rebuild      the package catalogue's backfill and the people's index, from
+#                what is stored (needed once after the deploy that adds them)
 #   conformance  staging: a full conformance run; production: the read checks
 #   github       the GitHub environment's secrets and variables, read back
 #
@@ -40,7 +42,7 @@ umask 077
 
 here="$(cd "$(dirname "$0")/.." && pwd)"
 repo_slug="bynk-lang/registry"
-all_phases="toolchain keys tokens deploy seed verify orgs conformance github"
+all_phases="toolchain keys tokens deploy seed verify orgs rebuild conformance github"
 
 usage() {
   sed -n '6,9p' "$0" | sed 's/^# \{0,1\}//' >&2
@@ -558,6 +560,35 @@ PY
       ok "registered $repository's $workflow ($github_env) as a trusted publisher of $org"
     fi
   fi
+fi
+
+# ---------------------------------------------------------------------------
+# rebuild: the derived state a deploy doesn't build. Both runs are idempotent,
+# and each starts from the beginning.
+
+if wants rebuild; then
+  say "Rebuild the catalogue and the people's index"
+  position='{"phase":"packages","cursor":"","offset":0,"failures":0}'
+  while :; do
+    got="$(call POST /_/operator/catalogue/backfill "$operate" "$position")"
+    [[ "$(status_of "$got")" == 200 ]] || die "the catalogue backfill answered $got"
+    position="$(python3 -c 'import json,sys; a=json.loads(sys.argv[1]); print("" if a["done"] else json.dumps(a["next"]))' "$(body_of "$got")")"
+    [[ -n "$position" ]] || break
+    sleep 1 # the operator routes allow 60 calls a minute
+  done
+  python3 -c 'import json,sys; a=json.loads(sys.argv[1]); sys.exit(not (a["ready"] and a["failures"] == 0))' "$(body_of "$got")" ||
+    die "the catalogue backfill ended with failures (the Worker's log names each package): $(body_of "$got")"
+  ok "the catalogue is backfilled and served at $url/_/catalogue.json"
+  offset=0; entries=0; skipped=0
+  while :; do
+    got="$(call POST /_/operator/memberships/rebuild "$operate" "{\"offset\":$offset}")"
+    [[ "$(status_of "$got")" == 200 ]] || die "the people's index rebuild answered $got"
+    read -r finished offset wrote left <<<"$(python3 -c 'import json,sys; a=json.loads(sys.argv[1]); print(a["done"], a["next"], a["entries"], a["skipped"])' "$(body_of "$got")")"
+    entries=$((entries + wrote)); skipped=$((skipped + left))
+    [[ "$finished" != True ]] || break
+    sleep 1
+  done
+  ok "the people's index is rebuilt: $entries entries, $skipped skipped"
 fi
 
 # ---------------------------------------------------------------------------

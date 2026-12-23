@@ -68,11 +68,16 @@ while IFS= read -r -d '' file; do
   esac
 done < <(find "$dir" -mindepth 1 -name '.*' -prune -o -type f -print0 | sort -z)
 count=0
+put() { # put <key>
+  "${wrangler[@]}" r2 object put "$bucket/$1" --file "$dir/$1" "${local_args[@]}" >/dev/null
+  count=$((count + 1))
+}
 while IFS= read -r -d '' file; do
   key="${file#"$dir"/}"
-  "${wrangler[@]}" r2 object put "$bucket/$key" --file "$file" "${local_args[@]}" >/dev/null
-  count=$((count + 1))
+  [[ "$key" == config.json ]] || put "$key"
 done < <(find "$dir" -mindepth 1 -name '.*' -prune -o -type f -print0 | sort -z)
+# Last, so it never points clients at an archive that isn't stored yet.
+put config.json
 [[ $count -gt 0 ]] || { echo "seed.sh: \`$dir\` has no files to seed" >&2; exit 1; }
 echo "seed.sh: seeded $count object(s) into \`$bucket\`"
 echo "seed.sh: a seeded package has no catalogue row until the backfill runs: POST /_/operator/catalogue/backfill (README, \"Catalogue\")"
