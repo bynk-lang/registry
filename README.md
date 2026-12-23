@@ -97,6 +97,7 @@ service is seen there before it is released.
 | `scripts/install-release.sh` | Installs a release's `bynk` and admission module for a deploy, checked against its `SHA256SUMS` |
 | `scripts/registry-id.sh`, `scripts/test-registry-id.sh` | The registry id each environment may have (production `bynk`, staging anything else), and its tests |
 | `scripts/go-live.sh` | The first, local deploy of an environment, end to end: keys, tokens, deploy, seed, claims, the catalogue and index rebuild, conformance and the GitHub environment (see "Deploying") |
+| `scripts/wait-live.sh` | Waits until a registry just deployed answers with the new code; the deploy workflow runs it before its checks |
 | `runbooks/` | One release's operator steps, where it needs more than "Deploying" says |
 
 **One context owns the bucket.** Under the standard library's resource model a

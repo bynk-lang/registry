@@ -680,9 +680,9 @@ cat <<EOF
      2. Release and dispatch (you cut releases):
 EOF
 if [[ $env_name == staging ]]; then
-  echo "          gh release create v0.1.0-rc.1 --target main --prerelease --title v0.1.0-rc.1 --notes 'Staging'"
-  echo "          gh workflow run deploy-registry.yml --repo $repo_slug --ref main -f tag=v0.1.0-rc.1"
+  echo "          gh release create <vX.Y.Z-rc.N> --target main --prerelease --title <vX.Y.Z-rc.N> --notes 'Staging'"
+  echo "          gh workflow run deploy-registry.yml --repo $repo_slug --ref main -f tag=<vX.Y.Z-rc.N>"
 else
-  echo "          gh release create v0.1.0 --target main --title v0.1.0 --notes '…'"
-  echo "          gh workflow run deploy-registry.yml --repo $repo_slug --ref main -f tag=v0.1.0   # then approve production"
+  echo "          gh release create <vX.Y.Z> --target main --title <vX.Y.Z> --notes '…'"
+  echo "          gh workflow run deploy-registry.yml --repo $repo_slug --ref main -f tag=<vX.Y.Z>   # then approve production"
 fi

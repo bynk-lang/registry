@@ -119,6 +119,16 @@ jobs:
           WEB_SESSION_KEY: ${{ secrets.REGISTRY_WEB_SESSION_KEY }}
           LOGIN_STATE_KEY: ${{ secrets.REGISTRY_LOGIN_STATE_KEY }}
         run: bynk deploy --env staging --yes
+      # From main, like the workflow: a tag cut before the script existed can still
+      # be deployed.
+      - name: Wait for the new code to answer
+        env:
+          URL: ${{ vars.REGISTRY_URL }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/contents/scripts/wait-live.sh?ref=$GITHUB_SHA" \
+            -H 'Accept: application/vnd.github.raw' > "$RUNNER_TEMP/wait-live.sh"
+          bash "$RUNNER_TEMP/wait-live.sh" "$URL"
       - name: Conformance, in full
         env:
           URL: ${{ vars.REGISTRY_URL }}
@@ -283,6 +293,16 @@ jobs:
           WEB_SESSION_KEY: ${{ secrets.REGISTRY_WEB_SESSION_KEY }}
           LOGIN_STATE_KEY: ${{ secrets.REGISTRY_LOGIN_STATE_KEY }}
         run: bynk deploy --env production --yes
+      # From main, like the workflow: a tag cut before the script existed can still
+      # be deployed.
+      - name: Wait for the new code to answer
+        env:
+          URL: ${{ vars.REGISTRY_URL }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/contents/scripts/wait-live.sh?ref=$GITHUB_SHA" \
+            -H 'Accept: application/vnd.github.raw' > "$RUNNER_TEMP/wait-live.sh"
+          bash "$RUNNER_TEMP/wait-live.sh" "$URL"
       - name: Conformance, read checks
         env:
           URL: ${{ vars.REGISTRY_URL }}
