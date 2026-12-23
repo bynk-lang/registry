@@ -96,7 +96,8 @@ service is seen there before it is released.
 | `scripts/deploy-guard.sh`, `scripts/test-deploy-guard.sh` | The deploy workflow's ref guard, and its tests |
 | `scripts/install-release.sh` | Installs a release's `bynk` and admission module for a deploy, checked against its `SHA256SUMS` |
 | `scripts/registry-id.sh`, `scripts/test-registry-id.sh` | The registry id each environment may have (production `bynk`, staging anything else), and its tests |
-| `scripts/go-live.sh` | The first, local deploy of an environment, end to end: keys, tokens, deploy, seed, claims, conformance and the GitHub environment (see "Deploying") |
+| `scripts/go-live.sh` | The first, local deploy of an environment, end to end: keys, tokens, deploy, seed, claims, the catalogue and index rebuild, conformance and the GitHub environment (see "Deploying") |
+| `runbooks/` | One release's operator steps, where it needs more than "Deploying" says |
 
 **One context owns the bucket.** Under the standard library's resource model a
 bucket belongs to the context that declares it, so the read service, the
@@ -1369,7 +1370,12 @@ gh release create v0.1.0 --target main --title v0.1.0 --notes "…"
    the approval) does the same with `--env production`, then runs the
    conformance read checks.
 
-**Rollback** is running the workflow with the previous tag.
+**Rollback** is running the workflow with the previous tag, **unless the release
+changed stored state or the routes**. An agent that meets a record a newer build
+wrote faults (`NewerSchema`) and leaves it alone, so an older tag can't serve the
+organisations, tokens or packages touched since. `bynk.schema.lock` tells: if an
+agent's latest version differs between the two tags, fix forward with a new release.
+v0.2.0 is such a release (`runbooks/v0.2.0.md`).
 
 **What keeps this honest** (set up on this repository with the environments, in R6, bynk-lang/bynk#2413):
 
@@ -1427,9 +1433,13 @@ scripts/go-live.sh staging          # then: scripts/go-live.sh production
 **After the first deploy of the catalogue (#30), backfill it** on each
 environment, with an `operate` token (see "Catalogue", "Backfilling"): until
 then `GET /_/catalogue.json` is `404`, the staging deploy's catalogue check is
-skipped with a warning, and a takedown answers `"catalogue": "none"`. Backfill
-staging, deploy again (or run the check's reads by hand), then backfill
-production before its approval.
+skipped with a warning, and a takedown answers `"catalogue": "none"`. The route
+exists only once the new code is live, so in each environment the backfill comes
+straight after the deploy. `scripts/go-live.sh <env> --only rebuild` runs it to the
+end, and the people's index rebuild (see "Accounts") with it; repeating it changes
+nothing. Backfill staging, deploy staging again so its catalogue check runs (a
+final release does, before it asks for production's approval), then approve
+production and backfill it.
 
 It asks for a few settings once (the Cloudflare account, the hostname, the
 OAuth app's client id), then generates the keys, the registry directory and
@@ -1494,19 +1504,17 @@ publishes fresh ones. Staging goes first, then production, each in this
 order:
 
 1. **Locally** (production), in its registry directory
-   (`~/.bynk-registry/production/reg`): `mkdir -p _ && mv dl _/dl`, so that no
+   (`~/.bynk-registry/production/registry`): `mkdir -p _ && mv dl _/dl`, so that no
    archive is left under `dl/` (`go-live.sh` refuses a directory that still has
    one), then `go-live.sh production --only keys`, which sets `"dl": "_/dl"` and
    `"api": "_/api"` in the local `config.json`. Nothing remote changes.
-2. **Copy the archive** (production): upload `bynk-probe/hello` 0.1.0's archive
-   (the one file under `_/dl/sha256/` locally) to its new key,
-   leaving the old object: `wrangler r2 object put
-   <bucket>/_/dl/sha256/<hex> --file ~/.bynk-registry/production/reg/_/dl/sha256/<hex> --remote`.
-   The old tree ignores it, so this is safe before the deploy.
+2. **The archive goes with the seed** (production): the next step uploads
+   `bynk-probe/hello` 0.1.0's archive to its new key, `_/dl/sha256/<hex>`, and
+   leaves the old object. `seed.sh` writes `config.json` last, so it never points
+   at an archive that isn't there.
 3. **Switch `config.json` and deploy together**: `go-live.sh <env> --only seed`
-   (uploads the new `config.json`; every other file is unchanged) in the same
-   window as the deploy workflow, which is why the archive is copied first:
-   the workflow's production read check (`--read-only --package …`) runs right
+   (uploads the archive, then the new `config.json`) in the same
+   window as the deploy workflow: the workflow's production read check (`--read-only --package …`) runs right
    after the deploy, against the live `config.json`, and fetches that archive.
    `config.json` is cached for 60 seconds at the edge. Staging has no archive
    to copy (each deploy publishes its own): switch and deploy, and its

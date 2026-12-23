@@ -18,10 +18,11 @@
 # tree is the old layout, the check also states and proves what an upgrade does
 # to the archives it stored under `dl/`: nothing. The upgrade doesn't move them,
 # so this tree doesn't serve them, at `dl/` or at `_/dl/`. They stay in the
-# bucket, orphaned, until an operator moves them to `_/dl/` (README, "Moving an
+# bucket, orphaned, until an operator copies them to `_/dl/` (README, "Moving an
 # existing registry": `go-live.sh` adds a probe package to production, so
 # production has one if it has run). There is no migration on purpose; the
-# check keeps that honest, and fails if it ever changes silently.
+# check keeps that honest, and fails if it ever changes silently. It then makes
+# that copy, as the operator does, and goes on from there.
 #
 # The publish records (#31), and the publisher (S4), are new state: `PackageIndex` gains `published`,
 # which the schema lock classifies as additive, so nothing is migrated. The older
@@ -128,6 +129,9 @@ serve() {
   dev_pid=$!
   # The routes this tree declares: `/_/account` and so on, or the old root.
   if grep -q '"/_/account/login"' "$1/src/registry/store/accounts.bynk"; then route=/_; else route=; fi
+  # The operator and status routes moved with them, from `/_operator` and `/_status`.
+  if [[ -n "$route" ]]; then operator_route=/_/operator status_route=/_/status
+  else operator_route=/_operator status_route=/_status; fi
   for _ in $(seq 1 120); do
     [[ -s "$work/ready.json" ]] && break
     kill -0 "$dev_pid" 2>/dev/null || { cat "$work/dev.log" >&2; exit 1; }
@@ -246,14 +250,14 @@ expect 200 PUT "$route/account/orgs/$borg/blocked" "$ann" '{"blocked":true}' >/d
 # which logs it (the log's records have no `catalogue` there). The log is
 # stored state like the rest, and this tree must read it (#30, S2).
 put_version "$kept" "$org" 0.1.5
-expect 200 POST "$route/operator/withdraw/$org/probe/0.1.5" "$operator" '{"reason":"upgrade check takedown"}' >/dev/null
-expect 409 POST "$route/operator/withdraw/$org/probe/0.1.5" "$operator" '{"reason":"upgrade check takedown"}' >/dev/null
+expect 200 POST "$operator_route/withdraw/$org/probe/0.1.5" "$operator" '{"reason":"upgrade check takedown"}' >/dev/null
+expect 409 POST "$operator_route/withdraw/$org/probe/0.1.5" "$operator" '{"reason":"upgrade check takedown"}' >/dev/null
 # The organisation, as the older tree now holds it (the tokens above are part of it).
 before="$(expect 200 GET "$route/account/orgs/$org" "$ann")"
 # ... and its export, as it writes one: tick the daily pass until it finishes.
 for _ in $(seq 1 12); do
   curl -s -o /dev/null "$url/__scheduled?cron=17+*+*+*+*"
-  status="$(curl -s "$url/_/status/export")"
+  status="$(curl -s "$url$status_route/export")"
   [[ "$(python3 -c 'import json,sys; s=json.loads(sys.argv[1]); print(s["phase"] == "idle" and s["last"].get("kind") != "None")' "$status")" == True ]] && break
 done
 [[ "$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["phase"])' "$status")" == idle ]] || fail "$base's export didn't finish: $status"
@@ -498,6 +502,26 @@ if [[ -z "$old_route" ]]; then
   [[ "$(code "$url/dl/sha256/$hex")" == 404 ]] || fail "an archive stored under dl/ is still served at /dl/sha256/<hex>"
   [[ "$(code "$url/_/dl/sha256/$hex")" == 404 ]] || fail "an archive stored under dl/ is served at /_/dl/sha256/<hex>: the upgrade migrated it, so say so (README, #49)"
   echo "check-upgrade: archives stored under dl/ by $base are left in the bucket, served at neither dl/ nor _/dl/: the upgrade doesn't migrate them"
+  # ... until an operator copies them (README, "Moving an existing registry"):
+  # each live archive, under its new key, is served there. The catalogue's
+  # backfill below needs this, since it dates a version by its stored archive.
+  moved="$(curl -s "$url/$org/probe" "$url/$borg/probe" | python3 -c '
+import base64, json, sys
+print("\n".join(sorted({base64.b64decode(l["checksum"][len("sha256-"):]).hex()
+                        for l in map(json.loads, filter(str.strip, sys.stdin)) if not l.get("withdrawn")})))')"
+  grep -qx "$hex" <<<"$moved" || fail "the index doesn't list the archive $hex"
+  stop
+  for old_hex in $moved; do
+    "${wrangler[@]}" r2 object get "registry-store-store/dl/sha256/$old_hex" --local --persist-to "$persist" \
+      --file "$work/moved" >/dev/null 2>&1 || fail "$base stored no archive dl/sha256/$old_hex"
+    "${wrangler[@]}" r2 object put "registry-store-store/_/dl/sha256/$old_hex" --local --persist-to "$persist" \
+      --file "$work/moved" >/dev/null 2>&1 || fail "can't copy dl/sha256/$old_hex to _/dl/"
+  done
+  serve "$here"
+  for old_hex in $moved; do
+    [[ "$(code "$url/_/dl/sha256/$old_hex")" == 200 ]] || fail "an archive copied to _/dl/ isn't served there: $old_hex"
+  done
+  echo "check-upgrade: the archives an operator copies from dl/ to _/dl/ are served there"
 else
   [[ "$(code "$url/_/dl/sha256/$hex")" == 200 ]] || fail "an archive stored under _/dl/ isn't served after the upgrade"
   echo "check-upgrade: an archive stored under _/dl/ by $base is served after the upgrade"
