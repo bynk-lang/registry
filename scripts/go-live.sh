@@ -170,7 +170,10 @@ cloudflare_env() { # the Cloudflare account, for one command's environment only
 
 bin="$state_root/toolchain/$toolchain"
 bynk="$bin/bynk"
-if wants toolchain || [[ ! -x "$bynk" ]]; then
+# A deploy compiles the service, which includes the admission module; a fresh
+# checkout doesn't have it (it is git-ignored).
+if wants toolchain || [[ ! -x "$bynk" ]] ||
+  { wants deploy && [[ ! -f "$here/src/registry/bynk_registry_core.wasm" ]]; }; then
   say "Toolchain: bynk $toolchain"
   case "$(uname -s)-$(uname -m)" in
     Darwin-arm64) target=aarch64-apple-darwin ;;
