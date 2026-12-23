@@ -170,7 +170,10 @@ cloudflare_env() { # the Cloudflare account, for one command's environment only
 
 bin="$state_root/toolchain/$toolchain"
 bynk="$bin/bynk"
-if wants toolchain || [[ ! -x "$bynk" ]]; then
+# A deploy compiles the service, which includes the admission module; a fresh
+# checkout doesn't have it (it is git-ignored).
+if wants toolchain || [[ ! -x "$bynk" ]] ||
+  { wants deploy && [[ ! -f "$here/src/registry/bynk_registry_core.wasm" ]]; }; then
   say "Toolchain: bynk $toolchain"
   case "$(uname -s)-$(uname -m)" in
     Darwin-arm64) target=aarch64-apple-darwin ;;
@@ -382,6 +385,14 @@ github_app_key() { # the key, converted, as one line of base64; empty without on
   fi
   tr -d '\r\n' <"$file"
 }
+check_github_app() { # the pair is this environment's App, by GitHub's own answer
+  [[ -n "$app_id" ]] || return 0
+  local slug checked
+  slug="$(awk -v s="[env.$env_name.vars]" '/^\[/ { on = ($0 == s) } on && $1 == "GITHUB_APP_SLUG" { gsub(/"/, "", $3); print $3 }' "$here/bynk.toml")"
+  [[ -n "$slug" ]] || die "bynk.toml has no GITHUB_APP_SLUG for $env_name"
+  checked="$("$here/scripts/check-github-app.sh" "$state" "$slug")" || die "the GitHub App's id and key aren't usable (see above)"
+  ok "GitHub accepts the App: $checked"
+}
 github_app_settings() { # sets app_id and app_key, both or neither
   app_id="$(github_app_id)"
   app_key="$(github_app_key)"
@@ -467,6 +478,7 @@ write_deploy_secrets() {
   web_key="$(session_key web-session-key)"
   login_key="$(session_key login-state-key)"
   github_app_settings
+  check_github_app
   {
     printf 'REGISTRY_SIGNING_KEY=%s\n' "$(b64 "$delegate_key")"
     printf 'REGISTRY_SIGNING_PUBLIC=%s\n' "$delegate_public"
@@ -669,6 +681,7 @@ if wants github; then
     put_secret REGISTRY_GITHUB_CLIENT_SECRET "$client_secret"; want_secrets="$want_secrets REGISTRY_GITHUB_CLIENT_SECRET"
   fi
   github_app_settings
+  check_github_app
   if [[ -n "$app_id" ]]; then
     put_secret REGISTRY_GITHUB_APP_ID "$app_id"
     put_secret REGISTRY_GITHUB_APP_PRIVATE_KEY "$app_key"
