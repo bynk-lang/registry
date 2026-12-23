@@ -1452,7 +1452,12 @@ then checked: the seeded `config.json` read back, the operator token accepted
 by the live Worker (a `REGISTRY_TOKENS` that doesn't parse is silently empty,
 so this is the check that catches it), the organisation claimed, staging's
 trusted publisher registered, conformance run, and the GitHub environment read
-back. Every phase can be rerun alone (`--only verify,orgs`). It never commits,
+back. Every phase can be rerun alone (`--only verify,orgs`). It
+reads the live registry's root key before anything else, and stops if this machine's
+keys or tokens are missing or belong to another registry, so a lost
+`~/.bynk-registry/<env>` is never quietly replaced. Restore it from its backup; for
+staging alone, `--replace-root` gives the registry a new identity instead (then run
+`--only keys,tokens,deploy,seed,verify,github` so that every copy of the keys agrees). It never commits,
 releases or dispatches; it ends by saying what to do next.
 
 ## Seeding
