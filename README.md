@@ -97,6 +97,7 @@ service is seen there before it is released.
 | `scripts/install-release.sh` | Installs a release's `bynk` and admission module for a deploy, checked against its `SHA256SUMS` |
 | `scripts/registry-id.sh`, `scripts/test-registry-id.sh` | The registry id each environment may have (production `bynk`, staging anything else), and its tests |
 | `scripts/go-live.sh` | The first, local deploy of an environment, end to end: keys, tokens, deploy, seed, claims, the catalogue and index rebuild, conformance and the GitHub environment (see "Deploying") |
+| `scripts/check-github-app.sh` | Asks GitHub whether an App id and private key are a pair, and the App expected; `go-live.sh` runs it before storing them |
 | `scripts/wait-live.sh` | Waits until a registry just deployed answers with the new code; the deploy workflow runs it before its checks |
 | `runbooks/` | One release's operator steps, where it needs more than "Deploying" says |
 
