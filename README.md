@@ -1457,7 +1457,7 @@ reads the live registry's root key before anything else, and stops if this machi
 keys or tokens are missing or belong to another registry, so a lost
 `~/.bynk-registry/<env>` is never quietly replaced. Restore it from its backup; for
 staging alone, `--replace-root` gives the registry a new identity instead (then run
-`--only seed,deploy,verify,github` so that every copy of the keys agrees). It never commits,
+`--only keys,tokens,deploy,seed,verify,github` so that every copy of the keys agrees). It never commits,
 releases or dispatches; it ends by saying what to do next.
 
 ## Seeding
