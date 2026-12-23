@@ -47,7 +47,7 @@ all_phases="toolchain keys tokens deploy seed verify orgs rebuild conformance gi
 usage() {
   sed -n '6,9p' "$0" | sed 's/^# \{0,1\}//' >&2
   echo "options: --plan, --only <phases>, --yes (no confirmation before deploying), --state <dir>," >&2
-  echo "         --url <origin> (another origin, such as a local \`bynk dev\`, for verify/orgs/conformance)" >&2
+  echo "         --replace-root (staging only: a new identity over the live one), --url <origin> (another origin, such as a local \`bynk dev\`, for verify/orgs/conformance)" >&2
   echo "phases: $all_phases" >&2
   exit 2
 }
@@ -66,11 +66,12 @@ case "$env_name" in
   staging|production) ;;
   *) usage ;;
 esac
-plan=0; yes=0; only=""; url_override=""; state_root="${BYNK_REGISTRY_STATE:-$HOME/.bynk-registry}"
+plan=0; yes=0; replace_root=0; only=""; url_override=""; state_root="${BYNK_REGISTRY_STATE:-$HOME/.bynk-registry}"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --plan) plan=1; shift ;;
     --yes) yes=1; shift ;;
+    --replace-root) replace_root=1; shift ;;
     --only) [[ $# -ge 2 ]] || usage; only="$2"; shift 2 ;;
     --state) [[ $# -ge 2 ]] || usage; state_root="$2"; shift 2 ;;
     --url) [[ $# -ge 2 ]] || usage; url_override="$2"; shift 2 ;;
@@ -80,6 +81,8 @@ done
 for p in $(tr ',' ' ' <<<"$only"); do
   [[ " $all_phases " == *" $p "* ]] || die "no phase \`$p\` (phases: $all_phases)"
 done
+[[ $replace_root == 0 || "$env_name" == staging ]] ||
+  die "--replace-root is staging's alone: production's root key is built into bynk"
 wants() { [[ -z "$only" || ",$only," == *",$1,"* ]]; }
 
 state="$state_root/$env_name"
@@ -221,6 +224,42 @@ if [[ -f "$reg/config.json" ]]; then
     die "$reg was made with an id $env_name may not have (see above): nothing was changed"
 fi
 pub_of() { printf 'ed25519:%s' "$(tail -c 32 "$1" | base64 | tr -d '\n')"; } # the public half of a PKCS#8 v2 Ed25519 key
+
+# The root key an already live registry names, or nothing if none is live yet. A
+# registry that can't be asked is an error, never "none": guessing would let the
+# keys phase make a second identity for it.
+live_root() {
+  local status live_host="${url#*://}"
+  live_host="${live_host%%[:/]*}"
+  status="$(curl -s -o "$work/live-root.json" -w '%{http_code}' --max-time 20 "$url/config.json?go-live=$RANDOM$RANDOM")" || status=000
+  case "$status" in
+    200) python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["keys"][0]["key"])' "$work/live-root.json" ||
+           die "$url/config.json isn't a registry's config.json" ;;
+    404) ;;
+    000)
+      # A first deploy: the custom domain doesn't exist yet. With the registry
+      # directory made, or the name known to DNS, it is a failure instead.
+      if [[ -f "$reg/config.json" ]] || python3 -c 'import socket, sys; socket.getaddrinfo(sys.argv[1], None)' "$live_host" 2>/dev/null; then
+        die "couldn't reach $url/config.json, to compare its root key with this machine's"
+      fi ;;
+    *) die "$url/config.json answered $status, so its root key can't be compared with this machine's" ;;
+  esac
+}
+
+# A live registry's keys and tokens are never made again here: a second set
+# would be seeded and stored over the first, and the registry would then refuse
+# its own tokens and sign with a key its config.json doesn't name (staging,
+# 23 December 2026).
+live_root_key="$(live_root)"
+if [[ -n "$live_root_key" && $replace_root == 0 ]]; then
+  for f in "$reg/config.json" "$delegate_key" "$state/registry-tokens.json"; do
+    [[ -f "$f" ]] || die "$url is live with the root key $live_root_key, but this machine has no $f.
+   Restore $state from its backup: making a new one would replace the live registry's identity. Nothing was changed"
+  done
+  here_root="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["keys"][0]["key"])' "$reg/config.json")"
+  [[ "$here_root" == "$live_root_key" ]] || die "$url is live with the root key $live_root_key, but $reg has $here_root.
+   Restore the $state it was made with. Nothing was changed"
+fi
 
 if wants keys; then
   say "Keys and the registry directory ($reg)"
