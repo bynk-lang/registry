@@ -1,0 +1,56 @@
+# Bynk canary: re-run this service's checks against a new Bynk release, keep a
+# `canary` issue open while they fail, and propose moving `bynk-toolchain` to a
+# final release that passes.
+#
+# Triggered by the org dispatcher in bynk-lang/.github (on each Bynk release,
+# and weekly), which is why there is no `schedule` here. See
+# https://github.com/bynk-lang/.github/blob/main/canary/README.md
+#
+# bynk-lang/bynk's `registry-canary` runs the same checks daily on its `main`.
+# This one tests the released binaries, and moves the pin. Merging the pull
+# request it opens deploys nothing: deploys come only from deploy-registry.yml.
+name: Bynk canary
+
+on:
+  repository_dispatch:
+    types: [bynk-canary]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Bynk version, exact ("1.0.0") or "latest"
+        type: string
+        default: latest
+
+permissions:
+  contents: read
+  issues: write
+  id-token: write   # canary.yml reports with the run's GitHub OIDC token
+
+jobs:
+  service:
+    name: Service
+    uses: ./.github/workflows/ci.yml
+    with:
+      version: ${{ github.event.client_payload.version || inputs.version || 'latest' }}
+
+  canary:
+    name: Canary
+    needs: service
+    if: ${{ !cancelled() }}
+    uses: bynk-lang/.github/.github/workflows/canary.yml@069570af4eb8123ac73235bdb42c9228ba83e428 # bynk-lang/.github#56, after v1.1.3
+    with:
+      # canary.yml takes its scripts from this ref of bynk-lang/.github, so it
+      # names the same commit as `uses:` above. Dependabot moves `uses:` only:
+      # move this to the same commit in that pull request.
+      canary-ref: 069570af4eb8123ac73235bdb42c9228ba83e428
+      version: ${{ github.event.client_payload.version || inputs.version || 'latest' }}
+      upstream-result: ${{ needs.service.result }}
+      kind: app
+      ci: false             # ci.yml runs the format check, type check and tests
+      bump: true            # propose moving the pin to a newer release that passes
+      pin-file: bynk-toolchain
+    # Only the bump App's secrets, by name: `secrets: inherit` would hand this
+    # repository's own secrets to the called workflow too.
+    secrets:
+      BUMP_APP_ID: ${{ secrets.BUMP_APP_ID }}
+      BUMP_APP_KEY: ${{ secrets.BUMP_APP_KEY }}

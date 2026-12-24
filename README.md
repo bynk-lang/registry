@@ -44,7 +44,11 @@ bumps its pin.
 
 `bynk-lang/bynk` runs this repository's checks daily against its own `main`
 (its `registry-canary` workflow), so a compiler change that would break the
-service is seen there before it is released.
+service is seen there before it is released. The
+[org canary](https://github.com/bynk-lang/.github/blob/main/canary/README.md)
+then runs them on each `bynk` release (`.github/workflows/bynk-canary.yml`), and
+when a final release passes it opens the pull request that bumps
+`bynk-toolchain`. Merging that deploys nothing.
 
 ## Layout
 
