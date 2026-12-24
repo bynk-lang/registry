@@ -4,7 +4,8 @@
 # PR's own compiler. Nothing is built from bynk-lang/bynk's source: the release's
 # `bynk` driver (it compiles in-process) and admission module are installed
 # and checked against its SHA256SUMS. A compiler change that would break the service is caught in
-# bynk-lang/bynk by its `registry-canary` (decision D), not here.
+# bynk-lang/bynk by its `registry-canary` (decision D), not here. The org canary
+# (bynk-canary.yml) calls this at each new release, with `version`.
 name: CI
 
 on:
@@ -13,13 +14,21 @@ on:
   pull_request:
   merge_group:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      version:
+        description: Bynk version to test, exact or "latest" (empty for bynk-toolchain)
+        type: string
+        default: ""
 
 permissions:
   contents: read
 
 # A new push to a PR branch cancels the superseded run for that ref.
+# Called by the canary, `github.workflow` is the canary's, so the two don't queue
+# behind each other on main.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
@@ -42,9 +51,16 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6
         with:
           node-version: "22"
-      - name: Install the pinned toolchain and its admission module
+      - name: Install the toolchain and its admission module
+        env:
+          VERSION: ${{ inputs.version }} # empty but for the canary
         run: |
-          scripts/install-release.sh "$(scripts/toolchain.sh)" "$RUNNER_TEMP/bynk"
+          case "$VERSION" in
+            "") tag="$(scripts/toolchain.sh)" ;;
+            latest) tag="$(gh api repos/bynk-lang/bynk/releases/latest --jq .tag_name)" ;;
+            *) tag="v${VERSION#v}" ;;
+          esac
+          scripts/install-release.sh "$tag" "$RUNNER_TEMP/bynk"
           echo "$RUNNER_TEMP/bynk" >> "$GITHUB_PATH"
           echo "BYNK=$RUNNER_TEMP/bynk/bynk" >> "$GITHUB_ENV"
       - name: No registry dependencies (E5)
@@ -100,7 +116,7 @@ jobs:
           scripts/test-check-deploy-lock.sh
           scripts/test-go-live-root.sh
           scripts/test-check-github-app.sh
-          docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.7 .github/workflows/ci.yml .github/workflows/deploy-registry.yml
+          docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.7 .github/workflows/ci.yml .github/workflows/bynk-canary.yml .github/workflows/deploy-registry.yml
 
   ci-green:
     # The single required status check, as in bynk-lang/bynk: the ruleset
