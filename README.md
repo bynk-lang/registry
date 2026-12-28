@@ -345,7 +345,8 @@ malformed name or anything else under `_/meta/`.
   words and escapes the repository. **It names an organisation or a repository
   and nothing else: never a token or its digest, and never a person's id or
   login**, stored or served. The export copies these records into a backup that
-  is never pruned, so nothing in them could be erased on request. **Registering a
+  is never pruned, so nothing in them could be erased on request (what a package
+  says of itself is the exception, below). **Registering a
   trusted publisher publishes its repository's name** (`trusted publisher:
   acme/money`), for every version it publishes, to anyone. The publisher comes
   from the token that published, and nowhere else: a trusted publisher's exchange
@@ -380,12 +381,20 @@ download an archive for them:
   name in it, so a `javascript:` URL is never stored. A field that isn't kept, or
   that the manifest doesn't give, is absent.
 - **A takedown removes them**, since the words may be the reason for it. A yank
-  keeps them.
+  keeps them. The backup's copy of the record is overwritten when the export next
+  copies the changed object (within a day), so until then the backup still holds
+  the words, and a copy of the backup made elsewhere keeps them. A restore never
+  adopts a withdrawn version's.
+- **They may hold personal data**, unlike the rest of a record: an author can
+  write a name or an address in a description. A takedown is the only way to
+  remove a published version's words, so an erasure request reaches exactly as
+  far as a takedown does.
 - **Versions published before they were kept** get them from the catalogue's
   backfill (above), which reads each stored archive once through the same
-  admission. It changes no archive and no index line, and skips, with a warning in
-  the log, an archive that is gone or that the pinned admission now refuses. A
-  retry of the publish fills them too.
+  admission. It changes no archive and no index line. An archive that is gone, or
+  that the pinned admission now refuses, is a warning in the log and recorded as
+  saying nothing, so it isn't read again. One refresh reads at most 20 archives: a
+  package with more is given again by the answer's `next` until it is finished.
 
 **Approximate, for versions that predate the records.** A version published
 before records were kept has none, and no one can tell when it was published or

@@ -401,6 +401,41 @@ suite registry.store {
 		expect keptToo == Some(Bytes.fromUtf8("old tree"))
 		let file <- Store.get("acme/money")
 		expect file == Some(index)
+		// Nothing is read twice, not even what was refused or gone.
+		let repeated <- PackageIndex("acme/money").refresh()
+		expect repeated is RowRefreshed
+		expect Admit.admit called 2 times
+	}
+
+	case "a package with more archives than one refresh reads is finished by the next" {
+		stub Admit.admit(_, _, _) returns Ok(Admitted { name: "acme/money", version: "1.0.0", checksum: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", deps: [], npm: [], toolchain: None, description: Some("Money"), license: None, repository: None, archive: Bytes.fromUtf8("tree") })
+		let checksum = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+		let lines = "abcdefghijklmnopqrstuvwxy".chars().map((c) => Line {
+			name: "acme/money",
+			version: "1.0.0-\(c)",
+			checksum: checksum,
+			deps: [],
+			npm: [],
+			toolchain: None,
+			yanked: false,
+			withdrawn: None,
+			sig: "c2ln",
+		})
+		let _ <- Store.put("acme/money", Bytes.fromUtf8(renderIndex(lines)))
+		let _ <- Store.put(archiveName(checksum).getOrElse(""), Bytes.fromUtf8("tree"))
+		let first <- PackageIndex("acme/money").refresh()
+		expect first is RowUnfinished
+		let second <- PackageIndex("acme/money").refresh()
+		expect second is RowRefreshed
+		expect Admit.admit called 25 times
+		let meta <- Store.get("_/meta/acme/money")
+		expect meta
+			.andThen((b) => b.decodeUtf8())
+			.map((t) => t.split("\"description\"").length()) == Some(26)
+		// The backfill's next call starts at the first unfinished package.
+		expect settledPackages([BatchDone, BatchFailed, BatchUnfinished, BatchDone]) == 2
+		expect settledPackages([BatchDone, BatchFailed]) == 2
+		expect settledPackages([]) == 0
 	}
 
 	case "a restore adopts what the meta object says, limited again" {
@@ -420,6 +455,15 @@ suite registry.store {
 		let hostile = meta.replace("https://example.com/money", "javascript:alert(1)")
 		expect parseMeta(hostile, [one]).map((rs) => renderMeta("acme/money", [one], rs).contains(
 			"javascript"
+		)) == Ok(false)
+		// A takedown whose meta write failed left the words behind.
+		let down = Line {
+			...one,
+			yanked: true,
+			withdrawn: Some("malware"),
+		}
+		expect parseMeta(meta, [down]).map((rs) => renderMeta("acme/money", [down], rs).contains(
+			"Money"
 		)) == Ok(false)
 	}
 }

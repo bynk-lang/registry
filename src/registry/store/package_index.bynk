@@ -70,10 +70,13 @@ agent PackageIndex {
 				} else {
 					if old.checksum == line.checksum {
 						// Rewriting repairs a projection a failed write left behind.
-						let kept = withAbout(
-							records,
-							[VersionAbout { version: line.version, about: about }]
-						)
+						let kept = match about {
+							Some(a) => withAbout(
+								records,
+								[VersionAbout { version: line.version, about: a }]
+							),
+							None => records,
+						}
 						published := kept
 						let _ <- IndexFiles.write(self.name, current)
 						let _ <- PublishRecords.project(self.name, current, kept)
@@ -128,15 +131,17 @@ agent PackageIndex {
 				}
 				let timed = backfilled(records, current, times)
 				// What each manifest says (#32), for a version published before it
-				// was kept: read once from its archive, which is left as it is.
-				let read <- PublishRecords.about(self.name, unread(timed, current))
+				// was kept: read once from its archive, which is left as it is, and a
+				// batch at a time.
+				let waiting = unread(timed, current)
+				let read <- PublishRecords.about(self.name, waiting.take(ReadBatch))
 				let filled = withAbout(timed, read)
 				adopted := true
 				lines := current
 				published := filled
 				let _ <- PublishRecords.write(self.name, current, filled)
 				let _ <- CatalogueRows.write(self.name, current, filled)
-				RowRefreshed
+				if waiting.length() > ReadBatch { RowUnfinished } else { RowRefreshed }
 			},
 		}
 	}
@@ -325,10 +330,12 @@ type Repaired =
 	| RepairUnreadable(why: String)
 
 ---
-What refreshing a package's catalogue row did.
+What refreshing a package's catalogue row did. `RowUnfinished` wrote the row,
+but some versions' manifests are still to be read: refresh it again.
 ---
 type Refreshed =
 	| RowRefreshed
+	| RowUnfinished
 	| RefreshUnreadable(why: String)
 
 ---

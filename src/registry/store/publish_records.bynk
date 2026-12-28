@@ -128,19 +128,26 @@ fn withAbout(records: List[PublishRecord], read: List[VersionAbout]) -> List[Pub
 	} else {
 		PublishRecord {
 			...r,
-			about: read.filter((a) => a.version == r.version).first().andThen((a) => a.about),
+			about: read.filter((a) => a.version == r.version).first().map((a) => a.about),
 		}
 	})
 }
 
 ---
-What a version's manifest says, `None` when its archive is gone or the rules
-now refuse it.
+What a version's manifest says. One whose archive is gone, or that the rules now
+refuse, says nothing, and is recorded so: it isn't read again.
 ---
 type VersionAbout = {
 	version: String,
-	about: Option[About],
+	about: About,
 }
+
+---
+The most archives one refresh reads (#32): each is a bucket read and an
+admission inside one agent call, which must stay inside a Worker's limits. A
+package with more is finished by the backfill's next calls.
+---
+const ReadBatch: Int = 20
 
 ---
 The lines whose manifest hasn't been read (the backfill, #32): those with no
@@ -391,7 +398,8 @@ fn publisherFrom(by: Option[MetaBy]) -> Option[Publisher] {
 ---
 What a meta object's entry says of the package, limited again. An entry that
 says nothing may be one never read, so it is unread: the backfill reads it once
-more and finds the same.
+more and finds the same. A withdrawn version's is never adopted: a takedown
+whose meta write failed leaves its words in the old object.
 ---
 fn adoptedAbout(e: MetaEntry) -> Option[About] {
 	let about = aboutOf(e.description, e.license, e.repository)
@@ -426,7 +434,7 @@ fn parseMeta(text: String, lines: List[Line]) -> Result[List[PublishRecord], Str
 					by: publisherFrom(e.by),
 					yankedAt: e.yankedAt,
 					withdrawnAt: e.withdrawnAt,
-					about: adoptedAbout(e),
+					about: if l.withdrawn.isSome() { None } else { adoptedAbout(e) },
 				}),
 			}))
 		},
@@ -606,7 +614,7 @@ provides PublishRecords = BucketRecords given Logger, Store, Admit {
 			(l) => {
 				let unknown = VersionAbout {
 					version: l.version,
-					about: None,
+					about: aboutOf(None, None, None),
 				}
 				let Some(key) = archiveName(l.checksum) else { Effect.pure(unknown) }
 				let held <- Store.get(key)
@@ -620,7 +628,7 @@ provides PublishRecords = BucketRecords given Logger, Store, Admit {
 				match admitted {
 					Ok(a) => Effect.pure(VersionAbout {
 						version: l.version,
-						about: Some(aboutOf(a.description, a.license, a.repository)),
+						about: aboutOf(a.description, a.license, a.repository),
 					}),
 					Err(r) => {
 						let _ <- Logger.warn(

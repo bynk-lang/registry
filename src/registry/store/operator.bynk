@@ -588,6 +588,43 @@ const BackfillPackages: Int = 200
 const BackfillOrganisations: Int = 100
 
 ---
+What a backfill's refresh of one package came to.
+---
+type RefreshResult = enum { BatchDone, BatchUnfinished, BatchFailed }
+
+---
+How far a count of settled packages has got.
+---
+type SettledCount = {
+	count: Int,
+	stopped: Bool,
+}
+
+---
+How many of a batch's packages, from its start, are settled: all of them, or
+those before the first with archives left to read. That one is refreshed again
+by the next call, and each call reads some, so a backfill always ends.
+---
+fn settledPackages(results: List[RefreshResult]) -> Int {
+	let start = SettledCount {
+		count: 0,
+		stopped: false,
+	}
+	results.fold(start, (s: SettledCount, r: RefreshResult) => if s.stopped
+		|| r == BatchUnfinished {
+		SettledCount {
+			count: s.count,
+			stopped: true,
+		}
+	} else {
+		SettledCount {
+			count: s.count + 1,
+			stopped: false,
+		}
+	}).count
+}
+
+---
 Where a backfill's packages phase goes after a batch of `taken` of the page's
 `total` index keys from `offset`: the rest of the page, the next page, or on to
 the organisations when that was the last page.
@@ -1227,37 +1264,41 @@ service operator from http {
 					})
 					let indexes = page.keys.map((o) => o.key).filter((k) => isIndexKey(k))
 					let batch = indexes.skip(body.offset).take(BackfillPackages)
-					let failed <- batch.traverse(
+					let results <- batch.traverse(
 						(k) => {
 							let done <- PackageIndex(k).refresh.outcome()
 							match done {
-								Handled(RowRefreshed) => Effect.pure(0),
+								Handled(RowRefreshed) => Effect.pure(BatchDone),
+								Handled(RowUnfinished) => Effect.pure(BatchUnfinished),
 								Handled(RefreshUnreadable(why)) => {
 									let _ <- Logger.warn(
 										"catalogue backfill: `\(k)` isn't refreshed: \(why)"
 									)
-									Effect.pure(1)
+									Effect.pure(BatchFailed)
 								},
 								_ => {
 									let _ <- Logger.warn(
 										"catalogue backfill: the row write of `\(k)` faulted or its agent was busy"
 									)
-									Effect.pure(1)
+									Effect.pure(BatchFailed)
 								},
 							}
 						}
 					)
-					let lost = failed.sum((n) => n)
+					// The next call starts at the first package that has archives left to
+					// read (#32), so only those before it are counted now.
+					let settled = settledPackages(results)
+					let lost = results.take(settled).filter((r) => r == BatchFailed).length()
 					let next = afterPackages(
 						body.cursor,
 						body.offset,
-						batch.length(),
+						settled,
 						indexes.length(),
 						page.cursor,
 						body.failures + lost
 					)
 					Ok(BackfillAnswer {
-						refreshed: batch.length() - lost,
+						refreshed: settled - lost,
 						markers: 0,
 						failures: lost,
 						done: false,
