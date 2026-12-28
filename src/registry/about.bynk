@@ -1,0 +1,79 @@
+// What a package says of itself (#32): the `description`, `license` and
+// `repository` of its `[package]`, as admission reads them, cut to what this
+// service keeps. They are a stranger's text: limited here, on receipt, never a
+// reason to refuse a publish, and for a page to escape.
+commons registry.about
+
+uses bynk.url
+
+---
+The longest description kept, in characters. A longer one is cut.
+---
+const DescriptionLimit: Int = 500
+
+---
+The longest licence kept (an SPDX expression), in characters. A longer one is
+dropped, not cut: part of an expression names another licence.
+---
+const LicenceLimit: Int = 128
+
+---
+The longest repository kept, in characters. A longer one is dropped: part of a
+URL is another URL.
+---
+const RepositoryUrlLimit: Int = 256
+
+---
+What one version's manifest says of the package, as this service keeps it. A
+field is `None` when the manifest doesn't give it, or gives one that isn't kept.
+---
+type About = {
+	description: Option[String],
+	license: Option[String],
+	repository: Option[String],
+}
+
+---
+What is kept of the manifest's own values.
+---
+fn aboutOf(description: Option[String], license: Option[String], repository: Option[String])
+	-> About
+{
+	About {
+		description: description.andThen((d) => keptDescription(d)),
+		license: license.andThen((l) => keptLicence(l)),
+		repository: repository.andThen((r) => keptRepository(r)),
+	}
+}
+
+---
+A description trimmed and cut to `DescriptionLimit`, or `None` for a blank one.
+---
+fn keptDescription(text: String) -> Option[String] {
+	// Cut to twice the limit first, so a huge value is never split into
+	// characters: a character is at most two of the units `slice` counts.
+	let near = text.trim().slice(0, DescriptionLimit * 2)
+	let cut = near.chars().take(DescriptionLimit).join("").trim()
+	if cut == "" { None } else { Some(cut) }
+}
+
+---
+A licence trimmed, or `None` for a blank one or one over `LicenceLimit`.
+---
+fn keptLicence(text: String) -> Option[String] {
+	let trimmed = text.trim()
+	if trimmed == "" || trimmed.length() > LicenceLimit { None } else { Some(trimmed) }
+}
+
+---
+A repository, kept only as an `https` URL with no user name in it, so that a
+`javascript:` URL is never stored. A page checks again before it links to one.
+---
+fn keptRepository(text: String) -> Option[String] {
+	let trimmed = text.trim()
+	if trimmed.length() > RepositoryUrlLimit {
+		None
+	} else {
+		parse(trimmed).filter((u) => u.scheme == "https").map((_) => trimmed)
+	}
+}

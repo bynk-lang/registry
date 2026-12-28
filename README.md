@@ -60,6 +60,7 @@ when a final release passes it opens the pull request that bumps
 | `src/registry/store/publish_tokens.bynk` | The token check a publish makes: operator tokens (`REGISTRY_TOKENS`) and organisations' publish tokens |
 | `src/registry/store/signing.bynk` | Delegate signing: the online key, checked against `config.json` before every signature |
 | `src/registry/store/publication.bynk` | The publication rule: every registry dependency of an upload resolves here |
+| `src/registry/about.bynk` | `commons registry.about`: what is kept of a manifest's description, licence and repository, and their limits (#32) |
 | `src/registry/ranges.bynk` | `commons registry.ranges`: whether a dependency's range admits a version, as Cargo reads ranges |
 | `src/registry/store/trusted.bynk` | Trusted publishing: the `Workload` actor (GitHub Actions OIDC), trusted publishers, and the exchange |
 | `src/registry/store/accounts.bynk` | The account API: the `account` service and its requests and answers |
@@ -233,10 +234,12 @@ reads, and `404` until the catalogue has been backfilled (below).
   repeats that version's record (see "Publish records"): `{"at": 1796000000000}`,
   with `"approximate": true` when the time is a backfill's and `"by": {…}` when
   its publisher is known. A package none of whose latest version's record is
-  known has no `published`.
+  known has no `published`. `description`, `license` and `repository` are what
+  the latest version's manifest says (see "What a package says of itself"), each
+  present only when it is kept.
 
 **Where it comes from.** A package's *row* (`_/catalogue/<org>/<package>`: the
-same fields plus `"row": 1`, counts only, so the policy above can change
+same fields plus `"row": 1`, its own counts whatever is listed, so the policy above can change
 without rewriting rows) is written by `PackageIndex` as the last effect of each
 change to its lines: a publish, a retry (which also repairs a missing row), a
 yank, an un-yank and a takedown. The row is written by a small `CatalogueWriter`
@@ -309,7 +312,8 @@ file fails on every run, so repair or restore that file, then run the whole
 backfill again from the start (`failures: 0`). It shares the account and operator limit (60 a
 minute per IP).
 
-**Size.** A row is about 120 bytes. A document page holds at most 1,000
+**Size.** A row is about 120 bytes, and at most about 1 KB more with what the
+package says of itself (more if it isn't ASCII). A document page holds at most 1,000
 entries, one listing page of the bucket: past it `sync` writes nothing (the
 last document stays) rather than assemble from part. `GET /_/status/catalogue`
 (`{"rows", "ceiling", "generated", "inSync"}`, counts only, `no-store`, one
@@ -341,7 +345,8 @@ malformed name or anything else under `_/meta/`.
   words and escapes the repository. **It names an organisation or a repository
   and nothing else: never a token or its digest, and never a person's id or
   login**, stored or served. The export copies these records into a backup that
-  is never pruned, so nothing in them could be erased on request. **Registering a
+  is never pruned, so nothing in them could be erased on request (what a package
+  says of itself is the exception, below). **Registering a
   trusted publisher publishes its repository's name** (`trusted publisher:
   acme/money`), for every version it publishes, to anyone. The publisher comes
   from the token that published, and nowhere else: a trusted publisher's exchange
@@ -356,6 +361,40 @@ malformed name or anything else under `_/meta/`.
   fails for it:** it is written through a small agent whose call is made with
   `.outcome`, so a fault is a logged warning and the next change, a retry of the
   publish, or the export's repair writes it again.
+
+**What a package says of itself (#32).** A version's entry also has the
+`description`, `license` and `repository` of its `[package]`, so a page needn't
+download an archive for them:
+
+```json
+{"at":1796000000000, …, "withdrawnAt":null,"description":"Money and rates","license":"MIT","repository":"https://github.com/acme/money"}
+```
+
+- **They are the author's own text, and untrusted**: whoever shows them must
+  escape them, and check the repository again before linking to it. Admission
+  reads them from the archive; they are never in the signed line or the index
+  file, and `bynk` doesn't rely on them.
+- **Limited on receipt, and never a reason to refuse a publish.** A description
+  over 500 characters is cut to 500. A licence over 128 characters, or a
+  repository over 256, is dropped rather than cut, since part of either means
+  something else. A repository is kept only if it is an `https` URL with no user
+  name in it, so a `javascript:` URL is never stored. A field that isn't kept, or
+  that the manifest doesn't give, is absent.
+- **A takedown removes them**, since the words may be the reason for it. A yank
+  keeps them. The backup's copy of the record is overwritten when the export next
+  copies the changed object (within a day), so until then the backup still holds
+  the words, and a copy of the backup made elsewhere keeps them. A restore never
+  adopts a withdrawn version's.
+- **They may hold personal data**, unlike the rest of a record: an author can
+  write a name or an address in a description. A takedown is the only way to
+  remove a published version's words, so an erasure request reaches exactly as
+  far as a takedown does.
+- **Versions published before they were kept** get them from the catalogue's
+  backfill (above), which reads each stored archive once through the same
+  admission. It changes no archive and no index line. An archive that is gone, or
+  that the pinned admission now refuses, is a warning in the log and recorded as
+  saying nothing, so it isn't read again. One refresh reads at most 20 archives: a
+  package with more is given again by the answer's `next` until it is finished.
 
 **Approximate, for versions that predate the records.** A version published
 before records were kept has none, and no one can tell when it was published or
@@ -1435,6 +1474,12 @@ recreated; at worst a limiter's counters start again.
 scripts/go-live.sh staging --plan   # up to the deploy plan; changes nothing remote
 scripts/go-live.sh staging          # then: scripts/go-live.sh production
 ```
+
+**After the first deploy that keeps what a package says of itself (#32), run the
+same backfill again** on each environment (`scripts/go-live.sh <env> --only
+rebuild`): it reads the versions already published. Until then they have no
+description, and nothing else changes. `PackageIndex` has a new state version, so
+there is no rollback past that deploy: fix forward.
 
 **After the first deploy of the catalogue (#30), backfill it** on each
 environment, with an `operate` token (see "Catalogue", "Backfilling"): until

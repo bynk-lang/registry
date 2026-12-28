@@ -137,7 +137,7 @@ It is written in the same call as the line (`append` takes the record, so the li
 | **S3** | **#31 times and `_/meta`.** `published`, the projection, `GET /_/meta/…`, the catalogue's `published.at`, the approximate backfill | Time and yank times recorded with the line; a retry keeps the first; the backfill is approximate and anonymous; `_/meta/` is exported and a restore keeps precise times and publishers (adoption on first call); additive confirmed by the build or a `migrate from`; `bynk.schema.lock` and `check-upgrade.sh` updated |
 | **S4** | **#31 publisher.** `Grant.by`; `Tokens.check` returns the publisher; `by` in meta and catalogue | The three kinds attributed from the token, not the note; an old grant records none; no person id or digest stored or served; refusal tests above |
 
-#32 follows the `bynk-registry-core` release and a one-line toolchain bump: it adds optional fields to the row and `_/meta`, limited on receipt, with no new key.
+#32 followed the `bynk-registry-core` release (bynk 1.2.0) and a one-line toolchain bump: it adds optional fields to the row and `_/meta`, limited on receipt, with no new key.
 
 ---
 

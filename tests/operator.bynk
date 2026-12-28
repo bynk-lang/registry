@@ -25,6 +25,7 @@ suite registry.store {
 				sig: "c2ln",
 			},
 			1000,
+			None,
 			None
 		)
 		let _ <- Store.put(key, Bytes.fromUtf8("tree"))
@@ -88,6 +89,7 @@ suite registry.store {
 				sig: "c2ln",
 			},
 			1000,
+			None,
 			None
 		)
 		let _ <- Store.put(key, Bytes.fromUtf8("tree"))
@@ -139,6 +141,7 @@ suite registry.store {
 				sig: "c2ln",
 			},
 			1000,
+			None,
 			None
 		)
 		let _ <- Store.put(key, Bytes.fromUtf8("tree"))
@@ -181,6 +184,7 @@ suite registry.store {
 				sig: "c2ln",
 			},
 			1000,
+			None,
 			None
 		)
 		// The index write and the deletes land (no archive is left); the log
@@ -226,6 +230,7 @@ suite registry.store {
 				sig: "c2ln",
 			},
 			1000,
+			None,
 			None
 		)
 		let _ <- Store.put(key, Bytes.fromUtf8("tree"))
@@ -270,6 +275,7 @@ suite registry.store {
 				sig: "c2ln",
 			},
 			1000,
+			None,
 			None
 		)
 		// A takedown that deleted and logged everything, but whose purge
@@ -325,8 +331,8 @@ suite registry.store {
 			withdrawn: None,
 			sig: "c2ln",
 		}
-		let _ <- PackageIndex("acme/money").append(sample("1.0.0"), 1000, None)
-		let _ <- PackageIndex("acme/money").append(sample("1.0.1"), 1000, None)
+		let _ <- PackageIndex("acme/money").append(sample("1.0.0"), 1000, None, None)
+		let _ <- PackageIndex("acme/money").append(sample("1.0.1"), 1000, None, None)
 		let _ <- Store.put(key, Bytes.fromUtf8("tree"))
 		let kept <- operator.POST(
 			"/_/operator/withdraw/:org/:package/:version",
@@ -373,8 +379,8 @@ suite registry.store {
 			withdrawn: None,
 			sig: "c2ln",
 		}
-		let _ <- PackageIndex("acme/money").append(sample("1.0.0"), 1000, None)
-		let _ <- PackageIndex("acme/money").append(sample("1.0.1"), 1000, None)
+		let _ <- PackageIndex("acme/money").append(sample("1.0.0"), 1000, None, None)
+		let _ <- PackageIndex("acme/money").append(sample("1.0.1"), 1000, None, None)
 		let _ <- Store.put(key, Bytes.fromUtf8("tree"))
 		let r <- operator.POST(
 			"/_/operator/withdraw/:org/:package/:version",
@@ -489,7 +495,7 @@ suite registry.store {
 		stub Store.get(_) returns each [Some(Bytes.fromUtf8("{\"name\":\"acme/money\",\"version\":\"1.0.0\",\"checksum\":\"sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\",\"deps\":[],\"npm\":[],\"toolchain\":null,\"yanked\":false,\"sig\":\"c2ln\"}\n")), Some(Bytes.fromUtf8("{\"name\":\"acme/money\",\"version\":\"1.0.0\",\"checksum\":\"sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\",\"deps\":[],\"npm\":[],\"toolchain\":null,\"yanked\":true,\"withdrawn\":\"a takedown\",\"sig\":\"c2ln\"}\n"))]
 		stub Tokens.check(_, _, _) returns Ok(None)
 		stub Quota.admits(_, _, _, _, _) returns Within
-		stub Admit.admit(_, _, _) returns Ok(Admitted { name: "acme/money", version: "1.0.0", checksum: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", deps: [], npm: [], toolchain: None, archive: Bytes.fromUtf8("tree") })
+		stub Admit.admit(_, _, _) returns Ok(Admitted { name: "acme/money", version: "1.0.0", checksum: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", deps: [], npm: [], toolchain: None, description: None, license: None, repository: None, archive: Bytes.fromUtf8("tree") })
 		stub Signing.sign(_) returns Ok(Line { name: "acme/money", version: "1.0.0", checksum: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", deps: [], npm: [], toolchain: None, yanked: false, withdrawn: None, sig: "c2ln" })
 		let r <- api.PUT(
 			"/_/api/:org/:package/:version",

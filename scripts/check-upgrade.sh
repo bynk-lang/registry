@@ -30,6 +30,11 @@
 # `/_/meta/` for them approximately and anonymously after the backfill (the
 # archive's upload time, no publisher, none at all for a withdrawn version).
 #
+# What a manifest says of its package (#32) is a new field of those records, so
+# `PackageIndex` has a `migrate from 2` step: an older record reads here with
+# nothing known, and the backfill reads the description, licence and repository
+# from each archive still stored.
+#
 # The package catalogue (#30) is derived, so it is not migrated either: the older
 # tree publishes two versions of a package, yanks one, and blocks a second
 # organisation that holds a package; this tree then has no catalogue (404) until
@@ -185,9 +190,11 @@ publishes() { # publishes <token>: the status of a junk upload with it
     -H 'content-type: application/vnd.bynk.tree-v1' --data-binary x "$url$route/api/$org/probe/0.0.1"
 }
 
+# What every package here says of itself (#32).
+about=$'\ndescription = "Probes the registry"\nlicense = "MIT"\nrepository = "https://example.com/probe"\n'
 # A real archive for `$org/probe` 0.1.0, packed in a scratch registry.
 mkdir -p "$work/probe/src"
-printf '[package]\nname = "%s/probe"\nversion = "0.1.0"\n' "$org" >"$work/probe/bynk.toml"
+printf '[package]\nname = "%s/probe"\nversion = "0.1.0"%s' "$org" "$about" >"$work/probe/bynk.toml"
 printf 'commons probe\n\nfn value() -> String {\n  "upgrade"\n}\n' >"$work/probe/src/probe.bynk"
 "$bynk" registry init "$work/pack" --id scratch --key-out "$work/pack.key" >/dev/null 2>&1
 "$bynk" registry add "$work/pack" "$work/probe" --key "$work/pack.key" >/dev/null 2>&1 || fail "couldn't pack $org/probe"
@@ -198,7 +205,7 @@ code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
 pack() {
   local dir="$work/pack-$1-$2"
   mkdir -p "$dir/pkg/src"
-  printf '[package]\nname = "%s/probe"\nversion = "%s"\n' "$1" "$2" >"$dir/pkg/bynk.toml"
+  printf '[package]\nname = "%s/probe"\nversion = "%s"%s' "$1" "$2" "$about" >"$dir/pkg/bynk.toml"
   printf 'commons probe\n\nfn value() -> String {\n  "upgrade %s"\n}\n' "$2" >"$dir/pkg/src/probe.bynk"
   "$bynk" registry init "$dir/reg" --id scratch --key-out "$dir/key" >/dev/null 2>&1
   "$bynk" registry add "$dir/reg" "$dir/pkg" --key "$dir/key" >/dev/null 2>&1 || fail "couldn't pack $1/probe $2"
@@ -576,6 +583,10 @@ p = d["packages"][0]
 # 0.1.0 yanked, 0.1.5 withdrawn (which is yanked too), 0.2.0 live.
 assert (p["versions"], p["yanked"], p["withdrawn"], p["latest"], p["allYanked"]) == (3, 2, 1, "0.2.0", False), p
 assert d["version"] == 1 and d["count"] == 1 and d["next"] is None, d
+# What the manifest says (#32), which the backfill read from the archive if the
+# older tree didn't keep it.
+says = {"description": "Probes the registry", "license": "MIT", "repository": "https://example.com/probe"}
+assert {k: p.get(k) for k in says} == says, p
 # The entry's publish time is the approximate one the backfill read from the
 # archive (#31): the older tree recorded none, and a backfill invents no publisher.
 pub = p["published"]
@@ -605,7 +616,9 @@ assert m["v"] == 1 and sorted(m["versions"]) == ["0.1.0", "0.1.5", "0.2.0"], m
 for version in ("0.1.0", "0.2.0"):
     v = m["versions"][version]
     assert isinstance(v["at"], int) and v["at"] > 0 and v["approximate"] is approximate and v["by"] == by, (version, v)
+    assert v["description"] == "Probes the registry" and v["license"] == "MIT" and v["repository"] == "https://example.com/probe", v
 gone = m["versions"]["0.1.5"]
+assert not {"description", "license", "repository"} & set(gone), gone  # a takedown takes its words down too
 if approximate:
     assert gone["at"] is None and gone["approximate"] is True and gone["by"] is None, gone  # no archive, no grant: no publisher
     for v in m["versions"].values():

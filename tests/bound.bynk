@@ -24,6 +24,7 @@ suite registry.store {
 				sig: "c2ln",
 			},
 			1000,
+			None,
 			None
 		)
 		let _ <- CatalogueWriter(MarkerWriter).ready()
@@ -75,6 +76,7 @@ suite registry.store {
 				sig: "c2ln",
 			},
 			1000,
+			None,
 			None
 		)
 		let _ <- CatalogueWriter(MarkerWriter).ready()
@@ -110,6 +112,7 @@ suite registry.store {
 				sig: "c2ln",
 			},
 			1000,
+			None,
 			None
 		)
 		let yanked <- api.POST(
@@ -139,7 +142,7 @@ suite registry.store {
 			withdrawn: None,
 			sig: "c2ln",
 		}
-		let _ <- PackageIndex("acme/money").append(line, 1000, None)
+		let _ <- PackageIndex("acme/money").append(line, 1000, None, None)
 		// Every row write faults, so the row the document is built from is put there by hand.
 		let _ <- Store.put(
 			"_/catalogue/acme/money",
@@ -181,6 +184,7 @@ suite registry.store {
 				sig: "c2ln",
 			},
 			1000,
+			None,
 			None
 		)
 		let _ <- CatalogueWriter(MarkerWriter).ready()
@@ -234,6 +238,7 @@ suite registry.store {
 				sig: "c2ln",
 			},
 			1000,
+			None,
 			None
 		)
 		let _ <- PackageIndex("acme/money").withdraw("1.0.0", "malware", 1000)
@@ -258,13 +263,14 @@ suite registry.store {
 			withdrawn: None,
 			sig: "c2ln",
 		}
-		let _ <- PackageIndex("acme/money").append(sample("acme/money"), 1000, None)
+		let _ <- PackageIndex("acme/money").append(sample("acme/money"), 1000, None, None)
 		let _ <- PackageIndex("acme/other").append(
 			Line {
 				...sample("acme/other"),
 				checksum: "sha256-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
 			},
 			1000,
+			None,
 			None
 		)
 		let _ <- Store.put(key, Bytes.fromUtf8("tree"))
@@ -306,6 +312,7 @@ suite registry.store {
 				sig: "c2ln",
 			},
 			1000,
+			None,
 			None
 		)
 		let r <- operator.POST(
@@ -348,6 +355,7 @@ suite registry.store {
 				sig: "c2ln",
 			},
 			1000,
+			None,
 			None
 		)
 		let _ <- Store.put(key, Bytes.fromUtf8("tree"))
@@ -405,6 +413,7 @@ suite registry.store {
 				sig: "c2ln",
 			},
 			1000,
+			None,
 			None
 		)
 		let _ <- PackageIndex("acme/other").append(
@@ -420,6 +429,7 @@ suite registry.store {
 				sig: "c2ln",
 			},
 			1000,
+			None,
 			None
 		)
 		let _ <- CatalogueWriter(MarkerWriter).ready()
@@ -482,7 +492,7 @@ suite registry.store {
 			withdrawn: None,
 			sig: "c2ln",
 		}
-		let _ <- PackageIndex("acme/money").append(line, 1000, None)
+		let _ <- PackageIndex("acme/money").append(line, 1000, None, None)
 		let _ <- Store.put(
 			"_/catalogue/acme/money",
 			Bytes.fromUtf8(renderRow(catalogueRow("acme/money", [line])))
@@ -520,8 +530,8 @@ suite registry.store {
 		let first = sample("1.0.0", sum)
 		let second = sample("1.0.1", "sha256-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=")
 		let before = [first, second]
-		let _ <- PackageIndex("acme/money").append(first, 1000, None)
-		let _ <- PackageIndex("acme/money").append(second, 1000, None)
+		let _ <- PackageIndex("acme/money").append(first, 1000, None, None)
+		let _ <- PackageIndex("acme/money").append(second, 1000, None, None)
 		let _ <- CatalogueWriter(MarkerWriter).ready()
 		let _ <- Catalogue(CatalogueKey).sync()
 		let _ <- PackageIndex("acme/money").withdraw("1.0.0", "malware", 1000)
@@ -573,11 +583,13 @@ suite registry.store {
 		let _ <- PackageIndex("acme/money").append(
 			sample("acme/money", "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
 			1000,
+			None,
 			None
 		)
 		let _ <- PackageIndex("acme/other").append(
 			sample("acme/other", "sha256-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="),
 			1000,
+			None,
 			None
 		)
 		let _ <- CatalogueWriter(MarkerWriter).ready()
@@ -614,7 +626,7 @@ suite registry.store {
 			withdrawn: None,
 			sig: "c2ln",
 		}
-		let _ <- PackageIndex("acme/money").append(line, 1000, None)
+		let _ <- PackageIndex("acme/money").append(line, 1000, None, None)
 		let _ <- CatalogueWriter(MarkerWriter).ready()
 		let _ <- Catalogue(CatalogueKey).sync()
 		// A yank whose row write failed: the index says yanked, the row says not.
@@ -651,8 +663,8 @@ suite registry.store {
 			withdrawn: None,
 			sig: "c2ln",
 		}
-		let _ <- PackageIndex("acme/money").append(sample("1.0.0"), 1000, None)
-		let _ <- PackageIndex("acme/money").append(sample("1.0.1"), 1000, None)
+		let _ <- PackageIndex("acme/money").append(sample("1.0.0"), 1000, None, None)
+		let _ <- PackageIndex("acme/money").append(sample("1.0.1"), 1000, None, None)
 		let _ <- CatalogueWriter(MarkerWriter).ready()
 		let _ <- Catalogue(CatalogueKey).sync()
 		let r <- operator.POST(
@@ -690,8 +702,8 @@ suite registry.store {
 			withdrawn: None,
 			sig: "c2ln",
 		}
-		let _ <- PackageIndex("evil/pkg").append(sample("evil/pkg"), 1000, None)
-		let _ <- PackageIndex("acme/money").append(sample("acme/money"), 1000, None)
+		let _ <- PackageIndex("evil/pkg").append(sample("evil/pkg"), 1000, None, None)
+		let _ <- PackageIndex("acme/money").append(sample("acme/money"), 1000, None, None)
 		let _ <- CatalogueWriter(MarkerWriter).ready()
 		let first <- Catalogue(CatalogueKey).sync()
 		expect first == Wrote(2)
@@ -828,6 +840,7 @@ suite registry.store {
 				sig: "c2ln",
 			},
 			1000,
+			None,
 			None
 		)
 		let _ <- CatalogueWriter(MarkerWriter).ready()
@@ -874,8 +887,8 @@ suite registry.store {
 			sig: "c2ln",
 		}
 		// Packages seeded under names nobody has claimed yet.
-		let _ <- PackageIndex("held/pkg").append(sample("held/pkg"), 1000, None)
-		let _ <- PackageIndex("plain/pkg").append(sample("plain/pkg"), 1000, None)
+		let _ <- PackageIndex("held/pkg").append(sample("held/pkg"), 1000, None, None)
+		let _ <- PackageIndex("plain/pkg").append(sample("plain/pkg"), 1000, None, None)
 		let _ <- CatalogueWriter(MarkerWriter).ready()
 		let _ <- Catalogue(CatalogueKey).sync()
 		let plain <- account.POST(
@@ -935,6 +948,7 @@ suite registry.store {
 				sig: "c2ln",
 			},
 			1000,
+			None,
 			None
 		)
 		let _ <- CatalogueWriter(MarkerWriter).ready()
@@ -1003,8 +1017,8 @@ suite registry.store {
 			withdrawn: None,
 			sig: "c2ln",
 		}
-		let _ <- PackageIndex("acme/missing").append(sample("acme/missing"), 1000, None)
-		let _ <- PackageIndex("acme/stale").append(sample("acme/stale"), 1000, None)
+		let _ <- PackageIndex("acme/missing").append(sample("acme/missing"), 1000, None, None)
+		let _ <- PackageIndex("acme/stale").append(sample("acme/stale"), 1000, None, None)
 		// A seeded package never passed through a `PackageIndex`: its index file is all
 		// there is.
 		let _ <- Store.put("acme/seeded", Bytes.fromUtf8(renderIndex([sample("acme/seeded")])))
@@ -1020,6 +1034,9 @@ suite registry.store {
 				withdrawn: 0,
 				allYanked: true,
 				published: None,
+				description: None,
+				license: None,
+				repository: None,
 			}))
 		)
 		let _ <- Store.delete("_/catalogue/acme/seeded")
@@ -1047,6 +1064,7 @@ suite registry.store {
 					by: None,
 					yankedAt: None,
 					withdrawnAt: None,
+					about: None,
 				},
 			]
 		))))
@@ -1095,6 +1113,7 @@ suite registry.store {
 				sig: "c2ln",
 			},
 			1000,
+			None,
 			None
 		)
 		let _ <- CatalogueWriter(MarkerWriter).ready()
@@ -1115,7 +1134,7 @@ suite registry.store {
 			withdrawn: None,
 			sig: "c2ln",
 		}
-		let _ <- PackageIndex("acme/money").append(line, 1000, None)
+		let _ <- PackageIndex("acme/money").append(line, 1000, None, None)
 		let _ <- Exporter.tick(0)
 		let _ <- Exporter.tick(1)
 		let done <- Exporter.tick(2)

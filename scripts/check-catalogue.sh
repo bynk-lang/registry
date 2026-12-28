@@ -8,7 +8,8 @@
 # an unblock and a takedown are each in the document on the very next read, with
 # no tick (the 60-second bound, S2). `bynk dev` has no edge cache, so the purge
 # that follows each is a logged no-op here and checked on staging (the deploy
-# workflow's edge step).
+# workflow's edge step). What a package says of itself (#32) is beside its
+# record and its entry, as text, and an unsafe repository is never stored.
 #
 #   BYNK=<path to bynk> WRANGLER="npx -y wrangler@4" scripts/check-catalogue.sh
 #
@@ -129,8 +130,9 @@ st="$(curl -s "$url/_/status/catalogue")"
 routing() { printf '[registries.first-party]\nindex = "%s/"\norganisations = ["%s"]\nkey = "%s"\n' "$url" "$org" "$root"; }
 pkg="$work/client/greeting"
 mkdir -p "$pkg/src"
-publish() { # publish <version>
-  printf '[package]\nname = "%s/greeting"\nversion = "%s"\n\n%s\n' "$org" "$1" "$(routing)" >"$pkg/bynk.toml"
+publish() { # publish <version> [<repository>]
+  printf '[package]\nname = "%s/greeting"\nversion = "%s"\ndescription = "Says <b>hello</b> %s"\nlicense = "MIT"\nrepository = "%s"\n\n%s\n' \
+    "$org" "$1" "$1" "${2:-https://example.com/greeting}" "$(routing)" >"$pkg/bynk.toml"
   printf 'commons greeting\n\nfn greet(name: String) -> String {\n  "hello \\(name) %s"\n}\n' "$1" >"$pkg/src/greeting.bynk"
   (cd "$pkg" && BYNK_REGISTRY_FIRST_PARTY_TOKEN="$full" "$bynk" publish) >/dev/null 2>&1 || fail "bynk publish $1 failed"
 }
@@ -176,7 +178,9 @@ pub = d["packages"][0].pop("published")
 # The publish used an operator token from `REGISTRY_TOKENS`: the row says so, and says nothing more.
 assert isinstance(pub["at"], int) and pub["at"] > 0 and "approximate" not in pub and pub["by"] == {"kind": "operator"}, pub
 assert d["packages"] == [{"name": "conformance-fixture/greeting", "latest": "0.1.0", "versions": 1,
-                          "yanked": 0, "withdrawn": 0, "allYanked": False}], d
+                          "yanked": 0, "withdrawn": 0, "allYanked": False,
+                          "description": "Says <b>hello</b> 0.1.0", "license": "MIT",
+                          "repository": "https://example.com/greeting"}], d
 PY
 echo "check-catalogue: the backfill made the document servable: $doc"
 
@@ -212,6 +216,7 @@ assert m["v"] == 1 and list(m["versions"]) == ["0.1.0"], m
 v = m["versions"]["0.1.0"]
 assert isinstance(v["at"], int) and v["at"] > 0 and v["approximate"] is False and v["by"] == {"kind": "operator"}, v
 assert v["yankedAt"] is None and v["withdrawnAt"] is None, v
+assert (v["description"], v["license"], v["repository"]) == ("Says <b>hello</b> 0.1.0", "MIT", "https://example.com/greeting"), v
 # No token, and no digest of one, is anywhere in what is served.
 for token in sys.argv[2:]:
     assert token not in text and hashlib.sha256(token.encode()).hexdigest() not in text, text
@@ -231,13 +236,15 @@ echo "check-catalogue: no row, marker or served object is reachable by its key"
 
 # 7. A later publish reaches the document on the next tick; a yank and an
 # un-yank reach it at once, with no tick in between.
-publish 0.2.0
+# Its repository isn't an `https` URL: the publish stands, and it isn't stored.
+publish 0.2.0 'javascript:alert(1)'
 tick
 doc="$(document)"
 python3 - "$doc" <<'PY' || fail "a publish after the backfill isn't in the document: $doc"
 import json, sys
 p = json.loads(sys.argv[1])["packages"][0]
 assert p["versions"] == 2 and p["latest"] == "0.2.0", p
+assert p["description"] == "Says <b>hello</b> 0.2.0" and p["license"] == "MIT" and "repository" not in p, p
 PY
 yank() { curl -s -o /dev/null -w '%{http_code}' -X POST -H "authorization: Bearer $full" "$url/_/api/$org/greeting/$1/$2"; }
 [[ "$(yank 0.2.0 yank)" == 200 ]] || fail "yank failed"
@@ -249,6 +256,7 @@ python3 - "$(document)" <<'PY' || fail "a yank isn't in the document on the next
 import json, sys
 p = json.loads(sys.argv[1])["packages"][0]
 assert p["yanked"] == 1 and p["latest"] == "0.1.0" and not p["allYanked"], p
+assert p["description"] == "Says <b>hello</b> 0.1.0", p  # the latest version's own words
 PY
 [[ "$(yank 0.2.0 unyank)" == 200 ]] || fail "unyank failed"
 [[ "$(metafield 0.2.0 yankedAt)" == None ]] || fail "an un-yank left its yank's time in the meta object"
@@ -293,6 +301,7 @@ p = json.loads(sys.argv[1])["packages"][0]
 assert p["withdrawn"] == 1 and p["yanked"] == 1 and p["latest"] == "0.2.0", p
 PY
 [[ "$(metafield 0.1.0 withdrawnAt)" =~ ^[0-9]+$ && "$(metafield 0.1.0 yankedAt)" =~ ^[0-9]+$ ]] || fail "a takedown's time isn't in the meta object"
+[[ "$(curl -s "$url/_/meta/$org/greeting")" != *"hello</b> 0.1.0"* ]] || fail "a takedown left the version's description in the meta object"
 [[ "$(withdraw 0.2.0)" == 200 ]] || fail "the takedown of 0.2.0 failed"
 [[ "$(count)" == 0 ]] || fail "a package with every version withdrawn is still listed: $(document)"
 [[ "$(withdraw 0.2.0)" == 409 ]] || fail "a repeat of a takedown isn't 409"

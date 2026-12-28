@@ -6,6 +6,7 @@
 context registry.store
 
 uses registry.paths
+uses registry.about
 consumes registry.admission { Admit, Line, Refusal }
 consumes bynk { Clock }
 consumes bynk.cloudflare { R2Condition, R2Put }
@@ -103,7 +104,12 @@ service api from http {
 					// Who published is what the token says (`by`), never a header, a
 					// note or a body field.
 					let now <- Clock.now()
-					let appended <- PackageIndex(name).append(line, now.toEpochMillis(), by)
+					let appended <- PackageIndex(name).append(
+						line,
+						now.toEpochMillis(),
+						by,
+						Some(aboutOf(a.description, a.license, a.repository))
+					)
 					match appended {
 						Exists => versionExists(name, version),
 						Fresh(l) => {
