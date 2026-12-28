@@ -20,9 +20,9 @@ suite registry.store {
 			sig: "c2ln",
 		}
 		let line = sample("1.0.0", "sha256-AAAA")
-		let first <- PackageIndex("acme/money").append(line, 1000, None)
+		let first <- PackageIndex("acme/money").append(line, 1000, None, None)
 		expect first is Fresh(_)
-		let again <- PackageIndex("acme/money").append(line, 1000, None)
+		let again <- PackageIndex("acme/money").append(line, 1000, None, None)
 		expect again is Retry(l) && l.sig == line.sig
 	}
 
@@ -39,7 +39,7 @@ suite registry.store {
 			withdrawn: None,
 			sig: "c2ln",
 		}
-		let r <- PackageIndex("acme/money").append(line, 1000, None)
+		let r <- PackageIndex("acme/money").append(line, 1000, None, None)
 		expect r is Fresh(_)
 		// The index file and the version's meta object; only the row faulted.
 		expect Store.put called 2 times
@@ -60,7 +60,7 @@ suite registry.store {
 			withdrawn: None,
 			sig: "c2ln",
 		}
-		let r <- PackageIndex("acme/money").append(line, 1000, None)
+		let r <- PackageIndex("acme/money").append(line, 1000, None, None)
 		expect r is Fresh(_)
 		// The index file and the row were written, the meta object was not, and
 		// the publish answered as it would have.
@@ -84,7 +84,7 @@ suite registry.store {
 			withdrawn: None,
 			sig: "c2ln",
 		}
-		let r <- PackageIndex("acme/money").append(line, 1000, None)
+		let r <- PackageIndex("acme/money").append(line, 1000, None, None)
 		expect r is Fresh(_)
 	}
 
@@ -101,6 +101,9 @@ suite registry.store {
 			deps: [],
 			npm: [],
 			toolchain: toolchain,
+			description: None,
+			license: None,
+			repository: None,
 			archive: Bytes.fromUtf8("tree"),
 		}
 		let with = unsigned(admitted(Some("0.925.0")))
@@ -123,10 +126,20 @@ suite registry.store {
 			withdrawn: None,
 			sig: "c2ln",
 		}
-		let _ <- PackageIndex("acme/money").append(sample("1.0.0", "sha256-AAAA"), 1000, None)
-		let other <- PackageIndex("acme/money").append(sample("1.0.0", "sha256-BBBB"), 1000, None)
+		let _ <- PackageIndex("acme/money").append(sample("1.0.0", "sha256-AAAA"), 1000, None, None)
+		let other <- PackageIndex("acme/money").append(
+			sample("1.0.0", "sha256-BBBB"),
+			1000,
+			None,
+			None
+		)
 		expect other is Exists
-		let next <- PackageIndex("acme/money").append(sample("1.1.0", "sha256-CCCC"), 1000, None)
+		let next <- PackageIndex("acme/money").append(
+			sample("1.1.0", "sha256-CCCC"),
+			1000,
+			None,
+			None
+		)
 		expect next is Fresh(_)
 	}
 
@@ -146,7 +159,7 @@ suite registry.store {
 		// then its catalogue row, and nothing else: three writes an append, one to
 		// each key, in that order (the row is the last effect, so it can only trail
 		// the file).
-		let _ <- PackageIndex("acme/money").append(sample("1.0.0", "sha256-AAAA"), 1000, None)
+		let _ <- PackageIndex("acme/money").append(sample("1.0.0", "sha256-AAAA"), 1000, None, None)
 		expect Store.put called 3 times
 		expect Store.put called once with key == "acme/money"
 		expect Store.put called once with key == "_/meta/acme/money"
@@ -155,7 +168,7 @@ suite registry.store {
 		expect first.andThen(
 			(b) => b.decodeUtf8()
 		) == Some(renderIndex([sample("1.0.0", "sha256-AAAA")]))
-		let _ <- PackageIndex("acme/money").append(sample("1.1.0", "sha256-BBBB"), 1000, None)
+		let _ <- PackageIndex("acme/money").append(sample("1.1.0", "sha256-BBBB"), 1000, None, None)
 		expect Store.put called 6 times
 		expect Store.put called 2 times with key == "acme/money"
 		expect Store.put called 2 times with key == "_/meta/acme/money"
@@ -176,6 +189,9 @@ suite registry.store {
 			withdrawn: 0,
 			allYanked: false,
 			published: Some(PublishedOut { at: Some(1000), approximate: None, by: None }),
+			description: None,
+			license: None,
+			repository: None,
 		}))
 	}
 
@@ -192,9 +208,19 @@ suite registry.store {
 			withdrawn: None,
 			sig: "c2ln",
 		}
-		let again <- PackageIndex("acme/seeded").append(sample("0.9.0", "sha256-OTHER"), 1000, None)
+		let again <- PackageIndex("acme/seeded").append(
+			sample("0.9.0", "sha256-OTHER"),
+			1000,
+			None,
+			None
+		)
 		expect again is Exists
-		let next <- PackageIndex("acme/seeded").append(sample("1.0.0", "sha256-NEW"), 1000, None)
+		let next <- PackageIndex("acme/seeded").append(
+			sample("1.0.0", "sha256-NEW"),
+			1000,
+			None,
+			None
+		)
 		expect next is Fresh(_)
 	}
 
@@ -211,7 +237,12 @@ suite registry.store {
 			withdrawn: None,
 			sig: "c2ln",
 		}
-		let r <- PackageIndex("acme/broken").append(sample("0.9.0", "sha256-OTHER"), 1000, None)
+		let r <- PackageIndex("acme/broken").append(
+			sample("0.9.0", "sha256-OTHER"),
+			1000,
+			None,
+			None
+		)
 		expect r is Unreadable(_)
 		expect Store.put called 0 times
 	}
@@ -229,7 +260,12 @@ suite registry.store {
 			withdrawn: None,
 			sig: "c2ln",
 		}
-		let again <- PackageIndex("acme/gone").append(sample("0.9.0", "sha256-SEED"), 1000, None)
+		let again <- PackageIndex("acme/gone").append(
+			sample("0.9.0", "sha256-SEED"),
+			1000,
+			None,
+			None
+		)
 		expect again is Withdrawn
 	}
 
@@ -253,7 +289,7 @@ suite registry.store {
 			withdrawn: None,
 			sig: "c2ln",
 		}
-		let _ <- PackageIndex("acme/money").append(sample("1.0.0", "sha256-AAAA"), 1000, None)
+		let _ <- PackageIndex("acme/money").append(sample("1.0.0", "sha256-AAAA"), 1000, None, None)
 		let yanked <- PackageIndex("acme/money").setYanked("1.0.0", true, 1000)
 		expect yanked is Changed(_)
 		let missing <- PackageIndex("acme/money").setYanked("2.0.0", true, 1000)
@@ -276,6 +312,7 @@ suite registry.store {
 				sig: "c2ln",
 			},
 			1000,
+			None,
 			None
 		)
 		let yanked <- api.POST(
@@ -323,6 +360,7 @@ suite registry.store {
 				sig: "c2ln",
 			},
 			1000,
+			None,
 			None
 		)
 		let yanked <- api.POST(

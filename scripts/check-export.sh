@@ -80,7 +80,7 @@ start_dev "$work/persist"
 routing() { printf '[registries.first-party]\nindex = "%s/"\norganisations = ["%s"]\nkey = "%s"\n' "$url" "$org" "$root"; }
 pkg="$work/client/greeting"
 mkdir -p "$pkg/src"
-printf '[package]\nname = "%s/greeting"\nversion = "0.1.0"\n\n%s\n' "$org" "$(routing)" >"$pkg/bynk.toml"
+printf '[package]\nname = "%s/greeting"\nversion = "0.1.0"\ndescription = "Says hello"\nlicense = "MIT"\nrepository = "https://example.com/greeting"\n\n%s\n' "$org" "$(routing)" >"$pkg/bynk.toml"
 printf 'commons greeting\n\nfn greet(name: String) -> String {\n  "hello \\(name)"\n}\n' >"$pkg/src/greeting.bynk"
 (cd "$pkg" && BYNK_REGISTRY_FIRST_PARTY_TOKEN="$full" "$bynk" publish) >/dev/null 2>&1 || fail "bynk publish failed"
 

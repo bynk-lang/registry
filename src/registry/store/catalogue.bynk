@@ -8,6 +8,7 @@ context registry.store
 
 uses registry.paths
 uses registry.ranges
+uses registry.about
 consumes bynk { Logger, Clock, CallOutcome }
 consumes bynk.crypto { Crypto, Digest }
 consumes bynk.cloudflare { R2Put, R2Condition, R2Object }
@@ -46,6 +47,9 @@ type CatalogueRow = {
 	withdrawn: Int,
 	allYanked: Bool,
 	published: Option[PublishedOut],
+	description: Option[String],
+	license: Option[String],
+	repository: Option[String],
 }
 
 ---
@@ -86,18 +90,26 @@ fn catalogueRow(name: String, lines: List[Line]) -> CatalogueRow {
 		withdrawn: lines.filter((l) => l.withdrawn.isSome()).length(),
 		allYanked: yanked == lines.length(),
 		published: None,
+		description: None,
+		license: None,
+		repository: None,
 	}
 }
 
 ---
 `row` with the `published` of its latest version from `records` (#31). The
 catalogue's entry repeats the latest version's record: its time, whether the
-time is approximate, and its publisher at organisation level.
+time is approximate, and its publisher at organisation level, and what its
+manifest says of the package (#32).
 ---
 fn rowWithPublished(row: CatalogueRow, records: List[PublishRecord]) -> CatalogueRow {
+	let about = row.latest.andThen((v) => recordOf(records, v)).andThen((r) => r.about)
 	CatalogueRow {
 		...row,
 		published: publishedOf(row.name, row.latest, records),
+		description: about.andThen((a) => a.description),
+		license: about.andThen((a) => a.license),
+		repository: about.andThen((a) => a.repository),
 	}
 }
 
@@ -135,6 +147,11 @@ fn renderFields(r: CatalogueRow) -> String {
 			Some(p) => ",\"published\":".concat(renderPublished(p)),
 			None => "",
 		})
+		.concat(renderAbout(Some(About {
+			description: r.description,
+			license: r.license,
+			repository: r.repository,
+		})))
 }
 
 ---

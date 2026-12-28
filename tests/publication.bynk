@@ -18,7 +18,7 @@ suite registry.store {
 			sig: "c2ln",
 		}
 		let _ <- Organisation("acme").claim(GitHubUser { id: 1, login: "ann" }, false, None)
-		let _ <- PackageIndex("acme/money").append(line("1.2.0"), 1000, None)
+		let _ <- PackageIndex("acme/money").append(line("1.2.0"), 1000, None, None)
 		let ok <- Publication.check([Requirement { package: "acme/money", range: "^1.1" }])
 		expect ok == Resolvable
 		let none <- Publication.check([])
@@ -40,6 +40,7 @@ suite registry.store {
 				sig: "c2ln",
 			},
 			1000,
+			None,
 			None
 		)
 		let _ <- PackageIndex("acme/money").setYanked("1.0.0", true, 1000)
@@ -73,8 +74,8 @@ suite registry.store {
 			sig: "c2ln",
 		}
 		let _ <- Organisation("acme").claim(GitHubUser { id: 1, login: "ann" }, false, None)
-		let _ <- PackageIndex("acme/money").append(line("1.0.0"), 1000, None)
-		let _ <- PackageIndex("acme/money").append(line("2.0.0"), 1000, None)
+		let _ <- PackageIndex("acme/money").append(line("1.0.0"), 1000, None, None)
+		let _ <- PackageIndex("acme/money").append(line("2.0.0"), 1000, None, None)
 		let _ <- PackageIndex("acme/money").withdraw("2.0.0", "malware", 1000)
 		let outside <- Publication.check([Requirement { package: "acme/money", range: "^3" }])
 		expect outside is Unresolvable(why) && why.contains("is in `^3`")
@@ -99,6 +100,7 @@ suite registry.store {
 				sig: "c2ln",
 			},
 			1000,
+			None,
 			None
 		)
 		let verdict <- Publication.check([

@@ -67,7 +67,7 @@ suite registry.store {
 		}
 		let _ <- Store.put("config.json", Bytes.fromUtf8("{}"))
 		let _ <- Store.put("_/dl/sha256/00", Bytes.fromUtf8("tree"))
-		let _ <- PackageIndex("acme/money").append(line, 1000, None)
+		let _ <- PackageIndex("acme/money").append(line, 1000, None, None)
 		let ann = GitHubUser {
 			id: 1,
 			login: "ann",
@@ -114,11 +114,11 @@ suite registry.store {
 			sig: "c2ln",
 		}
 		let _ <- Store.put("_/dl/sha256/00", Bytes.fromUtf8("tree"))
-		let _ <- PackageIndex("acme/money").append(sample("1.0.0"), 1000, None)
+		let _ <- PackageIndex("acme/money").append(sample("1.0.0"), 1000, None, None)
 		let _ <- Exporter.tick(0)
 		let _ <- Exporter.tick(1)
 		let _ <- Exporter.tick(2)
-		let _ <- PackageIndex("acme/money").append(sample("1.1.0"), 1000, None)
+		let _ <- PackageIndex("acme/money").append(sample("1.1.0"), 1000, None, None)
 		let day = 24 * 60 * 60 * 1000
 		let again <- Exporter.tick(day)
 		expect again is Started

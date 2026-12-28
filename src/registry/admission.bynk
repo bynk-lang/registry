@@ -22,7 +22,9 @@ type Requirement = {
 An upload the rules admitted: the package it names, its canonical-tree
 checksum (`sha256-<base64>`), its dependencies, the oldest `bynk` it compiles
 with (`[package] toolchain`, bynk ADR 1242; `None` when it names none, or from
-a module that predates the key), and the canonical archive to store.
+a module that predates the key), the manifest's `description`, `license` and
+`repository` as the author wrote them (untrusted text, neither limited nor
+checked: `registry.about` does that), and the canonical archive to store.
 ---
 type Admitted = {
 	name: String,
@@ -31,6 +33,9 @@ type Admitted = {
 	deps: List[Requirement],
 	npm: List[Requirement],
 	toolchain: Option[String],
+	description: Option[String],
+	license: Option[String],
+	repository: Option[String],
 	archive: Bytes,
 }
 

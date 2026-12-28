@@ -1,0 +1,62 @@
+suite registry.about
+
+// What is kept of a manifest's description, licence and repository (#32). The
+// rules are pure, so they are tested directly.
+
+case "a manifest's own words are kept as written, trimmed" {
+	expect aboutOf(
+		Some("  Money <b>and</b> \"rates\" "),
+		Some("MIT OR Apache-2.0"),
+		Some("https://github.com/acme/money")
+	) == About {
+		description: Some("Money <b>and</b> \"rates\""),
+		license: Some("MIT OR Apache-2.0"),
+		repository: Some("https://github.com/acme/money"),
+	}
+	expect aboutOf(None, None, None) == About { description: None, license: None, repository: None }
+	expect aboutOf(
+		Some(" "),
+		Some(""),
+		Some("")
+	) == About {
+		description: None,
+		license: None,
+		repository: None,
+	}
+}
+
+case "a description is cut at 500 characters, never through one" {
+	expect keptDescription("a".repeat(500)) == Some("a".repeat(500))
+	expect keptDescription("a".repeat(501)) == Some("a".repeat(500))
+	expect keptDescription("🪙".repeat(600)) == Some("🪙".repeat(500))
+	expect keptDescription("a".concat("🪙".repeat(600))) == Some("a".concat("🪙".repeat(499)))
+}
+
+case "a licence or a repository over its limit is dropped, not cut" {
+	expect keptLicence("a".repeat(128)) == Some("a".repeat(128))
+	expect keptLicence("a".repeat(129)) == None
+	let long = (n: Int) => "https://example.com/".concat("a".repeat(n - 20))
+	expect keptRepository(long(256)) == Some(long(256))
+	expect keptRepository(long(257)) == None
+}
+
+case "only an https URL with no user name is kept as a repository" {
+	expect keptRepository(
+		"HTTPS://example.com:8443/a?b=c#d"
+	) == Some("HTTPS://example.com:8443/a?b=c#d")
+	let refused = [
+		"javascript:alert(1)",
+		"javascript://example.com/%0aalert(1)",
+		"http://github.com/acme/money",
+		"git@github.com:acme/money.git",
+		"ssh://git@github.com/acme/money",
+		"https://user:secret@github.com/acme/money",
+		"https://",
+		"https:///acme",
+		"https://example.com/a b",
+		"https://example.com/\"onclick",
+		"github.com/acme/money",
+		"acme/money",
+	]
+	expect refused.filter((r) => keptRepository(r).isSome()) == []
+}

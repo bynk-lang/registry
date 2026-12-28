@@ -6,8 +6,9 @@
 context registry.store
 
 uses registry.paths
+uses registry.about
 consumes bynk { Logger, CallOutcome }
-consumes registry.admission { Line }
+consumes registry.admission { Admit, Line }
 consumes bynk.cloudflare { R2Object }
 
 ---
@@ -26,7 +27,9 @@ type Publisher =
 What the registry knows of one version's publication: when it was published
 (`None` when it can't be told, a backfill of a version whose archive is gone),
 whether that time is approximate (a backfill, from the archive's upload time),
-who published it, and when it was yanked and withdrawn. Kept beside the lines
+who published it, when it was yanked and withdrawn, and what its manifest says
+of the package (#32; `None` when it hasn't been read, and for a withdrawn
+version, whose words go with its archive). Kept beside the lines
 and never in a `Line`, so the signed line and the index file are untouched.
 ---
 type PublishRecord = {
@@ -36,6 +39,7 @@ type PublishRecord = {
 	by: Option[Publisher],
 	yankedAt: Option[Int],
 	withdrawnAt: Option[Int],
+	about: Option[About],
 }
 
 ---
@@ -83,16 +87,22 @@ fn unknownRecord(version: String) -> PublishRecord {
 		by: None,
 		yankedAt: None,
 		withdrawnAt: None,
+		about: None,
 	}
 }
 
 ---
-`records` with the record of a version just published at `at` by `by`. A
-version that has a record keeps it: a retry keeps the first.
+`records` with the record of a version just published at `at` by `by`, whose
+manifest says `about`. A version that has a record keeps it: a retry keeps the
+first.
 ---
-fn withRecord(records: List[PublishRecord], version: String, at: Int, by: Option[Publisher])
-	-> List[PublishRecord]
-{
+fn withRecord(
+	records: List[PublishRecord],
+	version: String,
+	at: Int,
+	by: Option[Publisher],
+	about: Option[About]
+) -> List[PublishRecord] {
 	match recordOf(records, version) {
 		Some(_) => records,
 		None => records.append(PublishRecord {
@@ -102,8 +112,43 @@ fn withRecord(records: List[PublishRecord], version: String, at: Int, by: Option
 			by: by,
 			yankedAt: None,
 			withdrawnAt: None,
+			about: about,
 		}),
 	}
+}
+
+---
+`records` with what each of `read` says of its version, where nothing was known.
+A version with no record, or whose manifest was read before, is left as it is,
+and so is a withdrawn one: a takedown takes its words down too.
+---
+fn withAbout(records: List[PublishRecord], read: List[VersionAbout]) -> List[PublishRecord] {
+	records.map((r) => if r.about.isSome() || r.withdrawnAt.isSome() {
+		r
+	} else {
+		PublishRecord {
+			...r,
+			about: read.filter((a) => a.version == r.version).first().andThen((a) => a.about),
+		}
+	})
+}
+
+---
+What a version's manifest says, `None` when its archive is gone or the rules
+now refuse it.
+---
+type VersionAbout = {
+	version: String,
+	about: Option[About],
+}
+
+---
+The lines whose manifest hasn't been read (the backfill, #32): those with no
+`about` that still have an archive, so never a withdrawn one.
+---
+fn unread(records: List[PublishRecord], lines: List[Line]) -> List[Line] {
+	lines.filter((l) => l.withdrawn.isNone()
+		&& recordOf(records, l.version).andThen((r) => r.about).isNone())
 }
 
 ---
@@ -139,7 +184,8 @@ fn yankedRecord(records: List[PublishRecord], version: String, yanked: Bool, at:
 
 ---
 `records` after `version` was withdrawn at `at`: yanked too, as the protocol
-requires, and withdrawn for good. The first times are kept.
+requires, and withdrawn for good. The first times are kept, and what its
+manifest said is not: a takedown's reason may be the words themselves.
 ---
 fn withdrawnRecord(records: List[PublishRecord], version: String, at: Int) -> List[PublishRecord] {
 	let held = records.filter((r) => r.version == version)
@@ -148,6 +194,7 @@ fn withdrawnRecord(records: List[PublishRecord], version: String, at: Int) -> Li
 		...base,
 		yankedAt: firstTime(base.yankedAt, at),
 		withdrawnAt: firstTime(base.withdrawnAt, at),
+		about: None,
 	}
 	if held.length() == 0 {
 		records.append(next)
@@ -249,14 +296,34 @@ fn renderEntry(name: String, r: PublishRecord) -> String {
 		.concat(renderOptionalInt(r.yankedAt))
 		.concat(",\"withdrawnAt\":")
 		.concat(renderOptionalInt(r.withdrawnAt))
+		.concat(renderAbout(r.about))
 		.concat("}")
+}
+
+---
+What a manifest says, as the meta object and the catalogue write it: each field
+after a comma, and only when there is one, so a version that says nothing reads
+as it did before these were kept.
+---
+fn renderAbout(about: Option[About]) -> String {
+	let field = (name: String, value: Option[String]) => match value {
+		Some(v) => ",\"\(name)\":".concat(Json.encode(v)),
+		None => "",
+	}
+	match about {
+		None => "",
+		Some(a) => field("description", a.description)
+			.concat(field("license", a.license))
+			.concat(field("repository", a.repository)),
+	}
 }
 
 ---
 The meta object of package `name`: one entry for each of its versions, in
 publish order, so the same state gives the same bytes. A version with no record
 is there all the same, with no time and no publisher, and approximate. Nothing
-in it is a digest, a login or an id.
+in it is a digest, a login or an id, but what a manifest says is its author's
+own text, for a page to escape.
 ---
 fn renderMeta(name: String, lines: List[Line], records: List[PublishRecord]) -> String {
 	let body = lines.fold("", (text: String, l: Line) => text.concat(if text == "" {
@@ -285,6 +352,9 @@ type MetaEntry = {
 	by: Option[MetaBy],
 	yankedAt: Option[Int],
 	withdrawnAt: Option[Int],
+	description: Option[String],
+	license: Option[String],
+	repository: Option[String],
 }
 
 type MetaDocument = {
@@ -319,6 +389,20 @@ fn publisherFrom(by: Option[MetaBy]) -> Option[Publisher] {
 }
 
 ---
+What a meta object's entry says of the package, limited again. An entry that
+says nothing may be one never read, so it is unread: the backfill reads it once
+more and finds the same.
+---
+fn adoptedAbout(e: MetaEntry) -> Option[About] {
+	let about = aboutOf(e.description, e.license, e.repository)
+	if about.description.isNone() && about.license.isNone() && about.repository.isNone() {
+		None
+	} else {
+		Some(about)
+	}
+}
+
+---
 The records a meta object holds, for a restore's adoption. A document newer
 than this code reads is an error, never a guess; so is one that doesn't decode.
 Only the versions `lines` has are taken: an entry for another version is
@@ -342,6 +426,7 @@ fn parseMeta(text: String, lines: List[Line]) -> Result[List[PublishRecord], Str
 					by: publisherFrom(e.by),
 					yankedAt: e.yankedAt,
 					withdrawnAt: e.withdrawnAt,
+					about: adoptedAbout(e),
 				}),
 			}))
 		},
@@ -440,8 +525,10 @@ survive. A meta object that can't be read is logged and counts as none: a
 publish never fails for its records. `project` writes the meta object by the
 stateless `CatalogueWriter`, called with `.outcome` (ADR 0944), so a fault is
 a warning and a `false`, never a failed change; the next change, a retry or the
-export's repair writes it again. `uploaded` is the time an archive was stored,
-for the backfill.
+export's repair writes it again. `times` is when each archive was stored, and
+`about` what the manifest in each says of `name` (#32), both for the backfill:
+they only read. An archive that is gone, or that the rules now refuse, says
+nothing, with a warning.
 ---
 capability PublishRecords {
 	fn known(
@@ -453,9 +540,10 @@ capability PublishRecords {
 	fn project(name: String, lines: List[Line], records: List[PublishRecord]) -> Effect[Bool]
 	fn write(name: String, lines: List[Line], records: List[PublishRecord]) -> Effect[()]
 	fn times(lines: List[Line]) -> Effect[List[VersionTime]]
+	fn about(name: String, lines: List[Line]) -> Effect[List[VersionAbout]]
 }
 
-provides PublishRecords = BucketRecords given Logger, Store {
+provides PublishRecords = BucketRecords given Logger, Store, Admit {
 	fn known(
 		name: String,
 		adopted: Bool,
@@ -511,5 +599,37 @@ provides PublishRecords = BucketRecords given Logger, Store {
 				})
 			},
 		})
+	}
+
+	fn about(name: String, lines: List[Line]) -> Effect[List[VersionAbout]] {
+		lines.traverse(
+			(l) => {
+				let unknown = VersionAbout {
+					version: l.version,
+					about: None,
+				}
+				let Some(key) = archiveName(l.checksum) else { Effect.pure(unknown) }
+				let held <- Store.get(key)
+				let Some(archive) = held else {
+					let _ <- Logger.warn(
+						"the archive of \(name) \(l.version) is gone: its description isn't read"
+					)
+					Effect.pure(unknown)
+				}
+				let admitted <- Admit.admit(archive, name, l.version)
+				match admitted {
+					Ok(a) => Effect.pure(VersionAbout {
+						version: l.version,
+						about: Some(aboutOf(a.description, a.license, a.repository)),
+					}),
+					Err(r) => {
+						let _ <- Logger.warn(
+							"the archive of \(name) \(l.version) is refused now (\(r.code)): its description isn't read"
+						)
+						Effect.pure(unknown)
+					},
+				}
+			}
+		)
 	}
 }

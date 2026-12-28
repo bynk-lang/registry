@@ -65,6 +65,12 @@ function toolchainOf(value: unknown): Line["toolchain"] {
   throw new Error(`the admission module answered a toolchain that isn't a string: ${JSON.stringify(value)}`);
 }
 
+// What the manifest says of the package. Unlike `toolchain`, anything that isn't
+// a string is simply absent: a descriptive field never fails a publish.
+function textOf(value: unknown): Admitted["description"] {
+  return typeof value === "string" ? { tag: "Some", value } : { tag: "None" };
+}
+
 function lineJson(line: Line): Record<string, unknown> {
   return {
     name: line.name,
@@ -101,6 +107,10 @@ export class WasmAdmit implements Admit {
       npm: Requirement[];
       // Absent from a module built before `[package] toolchain` (bynk ADR 1242).
       toolchain?: string | null;
+      // Absent from a module built before bynk 1.2.0 (bynk-lang/bynk#5638).
+      description?: string | null;
+      license?: string | null;
+      repository?: string | null;
       archive: string;
     };
     return Ok({
@@ -110,6 +120,9 @@ export class WasmAdmit implements Admit {
       deps: a.deps,
       npm: a.npm,
       toolchain: toolchainOf(a.toolchain),
+      description: textOf(a.description),
+      license: textOf(a.license),
+      repository: textOf(a.repository),
       archive: fromBase64(a.archive),
     });
   }

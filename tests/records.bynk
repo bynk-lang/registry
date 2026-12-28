@@ -1,5 +1,5 @@
 suite registry.store {
-	consumes registry.admission { Admit, Admitted, Line }
+	consumes registry.admission { Admit, Admitted, Line, Refusal }
 	consumes bynk.cloudflare { R2Object }
 
 	// Publish records (#31, design/2026-12-13-catalogue.md, section 8): when a
@@ -30,12 +30,12 @@ suite registry.store {
 			sig: "c2ln",
 		}
 		let shown = (at: String, yankedAt: String, withdrawnAt: String) => Some("{\"v\":1,\"versions\":{\"1.0.0\":{\"at\":\(at),\"approximate\":false,\"by\":null,\"yankedAt\":\(yankedAt),\"withdrawnAt\":\(withdrawnAt)}}}")
-		let fresh <- PackageIndex("acme/money").append(one, 1000, None)
+		let fresh <- PackageIndex("acme/money").append(one, 1000, None, None)
 		expect fresh is Fresh(_)
 		let first <- Store.get("_/meta/acme/money")
 		expect first.andThen((b) => b.decodeUtf8()) == shown("1000", "null", "null")
 		// A retry, later, by someone else: the first record stands.
-		let retry <- PackageIndex("acme/money").append(one, 2000, Some(OperatorToken))
+		let retry <- PackageIndex("acme/money").append(one, 2000, Some(OperatorToken), None)
 		expect retry is Retry(_)
 		let kept <- Store.get("_/meta/acme/money")
 		expect kept.andThen((b) => b.decodeUtf8()) == shown("1000", "null", "null")
@@ -81,6 +81,7 @@ suite registry.store {
 			by: by,
 			yankedAt: None,
 			withdrawnAt: None,
+			about: None,
 		}
 		let rendered = (by: Option[Publisher]) => renderMeta("acme/money", [line], [entry(by)])
 		expect rendered(
@@ -116,7 +117,7 @@ suite registry.store {
 	case "a publish through the route is recorded with its time and no publisher, and the token appears nowhere" {
 		stub Tokens.check(_, _, _) returns Ok(None)
 		stub Quota.admits(_, _, _, _, _) returns Within
-		stub Admit.admit(_, _, _) returns Ok(Admitted { name: "acme/money", version: "1.0.0", checksum: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", deps: [], npm: [], toolchain: None, archive: Bytes.fromUtf8("tree") })
+		stub Admit.admit(_, _, _) returns Ok(Admitted { name: "acme/money", version: "1.0.0", checksum: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", deps: [], npm: [], toolchain: None, description: None, license: None, repository: None, archive: Bytes.fromUtf8("tree") })
 		stub Signing.sign(_) returns Ok(Line { name: "acme/money", version: "1.0.0", checksum: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", deps: [], npm: [], toolchain: None, yanked: false, withdrawn: None, sig: "c2ln" })
 		let r <- api.PUT(
 			"/_/api/:org/:package/:version",
@@ -276,12 +277,149 @@ suite registry.store {
 			withdrawn: None,
 			sig: "c2ln",
 		}
-		let _ <- PackageIndex("acme/money").append(one, 1000, None)
+		let _ <- PackageIndex("acme/money").append(one, 1000, None, None)
 		let yank <- PackageIndex("acme/money").setYanked("1.0.0", true, 2000)
 		expect yank is Changed(true)
 		let down <- PackageIndex("acme/money").withdraw("1.0.0", "malware", 3000)
 		expect down is WithdrawnNow(_, _, true)
 		let meta <- Store.get("_/meta/acme/money")
 		expect meta == None
+	}
+
+	// What a manifest says of the package (#32): kept beside the line, limited on
+	// receipt, repeated in the catalogue's row for the latest version.
+
+	case "a publish keeps what the manifest says, limited, and is never refused for it" {
+		stub Tokens.check(_, _, _) returns Ok(None)
+		stub Quota.admits(_, _, _, _, _) returns Within
+		stub Admit.admit(_, _, _) returns Ok(Admitted { name: "acme/money", version: "1.0.0", checksum: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", deps: [], npm: [], toolchain: None, description: Some("<b>\"Money\"</b>".concat("a".repeat(600))), license: Some("MIT"), repository: Some("javascript:alert(1)"), archive: Bytes.fromUtf8("tree") })
+		stub Signing.sign(_) returns Ok(Line { name: "acme/money", version: "1.0.0", checksum: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", deps: [], npm: [], toolchain: None, yanked: false, withdrawn: None, sig: "c2ln" })
+		let r <- api.PUT(
+			"/_/api/:org/:package/:version",
+			"acme",
+			"money",
+			"1.0.0",
+			Bytes.fromUtf8("tree"),
+			RequestHeaders.of(["Authorization: Bearer bynk_secret_token"])
+		) by Visitor
+		// The signed line says nothing of it.
+		expect r is RawCreated(body, _)
+			&& body.decodeUtf8().map((t) => t.contains("MIT")) == Some(false)
+		let says = ",\"description\":\"<b>\\\"Money\\\"</b>"
+			.concat("a".repeat(486))
+			.concat("\",\"license\":\"MIT\"}")
+		let meta <- Store.get("_/meta/acme/money")
+		expect meta.andThen((b) => b.decodeUtf8()).map((t) => t.contains(says)) == Some(true)
+		let row <- Store.get("_/catalogue/acme/money")
+		expect row.andThen((b) => b.decodeUtf8()).map((t) => t.endsWith(says)) == Some(true)
+		expect meta.andThen((b) => b.decodeUtf8()).map((t) => t.contains("javascript")
+			|| t.contains("repository")) == Some(false)
+	}
+
+	case "the row says what its latest version says, a retry fills only what is missing, and a takedown clears it" {
+		let line = (version: String) => Line {
+			name: "acme/money",
+			version: version,
+			checksum: "sha256-\(version)",
+			deps: [],
+			npm: [],
+			toolchain: None,
+			yanked: false,
+			withdrawn: None,
+			sig: "c2ln",
+		}
+		let says = (d: String) => Some(aboutOf(Some(d), None, Some("https://example.com/money")))
+		let shown = (text: String, d: String) => text.contains(
+			"\"description\":\"\(d)\",\"repository\":\"https://example.com/money\""
+		)
+		let _ <- PackageIndex("acme/money").append(line("1.0.0"), 1000, None, says("one"))
+		let _ <- PackageIndex("acme/money").append(line("1.1.0"), 2000, None, None)
+		let bare <- Store.get("_/catalogue/acme/money")
+		expect bare
+			.andThen((b) => b.decodeUtf8())
+			.map((t) => t.contains("description")) == Some(false)
+		let retry <- PackageIndex("acme/money").append(line("1.1.0"), 3000, None, says("two"))
+		expect retry is Retry(_)
+		let again <- PackageIndex("acme/money").append(line("1.1.0"), 4000, None, says("three"))
+		expect again is Retry(_)
+		let two <- Store.get("_/catalogue/acme/money")
+		expect two.andThen((b) => b.decodeUtf8()).map((t) => shown(t, "two")) == Some(true)
+		// Yanked, the row goes back to what 1.0.0 says; the record keeps its own.
+		let _ <- PackageIndex("acme/money").setYanked("1.1.0", true, 5000)
+		let one <- Store.get("_/catalogue/acme/money")
+		expect one.andThen((b) => b.decodeUtf8()).map((t) => shown(t, "one")) == Some(true)
+		let meta <- Store.get("_/meta/acme/money")
+		expect meta
+			.andThen((b) => b.decodeUtf8())
+			.map((t) => shown(t, "one") && shown(t, "two")) == Some(true)
+		let _ <- PackageIndex("acme/money").withdraw("1.1.0", "malware", 6000)
+		let after <- Store.get("_/meta/acme/money")
+		expect after
+			.andThen((b) => b.decodeUtf8())
+			.map((t) => shown(t, "one") && !shown(t, "two")) == Some(true)
+	}
+
+	case "the backfill reads each unread manifest from its archive, skips one refused, gone or withdrawn, and changes no archive or line" {
+		stub Admit.admit(_, _, _) returns each [Ok(Admitted { name: "acme/money", version: "1.0.0", checksum: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", deps: [], npm: [], toolchain: None, description: Some("Money"), license: Some("MIT"), repository: Some("https://example.com/money"), archive: Bytes.fromUtf8("tree") }), Err(Refusal { code: "invalid_package", message: "no longer admitted" })]
+		let line = (version: String, checksum: String) => Line {
+			name: "acme/money",
+			version: version,
+			checksum: checksum,
+			deps: [],
+			npm: [],
+			toolchain: None,
+			yanked: false,
+			withdrawn: None,
+			sig: "c2ln",
+		}
+		let one = line("1.0.0", "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+		let refused = line("1.1.0-rc.1", "sha256-AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=")
+		let gone = line("1.1.0-rc.2", "sha256-AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=")
+		let down = Line {
+			...line("1.1.0-rc.3", "sha256-AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM="),
+			yanked: true,
+			withdrawn: Some("malware"),
+		}
+		let index = Bytes.fromUtf8(renderIndex([one, refused, gone, down]))
+		let _ <- Store.put("acme/money", index)
+		let first = archiveName(one.checksum).getOrElse("")
+		let second = archiveName(refused.checksum).getOrElse("")
+		let _ <- Store.put(first, Bytes.fromUtf8("tree"))
+		let _ <- Store.put(second, Bytes.fromUtf8("old tree"))
+		let refreshed <- PackageIndex("acme/money").refresh()
+		expect refreshed is RowRefreshed
+		expect Admit.admit called 2 times
+		let says = ",\"description\":\"Money\",\"license\":\"MIT\",\"repository\":\"https://example.com/money\"}"
+		let row <- Store.get("_/catalogue/acme/money")
+		expect row.andThen((b) => b.decodeUtf8()).map((t) => t.endsWith(says)) == Some(true)
+		let meta <- Store.get("_/meta/acme/money")
+		expect meta.andThen((b) => b.decodeUtf8()).map((t) => t.contains(says)
+			&& t.split("description").length() == 2) == Some(true)
+		let kept <- Store.get(first)
+		expect kept == Some(Bytes.fromUtf8("tree"))
+		let keptToo <- Store.get(second)
+		expect keptToo == Some(Bytes.fromUtf8("old tree"))
+		let file <- Store.get("acme/money")
+		expect file == Some(index)
+	}
+
+	case "a restore adopts what the meta object says, limited again" {
+		let one = Line {
+			name: "acme/money",
+			version: "1.0.0",
+			checksum: "sha256-AAAA",
+			deps: [],
+			npm: [],
+			toolchain: None,
+			yanked: false,
+			withdrawn: None,
+			sig: "c2ln",
+		}
+		let meta = "{\"v\":1,\"versions\":{\"1.0.0\":{\"at\":1000,\"approximate\":false,\"by\":null,\"yankedAt\":null,\"withdrawnAt\":null,\"description\":\"Money\",\"license\":\"MIT\",\"repository\":\"https://example.com/money\"}}}"
+		expect parseMeta(meta, [one]).map((rs) => renderMeta("acme/money", [one], rs)) == Ok(meta)
+		let hostile = meta.replace("https://example.com/money", "javascript:alert(1)")
+		expect parseMeta(hostile, [one]).map((rs) => renderMeta("acme/money", [one], rs).contains(
+			"javascript"
+		)) == Ok(false)
 	}
 }
